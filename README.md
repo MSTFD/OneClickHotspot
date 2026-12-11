@@ -83,3 +83,22 @@ and refreshes `OneClickHotspot.exe` in the repository root. Native libraries and
 third-party notices are also gzip-compressed inside the EXE, and the notices are
 included in exported support bundles. No signing tools or installer SDK are needed. See
 [Test plan](docs/TEST-PLAN.md) for hardware checks and remaining platform coverage.
+
+GitHub Actions (`.github/workflows/release.yml`) runs the same tests and build for each
+push to `main`. A `v*` tag publishes the EXE, notices, licence and checksums as a
+GitHub release.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org). Signing is being set up; until a release
+says it is signed, the EXE is unsigned.
+
+- Only release EXEs built by this repository's GitHub Actions workflow from its own
+  source are signed. Each signing request is approved manually.
+- Committers and reviewers: [MSTFD](https://github.com/MSTFD).
+  Approvers: [MSTFD](https://github.com/MSTFD).
+- Privacy: this program will not transfer any information to other networked systems
+  unless specifically requested by the user or the person installing or operating it.
+  Its only network request is the DNS health check sent to the hotspot's own gateway;
+  see [Privacy](docs/PRIVACY.md).
