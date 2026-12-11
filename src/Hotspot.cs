@@ -1,0 +1,3799 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Management;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.ServiceProcess;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using System.Windows.Forms.Automation;
+using Windows.Devices.Radios;
+using Windows.Foundation.Metadata;
+using Windows.Networking;
+using Windows.Networking.Connectivity;
+using Windows.Networking.NetworkOperators;
+using NetworkInformation = Windows.Networking.Connectivity.NetworkInformation;
+
+sealed class HotspotForm : Form
+{
+    readonly Label status = new Label(), message = new Label(), count = new Label();
+    readonly Label startupNote = new Label(), scan = new Label();
+    readonly Button toggle = new Button(), save = new Button(), diagnose = new Button();
+    readonly TextBox ssid = new TextBox(), password = new TextBox();
+    readonly ComboBox band = new ComboBox(), security = new ComboBox(), source = new ComboBox();
+    readonly CheckBox keep = new CheckBox(), startup = new CheckBox();
+    readonly PictureBox qr = new PictureBox();
+    readonly DeviceList clients = new DeviceList();
+    readonly NotifyIcon tray = new NotifyIcon();
+    readonly ToolStripMenuItem trayToggle = new ToolStripMenuItem();
+    readonly ToolStripMenuItem trayStartup = new ToolStripMenuItem("Start at sign-in");
+    readonly Timer timer = new Timer { Interval = 3000 };
+    readonly Icon green = StateIcon(Color.ForestGreen), grey = StateIcon(Color.Gray);
+    readonly Icon red = StateIcon(Color.Firebrick);
+    readonly IWindows os;
+    readonly TableLayoutPanel header = UiLayout.Column(), network = UiLayout.Column();
+    readonly TableLayoutPanel fields = UiLayout.Column(), join = UiLayout.Column();
+    readonly ToolTip tips = new ToolTip();
+    readonly HotspotController hotspot;
+    static readonly uint showMessage = RegisterWindowMessage("OneClickHotspot.Show.1");
+    DiagnoseForm diagnoseForm;
+
+    bool exiting, saving, errorShown, refreshing;
+    int configurationTicks;
+    // The hotspot settings Windows has, or null until they're read.
+    AccessPoint saved;
+    string shownMessage = "";
+    // The state screen readers were last told.
+    string announced;
+    string[] clientRows = new string[0];
+    bool? stacked;
+    // The state the banner shows.
+    Verdict shown = Verdict.Skipped;
+    // The latest reads of the saved network and of the connections; older ones lose.
+    int networkReads, sourceReads;
+
+    internal HotspotForm(IWindows platform = null, IClock clock = null, bool showTray = true)
+    {
+        SuspendLayout();
+        os = platform ?? new WindowsPlatform();
+        hotspot = new HotspotController(os, clock ?? new SystemClock());
+        Text = "One Click Hotspot";
+        Font = UiLayout.Body;
+        // Laid out at 96 DPI, then scaled to the display's.
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(720, 700);
+        MinimumSize = new Size(460, 380);
+        AutoScroll = true;
+        DoubleBuffered = true;
+        StartPosition = FormStartPosition.CenterScreen;
+        var content = UiLayout.Column();
+        content.Padding = new Padding(20, 16, 20, 16);
+        Controls.Add(content);
+
+        // A banner in the state's color with its mark, the state and the main action.
+        header.ColumnCount = 2;
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        header.Margin = new Padding(0, 0, 0, 16);
+        header.Padding = new Padding(16, 8, 8, 8);
+        status.Font = UiLayout.Subtitle;
+        UiLayout.Text(status, "Checking hotspot...");
+        status.TextAlign = ContentAlignment.MiddleLeft;
+        status.Margin = new Padding(0, 0, 16, 0);
+        // Room for the mark, which Paint draws.
+        status.Padding = new Padding(28, 0, 0, 0);
+        status.Paint += (s, e) => Theme.Mark(e.Graphics, shown, Font, 0, status.Height);
+        UiLayout.Button(toggle, "&Turn on", 128);
+        toggle.Anchor = AnchorStyles.Right;
+        header.Controls.Add(status, 0, 0);
+        header.Controls.Add(toggle, 1, 0);
+        content.Controls.Add(header);
+
+        fields.Controls.Add(UiLayout.Field("&Network name (SSID)", ssid));
+        var passwordRow = UiLayout.Column();
+        passwordRow.ColumnCount = 2;
+        passwordRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        password.UseSystemPasswordChar = true;
+        password.AccessibleName = "Password";
+        password.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        password.Margin = new Padding(0, 0, 8, 0);
+        var reveal = new Button();
+        UiLayout.Button(reveal, "Show", 64);
+        reveal.AccessibleName = "Show password";
+        void SetPasswordVisible(bool show)
+        {
+            password.UseSystemPasswordChar = !show;
+            reveal.Text = show ? "Hide" : "Show";
+            reveal.AccessibleName = reveal.Text + " password";
+        }
+        reveal.Click += (s, e) => SetPasswordVisible(password.UseSystemPasswordChar);
+        VisibleChanged += (s, e) => { if (!Visible) { SetPasswordVisible(false); } };
+        passwordRow.Controls.Add(password, 0, 0);
+        passwordRow.Controls.Add(reveal, 1, 0);
+        fields.Controls.Add(UiLayout.Field("&Password", passwordRow));
+        var radioOptions = UiLayout.Column();
+        radioOptions.ColumnCount = 2;
+        radioOptions.ColumnStyles[0].Width = 50;
+        radioOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        var bandField = UiLayout.Field("&Band", band);
+        bandField.Margin = new Padding(0, 0, 8, 0);
+        var securityField = UiLayout.Field("Se&curity", security);
+        securityField.Margin = new Padding(8, 0, 0, 0);
+        radioOptions.Controls.Add(bandField, 0, 0);
+        radioOptions.Controls.Add(securityField, 1, 0);
+        fields.Controls.Add(radioOptions);
+        fields.Controls.Add(UiLayout.Field("Connection to s&hare", source));
+        UiLayout.Button(save, "&Save settings", 138);
+        fields.Controls.Add(save);
+
+        qr.Size = new Size(200, 200);
+        qr.Anchor = AnchorStyles.Top;
+        qr.Margin = Padding.Empty;
+        qr.SizeMode = PictureBoxSizeMode.CenterImage;
+        // A light tile in either theme, as phones need to scan it.
+        qr.BackColor = Color.White;
+        qr.AccessibleName = "Scan to join the saved Wi-Fi network";
+        qr.SizeChanged += (s, e) => RenderQr();
+        UiLayout.Text(scan, "Scan to join");
+        scan.TextAlign = ContentAlignment.MiddleCenter;
+        scan.Margin = new Padding(0, 8, 0, 0);
+        join.Controls.Add(qr);
+        join.Controls.Add(scan);
+        network.Controls.Add(fields, 0, 0);
+        network.Controls.Add(join, 0, 1);
+        network.Margin = new Padding(0, 0, 0, 16);
+        network.SizeChanged += (s, e) => ArrangeNetwork();
+        content.Controls.Add(network);
+
+        keep.Text = "&Keep hotspot on with no devices";
+        startup.Text = "Start at sign-&in and turn the hotspot on";
+        foreach (var option in new[] { keep, startup })
+        {
+            option.AutoSize = true;
+            option.Dock = DockStyle.Fill;
+            option.Margin = new Padding(0, 0, 0, 4);
+            content.Controls.Add(option);
+        }
+        UiLayout.Text(startupNote, "Windows can't start a hotspot before you sign in.");
+        startupNote.Margin = new Padding(20, 0, 0, 16);
+        content.Controls.Add(startupNote);
+        count.Font = UiLayout.Strong;
+        UiLayout.Text(count, "Connected devices");
+        count.Margin = new Padding(0, 0, 0, 8);
+        content.Controls.Add(count);
+        clients.View = View.Details;
+        clients.FullRowSelect = true;
+        clients.AccessibleName = "Connected devices";
+        clients.Columns.Add("Host name");
+        clients.Columns.Add("IP address");
+        clients.Columns.Add("MAC address");
+        clients.Dock = DockStyle.Top;
+        clients.Height = 104;
+        clients.Margin = Padding.Empty;
+        // Also as its scroll bar comes and goes, once it has settled: sized while the list
+        // adds a scroll bar, it keeps one it no longer needs.
+        clients.ClientSizeChanged += (s, e) =>
+        {
+            if (clients.IsHandleCreated)
+            {
+                clients.BeginInvoke(new Action(SizeColumns));
+            }
+            else
+            {
+                SizeColumns();
+            }
+        };
+        content.Controls.Add(clients);
+
+        var footer = UiLayout.Column();
+        footer.ColumnCount = 2;
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        footer.Margin = new Padding(0, 12, 0, 0);
+        UiLayout.Text(message, "");
+        // A one-line message lines up with the button's text.
+        message.TextAlign = ContentAlignment.MiddleLeft;
+        message.Margin = new Padding(0, 0, 16, 0);
+        // Messages name Settings pages such as "Network & internet".
+        message.UseMnemonic = false;
+        // Read out when it changes; status changes are announced in Render.
+        message.LiveSetting = AutomationLiveSetting.Polite;
+        UiLayout.Button(diagnose, "&Diagnose...", 124);
+        footer.Controls.Add(message, 0, 0);
+        footer.Controls.Add(diagnose, 1, 0);
+        content.Controls.Add(footer);
+        foreach (var box in new[] { band, security, source })
+        {
+            box.DropDownStyle = ComboBoxStyle.DropDownList;
+            box.SelectedIndexChanged += (s, e) => Buttons();
+        }
+        // The connections may have changed since the list was filled.
+        source.DropDown += (s, e) =>
+        {
+            _ = ReadSources(true);
+            int width = source.Items.Cast<Choice>().Select(c =>
+                TextRenderer.MeasureText(c.Text, source.Font).Width).DefaultIfEmpty(0).Max();
+            source.DropDownWidth = Math.Min(Screen.FromControl(this).WorkingArea.Width,
+                Math.Max(source.Width, width + SystemInformation.VerticalScrollBarWidth + 16));
+        };
+        source.SelectedIndexChanged += (s, e) => tips.SetToolTip(source, source.Text);
+
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("Show", null, (s, e) => ShowWindow());
+        menu.Items.Add(trayToggle);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(trayStartup);
+        menu.Items.Add("Diagnose...", null, (s, e) => ShowDiagnose());
+        // It may have been changed in Task Manager or Settings meanwhile.
+        menu.Opening += (s, e) => ReadStartup();
+        Activated += (s, e) => ReadStartup();
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Exit", null, (s, e) => { exiting = true; Close(); });
+        // Drawn in the theme's colors rather than the Office-style gradients.
+        menu.Renderer = new MenuRenderer();
+        // Rounded once Windows has made it.
+        menu.HandleCreated += (s, e) => Theme.Apply(menu);
+        Theme.Read();
+        Theme.Apply(menu);
+        tray.ContextMenuStrip = menu;
+        tray.Icon = grey;
+        tray.Text = Text;
+        tray.Visible = showTray;
+        tray.MouseClick += async (s, e) =>
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                await hotspot.Toggle();
+            }
+        };
+        toggle.Click += async (s, e) => await hotspot.Toggle();
+        trayToggle.Click += async (s, e) => await hotspot.Toggle();
+        save.Click += async (s, e) => await SaveSettings();
+        diagnose.Click += (s, e) => ShowDiagnose();
+        ssid.TextChanged += (s, e) => Buttons();
+        password.TextChanged += (s, e) => Buttons();
+        keep.Click += async (s, e) => await SetKeep();
+        startup.Click += (s, e) => SetStartup(startup.Checked);
+        trayStartup.Click += (s, e) => SetStartup(!trayStartup.Checked);
+        timer.Tick += async (s, e) =>
+        {
+            if (refreshing) { return; }
+            refreshing = true;
+            try
+            {
+                await hotspot.Poll();
+                if (IsDisposed) { return; }
+                // The saved network rarely changes. Refresh immediately on activation
+                // and after saves; otherwise read it at most every 30 seconds, when visible.
+                if (Visible && ++configurationTicks >= 10)
+                {
+                    configurationTicks = 0;
+                    await ReadNetwork();
+                }
+            }
+            finally { refreshing = false; }
+        };
+        Activated += async (s, e) =>
+        {
+            if (!saving)
+            {
+                configurationTicks = 0;
+                await ReadNetwork();
+            }
+        };
+        hotspot.Changed += Render;
+        hotspot.Ask = text =>
+        {
+            ShowWindow();
+            return Task.FromResult(MessageBox.Show(this, text, Text, MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning) == DialogResult.Yes);
+        };
+        Microsoft.Win32.SystemEvents.PowerModeChanged += Woke;
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged += Rethemed;
+        Buttons();
+        ResumeLayout(true);
+    }
+
+    void Woke(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == Microsoft.Win32.PowerModes.Resume)
+        {
+            BeginInvoke(new Action(hotspot.Resumed));
+        }
+    }
+
+    // Settings switched between light, dark and high contrast, or the accent color.
+    void Rethemed(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    {
+        if (!Theme.Read())
+        {
+            return;
+        }
+        Restyle();
+        if (diagnoseForm != null && !diagnoseForm.IsDisposed)
+        {
+            diagnoseForm.Restyle();
+        }
+    }
+
+    // The theme as last read: the window's colors, the accent toggle, the banner's tint
+    // and secondary text.
+    void Restyle()
+    {
+        Theme.Apply(this);
+        Theme.Apply(tray.ContextMenuStrip);
+        Theme.Primary(toggle);
+        header.BackColor = Theme.Tint(shown);
+        foreach (var note in new[] { scan, startupNote, message })
+        {
+            note.ForeColor = Theme.Secondary;
+        }
+    }
+
+    // An error nothing else caught. The app keeps running, as .NET's own error dialog
+    // would let it. The first one is shown.
+    void Crashed(Exception ex)
+    {
+        os.Log("Unexpected error: " + ex.GetType().Name);
+        if (errorShown)
+        {
+            return;
+        }
+        errorShown = true;
+        tray.ShowBalloonTip(10000, Text, "Something went wrong inside One Click Hotspot. " +
+            "It's still running; Diagnose, then View log, shows what happened.",
+            ToolTipIcon.Error);
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        Restyle();
+        base.OnLoad(e);
+        UiLayout.FitToScreen(this);
+    }
+
+    void ArrangeNetwork()
+    {
+        bool narrow = network.ClientSize.Width < qr.Width + Font.Height * 22 +
+            LogicalToDeviceUnits(20);
+        if (stacked == narrow)
+        {
+            return;
+        }
+        stacked = narrow;
+        network.SuspendLayout();
+        // Move the QR row before removing a column, and add the column before using it.
+        network.ColumnCount = narrow ? 1 : 2;
+        network.RowCount = narrow ? 2 : 1;
+        network.ColumnStyles.Clear();
+        network.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        if (!narrow)
+        {
+            network.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        }
+        network.SetCellPosition(join, new TableLayoutPanelCellPosition(narrow ? 0 : 1,
+            narrow ? 1 : 0));
+        join.Margin = narrow ? new Padding(0, LogicalToDeviceUnits(16), 0, 0) :
+            new Padding(LogicalToDeviceUnits(20), 0, 0, 0);
+        network.ResumeLayout(true);
+    }
+
+    void SizeColumns()
+    {
+        // Exactly the list's width, so the headings show no empty column after them.
+        int width = Math.Max(3, clients.ClientSize.Width);
+        clients.Columns[0].Width = width / 3;
+        clients.Columns[1].Width = width / 3;
+        clients.Columns[2].Width = width - 2 * (width / 3);
+    }
+
+    void RenderQr()
+    {
+        if (saved == null || qr.ClientSize.Width == 0 || qr.ClientSize.Height == 0)
+        {
+            return;
+        }
+        var old = qr.Image;
+        qr.Image = WifiQr.Render(WifiQr.Payload(saved.Ssid, saved.Passphrase),
+            Math.Min(qr.ClientSize.Width, qr.ClientSize.Height));
+        old?.Dispose();
+    }
+
+    async Task Initialize(bool atLogin)
+    {
+        os.Log("Started " + Support.About(os) + (atLogin ? ", at sign-in." : "."));
+        ReadKeep();
+        ReadStartup();
+        timer.Start();
+        // Together, on workers: the window paints and responds meanwhile.
+        await Task.WhenAll(ReadNetwork(), ReadSources(),
+            atLogin ? hotspot.TurnOn() : hotspot.Poll());
+    }
+
+    void ReadStartup()
+    {
+        try
+        {
+            startup.Checked = trayStartup.Checked = os.StartsAtSignIn();
+            startup.Enabled = trayStartup.Enabled = true;
+            startupNote.Text = "Windows can't start a hotspot before you sign in.";
+        }
+        catch (Exception)
+        {
+            startup.Enabled = trayStartup.Enabled = false;
+            startupNote.Text = "Windows didn't let the app read your startup setting.";
+        }
+    }
+
+    void SetStartup(bool on)
+    {
+        hotspot.SetStartup(on);
+        ReadStartup();
+    }
+
+    void ReadKeep()
+    {
+        try
+        {
+            bool? powerSaving = os.PowerSaving();
+            keep.Enabled = powerSaving.HasValue;
+            keep.Checked = powerSaving == false;
+        }
+        catch (Exception)
+        {
+            // The hotspot service can't say right now.
+            keep.Enabled = false;
+        }
+    }
+
+    async Task SetKeep()
+    {
+        keep.Enabled = false;
+        await hotspot.SetPowerSaving(!keep.Checked);
+        ReadKeep();
+    }
+
+    // On a worker, as Windows takes a moment to answer.
+    async Task ReadNetwork()
+    {
+        int read = ++networkReads;
+        AccessPoint ap;
+        try
+        {
+            ap = await os.ReadAsync(() => os.ReadAccessPoint(null));
+        }
+        catch (Exception)
+        {
+            // No connection to read it through yet; the next tick tries again.
+            return;
+        }
+        // A newer read, such as the one after a save, wins.
+        if (read != networkReads || IsDisposed)
+        {
+            return;
+        }
+        if (saved != null && ap.Ssid == saved.Ssid && ap.Passphrase == saved.Passphrase &&
+            ap.Band == saved.Band && ap.Security == saved.Security)
+        {
+            return;
+        }
+        // What the user is typing stays until it's saved.
+        bool editing = NetworkEdited();
+        saved = ap;
+        if (!editing)
+        {
+            ssid.Text = ap.Ssid;
+            password.Text = ap.Passphrase;
+            Fill(band, BandChoices(ap), ap.Band);
+            Fill(security, SecurityChoices(ap), ap.Security);
+        }
+        Buttons();
+        // Last, so the fields are filled even if it fails.
+        RenderQr();
+    }
+
+    // On a worker, or at once as the list opens, to show what it reads.
+    async Task ReadSources(bool now = false)
+    {
+        int read = ++sourceReads;
+        Func<(IReadOnlyList<SourceInfo> List, string Internet)> query = () =>
+            (os.Sources(), os.InternetSourceId());
+        (IReadOnlyList<SourceInfo> List, string Internet) sources;
+        try
+        {
+            sources = now ? query() : await os.ReadAsync(query);
+        }
+        catch (Exception)
+        {
+            // Windows can't list them while a driver resets; the list stays as it was.
+            return;
+        }
+        if (read != sourceReads || IsDisposed)
+        {
+            return;
+        }
+        string chosen = hotspot.ChosenSource;
+        Fill(source, SourceChoices(sources.List, sources.Internet, chosen),
+            source.Items.Count > 0 ? Selected(source) : chosen);
+        Buttons();
+    }
+
+    async Task SaveSettings()
+    {
+        saving = true;
+        Buttons();
+        string problem = null;
+        try
+        {
+            if (SourceEdited())
+            {
+                problem = await hotspot.ChooseSource(Selected(source));
+            }
+            if (NetworkEdited())
+            {
+                problem = await hotspot.SaveNetwork(ssid.Text, password.Text, Selected(band),
+                    Selected(security)) ?? problem;
+            }
+        }
+        finally
+        {
+            saving = false;
+            Buttons();
+        }
+        if (problem == null)
+        {
+            // Shows what Windows has now, such as WPA2 where WPA3 wasn't supported.
+            saved = null;
+        }
+        await ReadNetwork();
+        await ReadSources();
+        Buttons();
+    }
+
+    bool NetworkEdited() => saved != null && (ssid.Text != saved.Ssid ||
+        password.Text != saved.Passphrase || Selected(band) != saved.Band ||
+        Selected(security) != saved.Security);
+
+    bool SourceEdited() => source.Items.Count > 0 && Selected(source) != hotspot.ChosenSource;
+
+    void Buttons()
+    {
+        ssid.Enabled = password.Enabled = band.Enabled = saved != null && !saving;
+        security.Enabled = ssid.Enabled && security.Items.Count > 1;
+        source.Enabled = !saving && source.Items.Count > 1;
+        save.Enabled = !saving && (NetworkEdited() || SourceEdited());
+    }
+
+    static void Fill(ComboBox box, List<Choice> choices, string selected)
+    {
+        box.Items.Clear();
+        box.Items.AddRange(choices.ToArray());
+        box.SelectedItem = choices.FirstOrDefault(c => c.Id == selected) ??
+            choices.FirstOrDefault();
+    }
+
+    static string Selected(ComboBox box) => (box.SelectedItem as Choice)?.Id;
+
+    // The bands the adapter supports, or the usual ones when Windows can't say, and the
+    // one set now.
+    internal static List<Choice> BandChoices(AccessPoint ap)
+    {
+        var bands = ap.Bands.Length > 0 ? ap.Bands :
+            new[] { "Auto", "TwoPointFourGigahertz", "FiveGigahertz" };
+        return bands.Union(new[] { ap.Band }).Select(b =>
+        {
+            string name = Diagnostics.BandName(b);
+            return new Choice
+            {
+                Id = b,
+                Text = char.ToUpperInvariant(name[0]) + name.Substring(1) +
+                    (ap.Bands.Length == 0 || ap.Bands.Contains(b) ? "" : " (not supported)")
+            };
+        }).ToList();
+    }
+
+    // The security types the adapter supports and the one set now; none before
+    // Windows 11, which can't say.
+    internal static List<Choice> SecurityChoices(AccessPoint ap) =>
+        ap.Securities.Union(ap.Security == null ? new string[0] : new[] { ap.Security })
+            .Select(s => new Choice
+            {
+                Id = s,
+                Text = Diagnostics.SecurityName(s) +
+                    (ap.Securities.Contains(s) ? "" : " (not supported)")
+            }).ToList();
+
+    // Automatic first, naming what it shares now, then each connection with what makes
+    // it a poor choice. A remembered choice that isn't connected stays listed.
+    internal static List<Choice> SourceChoices(IReadOnlyList<SourceInfo> sources,
+        string internetId, string chosen)
+    {
+        var now = HotspotController.Pick(sources, internetId, null);
+        var choices = new List<Choice>
+        {
+            new Choice { Text = "Automatic" + (now == null ? "" : ": " + now.Label) }
+        };
+        choices.AddRange(sources.Select(s => new Choice
+        {
+            Id = s.Id,
+            Text = s.Label + (s.Hardware ? "" : ", a VPN or virtual adapter") +
+                (s.Internet ? "" : ", no internet")
+        }));
+        if (chosen != null && sources.All(s => s.Id != chosen))
+        {
+            choices.Add(new Choice
+            {
+                Id = chosen,
+                Text = "Your earlier choice, not connected now"
+            });
+        }
+        return choices;
+    }
+
+    void Render()
+    {
+        var now = hotspot.Status;
+        status.Text = now == HotspotStatus.On ? "Hotspot is on" :
+            hotspot.WaitSeconds > 0 ? "Waiting for internet: " + hotspot.WaitSeconds + " s" :
+            now == HotspotStatus.Starting ? "Turning on..." :
+            now == HotspotStatus.Stopping ? "Turning off..." :
+            now == HotspotStatus.Error ? "Hotspot problem" : "Hotspot is off";
+        toggle.Text = trayToggle.Text = hotspot.TurnsOff ? "&Turn off" : "&Turn on";
+        tray.Icon = Icon = now == HotspotStatus.On ? green :
+            now == HotspotStatus.Error ? red : grey;
+        var verdict = now == HotspotStatus.On ? Verdict.Pass : now == HotspotStatus.Error ?
+            Verdict.Fail : hotspot.WaitSeconds > 0 ? Verdict.Warn : Verdict.Skipped;
+        // Only on a change, so unchanged polls don't repaint.
+        if (verdict != shown)
+        {
+            shown = verdict;
+            header.BackColor = Theme.Tint(shown);
+            status.Invalidate();
+        }
+        int devices = hotspot.Clients.Count;
+        tray.Text = status.Text + (now != HotspotStatus.On ? "" :
+            ", " + devices + (devices == 1 ? " device" : " devices"));
+        // Once per change of state, not at each step of the countdown.
+        string state = hotspot.WaitSeconds > 0 ? "Waiting" : status.Text;
+        if (state != announced)
+        {
+            announced = state;
+            status.AccessibilityObject.RaiseAutomationNotification(
+                AutomationNotificationKind.Other, AutomationNotificationProcessing.MostRecent,
+                status.Text);
+        }
+        if (hotspot.Message != shownMessage)
+        {
+            shownMessage = hotspot.Message;
+            message.Text = shownMessage.Length == 0 ? "" :
+                DateTime.Now.ToShortTimeString() + "   " + shownMessage;
+            // Only when the message changes, so a repeated problem doesn't nag.
+            if (!Visible && !exiting && shownMessage.Length > 0)
+            {
+                tray.ShowBalloonTip(5000, Text, shownMessage,
+                    now == HotspotStatus.Error ? ToolTipIcon.Warning : ToolTipIcon.Info);
+            }
+        }
+        SetRows();
+    }
+
+    void SetRows()
+    {
+        var list = hotspot.Clients;
+        count.Text = "Connected devices: " + list.Count +
+            (hotspot.MaxClients > 0 ? " of " + hotspot.MaxClients : "");
+        var rows = list.OrderBy(c => c.Mac).Select(c => new[]
+        {
+            c.Name.Length == 0 ? "Unknown" : c.Name,
+            c.Address.Length == 0 ? "Unknown" : c.Address,
+            c.Mac
+        }).ToArray();
+        var values = rows.SelectMany(row => row).ToArray();
+        if (values.SequenceEqual(clientRows))
+        {
+            return;
+        }
+        clientRows = values;
+        clients.BeginUpdate();
+        clients.Items.Clear();
+        foreach (var row in rows)
+        {
+            clients.Items.Add(new ListViewItem(row));
+        }
+        clients.EndUpdate();
+    }
+
+    void ShowWindow()
+    {
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    void ShowDiagnose()
+    {
+        if (diagnoseForm == null || diagnoseForm.IsDisposed)
+        {
+            diagnoseForm = new DiagnoseForm(os, hotspot);
+        }
+        diagnoseForm.Show();
+        diagnoseForm.WindowState = FormWindowState.Normal;
+        diagnoseForm.Activate();
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == showMessage)
+        {
+            ShowWindow();
+        }
+        base.WndProc(ref m);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!exiting && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();
+        }
+        else
+        {
+            exiting = true;
+            timer.Stop();
+            tray.Visible = false;
+        }
+        base.OnFormClosing(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            // Static events: left attached, they would keep this form alive.
+            Microsoft.Win32.SystemEvents.PowerModeChanged -= Woke;
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged -= Rethemed;
+            timer.Dispose();
+            hotspot.Changed -= Render;
+            tips.Dispose();
+            // Gone on the second call: closing disposes the form, then Main does.
+            tray.ContextMenuStrip?.Dispose();
+            tray.Dispose();
+            green.Dispose();
+            grey.Dispose();
+            red.Dispose();
+            if (qr.Image != null)
+            {
+                qr.Image.Dispose();
+            }
+        }
+        base.Dispose(disposing);
+    }
+
+    [DllImport("user32.dll")]
+    static extern bool DestroyIcon(IntPtr icon);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern uint RegisterWindowMessage(string name);
+    [DllImport("user32.dll")]
+    static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")]
+    static extern bool AllowSetForegroundWindow(int processId);
+
+    static Icon StateIcon(Color color)
+    {
+        using (var bitmap = new Bitmap(32, 32))
+        using (var graphics = Graphics.FromImage(bitmap))
+        using (var brush = new SolidBrush(color))
+        {
+            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            graphics.FillEllipse(brush, 2, 2, 28, 28);
+            graphics.DrawEllipse(Pens.White, 3, 3, 26, 26);
+            var handle = bitmap.GetHicon();
+            try
+            {
+                using (var icon = Icon.FromHandle(handle))
+                {
+                    return (Icon)icon.Clone();
+                }
+            }
+            finally
+            {
+                DestroyIcon(handle);
+            }
+        }
+    }
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        // The EXE has no config file, so an older .NET Framework 4 would start it.
+        using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+            @"SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full"))
+        {
+            if (!(key?.GetValue("Release") is int release && release >= 528040))
+            {
+                MessageBox.Show("One Click Hotspot needs .NET Framework 4.8. You can download " +
+                    "it from https://dotnet.microsoft.com/download/dotnet-framework/net48",
+                    "One Click Hotspot", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+        }
+        if (args.Length >= 2 && args[0] == "--admin")
+        {
+            try
+            {
+                var ops = Encoding.UTF8.GetString(Convert.FromBase64String(args[1])).Split('\n');
+                return Admin.Execute(new WindowsPlatform(), ops);
+            }
+            catch (Exception)
+            {
+                // The app reports every step as failed, instead of Windows showing a crash.
+                return -1;
+            }
+        }
+        // Started at sign-in, by the Run entry's --tray: stay in the tray and turn the
+        // hotspot on.
+        bool atLogin = args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
+        bool first;
+        using (var instance = new System.Threading.Mutex(true, @"Local\OneClickHotspot", out first))
+        {
+            if (!first)
+            {
+                if (!atLogin)
+                {
+                    // ASFW_ANY, so the running copy can bring its window to the front.
+                    AllowSetForegroundWindow(-1);
+                    PostMessage(new IntPtr(0xffff), showMessage, IntPtr.Zero, IntPtr.Zero);
+                }
+                return 0;
+            }
+            Application.EnableVisualStyles();
+            // Now, so a missing or blocked library is one clear message, not errors
+            // throughout the app.
+            try
+            {
+                RuntimeHelpers.RunClassConstructor(typeof(NativeCore).TypeHandle);
+            }
+            catch (TypeInitializationException ex)
+            {
+                MessageBox.Show("One Click Hotspot couldn't load its native library:" +
+                    Environment.NewLine + Environment.NewLine + ex.InnerException.Message.Trim() +
+                    Environment.NewLine + Environment.NewLine + "Security software or an " +
+                    "app control policy may have blocked it, or the disk may be full.",
+                    "One Click Hotspot", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+            using (var form = new HotspotForm())
+            {
+                // Instead of .NET's error dialog.
+                Application.ThreadException += (s, e) => form.Crashed(e.Exception);
+                var handle = form.Handle;
+                if (!atLogin)
+                {
+                    form.Show();
+                }
+                form.FormClosed += (s, e) => Application.ExitThread();
+                form.BeginInvoke((Action)(async () => await form.Initialize(atLogin)));
+                Application.Run();
+            }
+        }
+        return 0;
+    }
+}
+
+// An item of a drop-down list: the value the app uses, and the text the user sees.
+sealed class Choice
+{
+    public string Id, Text;
+
+    public override string ToString() => Text;
+}
+
+// Every check with its verdict, and a button under each problem the app can fix. Like
+// the controller, it runs on the UI thread, which a slow check holds for a moment.
+sealed class DiagnoseForm : Form
+{
+    internal static readonly Dictionary<Verdict, string> Words = new Dictionary<Verdict, string>
+    {
+        { Verdict.Pass, "OK" },
+        { Verdict.Warn, "Warning" },
+        { Verdict.Fail, "Problem" },
+        { Verdict.Skipped, "Not checked" },
+        { Verdict.CantCheck, "Can't check" }
+    };
+    readonly IWindows os;
+    readonly HotspotController hotspot;
+    readonly Label summary = new Label();
+    readonly ResultList list = new ResultList();
+    readonly Button export = new Button(), viewLog = new Button();
+    readonly Button again = new Button(), close = new Button();
+    Font bold;
+    // The checks listed now, for the support bundle.
+    List<Check> shown = new List<Check>();
+
+    public DiagnoseForm(IWindows os, HotspotController hotspot)
+    {
+        SuspendLayout();
+        this.os = os;
+        this.hotspot = hotspot;
+        Text = "Diagnose - One Click Hotspot";
+        ShowIcon = false;
+        Font = UiLayout.Body;
+        AutoScaleDimensions = new SizeF(96, 96);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(700, 600);
+        MinimumSize = new Size(460, 360);
+        StartPosition = FormStartPosition.CenterScreen;
+        var content = UiLayout.Column();
+        content.AutoSize = false;
+        content.Dock = DockStyle.Fill;
+        // 20 at the bottom with the buttons' margin, which spaces their rows when they wrap.
+        content.Padding = new Padding(20, 16, 20, 12);
+        content.RowCount = 3;
+        content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        Controls.Add(content);
+        UiLayout.Text(summary, "Checking...");
+        summary.Font = UiLayout.Strong;
+        summary.UseMnemonic = false;
+        summary.LiveSetting = AutomationLiveSetting.Polite;
+        summary.Margin = new Padding(0, 0, 0, 4);
+        list.Dock = DockStyle.Fill;
+        list.Margin = Padding.Empty;
+        list.FlowDirection = FlowDirection.TopDown;
+        list.WrapContents = false;
+        list.AutoScroll = true;
+        list.AccessibleName = "Results";
+        list.GotFocus += (s, e) => Invalidate();
+        list.LostFocus += (s, e) => Invalidate();
+        // Close at the right edge; the other actions at the left, wrapping when narrow.
+        // In a column of their own: nested in a table, they'd be measured fully wrapped.
+        content.ColumnCount = 2;
+        content.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var actions = new FlowLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Dock = DockStyle.Fill,
+            Margin = new Padding(0, 16, 0, 0),
+            WrapContents = true
+        };
+        UiLayout.Button(export, "&Export support bundle...", 190);
+        UiLayout.Button(viewLog, "View &log", 90);
+        UiLayout.Button(again, "&Check again", 120);
+        UiLayout.Button(close, "Close", 90);
+        foreach (var button in new[] { export, viewLog, again })
+        {
+            button.Margin = new Padding(0, 0, 8, 8);
+            actions.Controls.Add(button);
+        }
+        close.Margin = new Padding(0, 16, 0, 8);
+        content.Controls.Add(summary, 0, 0);
+        content.Controls.Add(list, 0, 1);
+        content.Controls.Add(actions, 0, 2);
+        content.Controls.Add(close, 1, 2);
+        content.SetColumnSpan(summary, 2);
+        content.SetColumnSpan(list, 2);
+        CancelButton = close;
+        close.Click += (s, e) => Close();
+        export.Click += (s, e) => Export();
+        viewLog.Click += (s, e) => ViewLog();
+        again.Click += async (s, e) => await Run(null);
+        Shown += async (s, e) => await Run(null);
+        ResumeLayout(true);
+    }
+
+    protected override void OnFontChanged(EventArgs e)
+    {
+        base.OnFontChanged(e);
+        var previous = bold;
+        bold = UiLayout.Typeface(Font.Size, true);
+        if (list != null)
+        {
+            foreach (var heading in list.Controls.OfType<Label>().Where(c => c.Font == previous))
+            {
+                heading.Font = bold;
+            }
+        }
+        previous?.Dispose();
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        Restyle();
+        base.OnLoad(e);
+        UiLayout.FitToScreen(this);
+    }
+
+    // The theme as last read, and each check's text in the secondary color.
+    public void Restyle()
+    {
+        Theme.Apply(this);
+        foreach (var text in list.Controls.OfType<Label>().Where(c => c.Font != bold))
+        {
+            text.ForeColor = Theme.Secondary;
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        // Around the results, where scrolling them can't smear it.
+        if (list.Focused && ShowFocusCues)
+        {
+            ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(list.Bounds, 3, 3),
+                ForeColor, BackColor);
+        }
+    }
+
+    // Runs every check and lists the results. A note, such as what a fix reported,
+    // replaces the count of problems.
+    public async Task Run(string note)
+    {
+        again.Enabled = export.Enabled = false;
+        summary.Text = "Checking...";
+        var checks = await Diagnostics.Run(os, hotspot);
+        if (IsDisposed)
+        {
+            return;
+        }
+        shown = checks;
+        os.Log("Diagnose: " + string.Join("; ", checks
+            .Where(c => c.Verdict == Verdict.Fail || c.Verdict == Verdict.Warn)
+            .Select(c => Words[c.Verdict] + ": " + c.Name).DefaultIfEmpty("no problems")) + ".");
+        list.SuspendLayout();
+        while (list.Controls.Count > 0)
+        {
+            list.Controls[0].Dispose();
+        }
+        // Problems first, then warnings, so they're seen without scrolling.
+        foreach (var check in checks.OrderBy(c => c.Verdict == Verdict.Fail ? 0 :
+            c.Verdict == Verdict.Warn ? 1 : 2))
+        {
+            Add(check);
+        }
+        list.ResumeLayout();
+        // The new fix buttons.
+        Theme.Apply(list);
+        int problems = checks.Count(c => c.Verdict == Verdict.Fail);
+        int warnings = checks.Count(c => c.Verdict == Verdict.Warn);
+        summary.Text = note ?? (problems + warnings == 0 ? "No problems found." :
+            "Found " + Count(problems, "problem") + " and " + Count(warnings, "warning") + ".");
+        again.Enabled = export.Enabled = true;
+    }
+
+    static string Count(int n, string what) => n + " " + what + (n == 1 ? "" : "s");
+
+    // The verdict's mark and words with the check's name, then its text and any fix,
+    // in line with the name.
+    void Add(Check check)
+    {
+        int indent = Font.Height * 3 / 2;
+        var heading = new Label
+        {
+            AutoSize = true,
+            UseMnemonic = false,
+            Font = bold,
+            Margin = new Padding(3, LogicalToDeviceUnits(16), 3, 0),
+            Padding = new Padding(indent, 0, 0, 0),
+            Text = Words[check.Verdict] + ": " + check.Name
+        };
+        heading.Paint += (s, e) =>
+            Theme.Mark(e.Graphics, check.Verdict, Font, 0, heading.Font.Height);
+        list.Controls.Add(heading);
+        list.Controls.Add(new Label
+        {
+            AutoSize = true,
+            UseMnemonic = false,
+            ForeColor = Theme.Secondary,
+            Margin = new Padding(3 + indent, LogicalToDeviceUnits(2), 3, 0),
+            Text = check.Text
+        });
+        if (check.Fix == null)
+        {
+            return;
+        }
+        var fix = new Button
+        {
+            AutoSize = true,
+            FlatStyle = FlatStyle.System,
+            UseMnemonic = false,
+            Margin = new Padding(3 + indent, LogicalToDeviceUnits(8), 3, 0),
+            Text = check.FixLabel,
+            AccessibleDescription = check.Name + ": " + check.Text
+        };
+        if (check.FixNeedsAdmin)
+        {
+            // The UAC shield, as Windows marks a button that asks for permission, and room
+            // for it and a gap after it: Windows draws the text touching it.
+            int gap = LogicalToDeviceUnits(8);
+            fix.Padding = new Padding(LogicalToDeviceUnits(18) + gap, 0, 0, 0);
+            fix.HandleCreated += (s, e) =>
+            {
+                SendMessage(fix.Handle, 0x160C, IntPtr.Zero, new IntPtr(1));
+                // BCM_SETTEXTMARGIN: left, top, right and bottom.
+                SendMessage(fix.Handle, 0x1604, IntPtr.Zero, new[] { gap, 1, 1, 1 });
+            };
+        }
+        fix.Click += async (s, e) => await Fix(check, fix);
+        list.Controls.Add(fix);
+    }
+
+    async Task Fix(Check check, Button fix)
+    {
+        if (check.Confirm != null && MessageBox.Show(this, check.Confirm, Text,
+            MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+        {
+            return;
+        }
+        fix.Enabled = false;
+        string note;
+        try
+        {
+            note = await check.Fix();
+        }
+        catch (Exception ex)
+        {
+            note = "The fix didn't work: " + ex.Message;
+        }
+        os.Log("Fix for " + check.Name + (note == null ? ": done." : ": see the window for details."));
+        // The window may have been closed while the fix ran.
+        if (!IsDisposed)
+        {
+            await Run(note);
+        }
+    }
+
+    void Export()
+    {
+        using (var dialog = new SaveFileDialog
+        {
+            FileName = "One Click Hotspot support " + DateTime.Now.ToString("yyyy-MM-dd HHmm"),
+            DefaultExt = "zip",
+            Filter = "Zip files (*.zip)|*.zip",
+            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
+        })
+        {
+            if (dialog.ShowDialog(this) != DialogResult.OK)
+            {
+                return;
+            }
+            try
+            {
+                Support.WriteBundle(dialog.FileName, os, shown);
+                summary.Text = "Saved the support bundle. It leaves out your network name, " +
+                    "password, and device and IP addresses.";
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                summary.Text = "The support bundle wasn't saved: " + ex.Message;
+            }
+        }
+    }
+
+    void ViewLog()
+    {
+        try
+        {
+            os.Open(Path.Combine(os.LogFolder(), Support.LogName));
+        }
+        catch (Win32Exception ex)
+        {
+            summary.Text = "The log didn't open: " + ex.Message;
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        // After the labels that use it.
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            bold?.Dispose();
+        }
+    }
+
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr window, int message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr window, int message, IntPtr w, int[] l);
+}
+
+// The Diagnose results, which the arrow and page keys scroll: a check without a fix has
+// nothing in it to focus.
+sealed class ResultList : FlowLayoutPanel
+{
+    bool reflowing;
+
+    public ResultList()
+    {
+        SetStyle(ControlStyles.Selectable, true);
+        TabStop = true;
+        DoubleBuffered = true;
+    }
+
+    protected override void OnClientSizeChanged(EventArgs e)
+    {
+        base.OnClientSizeChanged(e);
+        Reflow();
+    }
+
+    protected override void OnControlAdded(ControlEventArgs e)
+    {
+        base.OnControlAdded(e);
+        // The rows before it already fit.
+        Fit(e.Control);
+    }
+
+    void Reflow()
+    {
+        if (reflowing)
+        {
+            return;
+        }
+        reflowing = true;
+        SuspendLayout();
+        try
+        {
+            foreach (Control row in Controls)
+            {
+                Fit(row);
+            }
+        }
+        finally
+        {
+            ResumeLayout(true);
+            reflowing = false;
+        }
+    }
+
+    void Fit(Control row)
+    {
+        row.MaximumSize = new Size(Math.Max(1, ClientSize.Width - Padding.Horizontal -
+            SystemInformation.VerticalScrollBarWidth - row.Margin.Horizontal), 0);
+    }
+
+    protected override bool IsInputKey(Keys key) =>
+        key == Keys.Up || key == Keys.Down || base.IsInputKey(key);
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        int line = FontHeight * 2, page = ClientSize.Height - line;
+        int step = e.KeyCode == Keys.Up ? -line : e.KeyCode == Keys.Down ? line :
+            e.KeyCode == Keys.PageUp ? -page : e.KeyCode == Keys.PageDown ? page : 0;
+        AutoScrollPosition = new Point(0, step - AutoScrollPosition.Y);
+        base.OnKeyDown(e);
+    }
+}
+
+// The device list: double-buffered against flicker as it refreshes, with a note when
+// it's empty. Dark mode draws its column headings black on black, so they get the list's
+// text color.
+sealed class DeviceList : ListView
+{
+    const string Note = "No devices are connected.";
+
+    public DeviceList()
+    {
+        DoubleBuffered = true;
+    }
+
+    // LVM_GETHEADER
+    public IntPtr Header => SendMessage(Handle, 0x101F, IntPtr.Zero, IntPtr.Zero);
+
+    protected override void WndProc(ref Message m)
+    {
+        // The reflected LVN_GETEMPTYMARKUP: the text to center in an empty list.
+        if (m.Msg == 0x204E && Marshal.ReadInt32(m.LParam, 2 * IntPtr.Size) == -187)
+        {
+            // After the NMHDR: EMF_CENTERED, then the text and its terminating 0.
+            var text = (Note + "\0").ToCharArray();
+            Marshal.WriteInt32(m.LParam, 3 * IntPtr.Size, 1);
+            Marshal.Copy(text, 0, m.LParam + 3 * IntPtr.Size + 4, text.Length);
+            m.Result = new IntPtr(1);
+            return;
+        }
+        // WM_NOTIFY with NM_CUSTOMDRAW from the headings: ask to draw each one, then set
+        // its color.
+        if (m.Msg == 0x4E && Theme.Dark && Marshal.ReadIntPtr(m.LParam) == Header &&
+            Marshal.ReadInt32(m.LParam, 2 * IntPtr.Size) == -12)
+        {
+            int stage = Marshal.ReadInt32(m.LParam, 3 * IntPtr.Size);
+            if (stage == 0x10001)
+            {
+                SetTextColor(Marshal.ReadIntPtr(m.LParam, 4 * IntPtr.Size),
+                    ColorTranslator.ToWin32(ForeColor));
+            }
+            m.Result = new IntPtr(stage == 1 ? 0x20 : 0);
+            return;
+        }
+        base.WndProc(ref m);
+        // WM_PAINT: dark mode draws the note in a gray too dark to read, so it's drawn
+        // again over it, in the italic message font Windows uses.
+        if (m.Msg == 0xF && Theme.Dark && Items.Count == 0)
+        {
+            var headings = new int[4];
+            GetClientRect(Header, headings);
+            var area = new Rectangle(0, headings[3], ClientSize.Width,
+                ClientSize.Height - headings[3]);
+            using (var graphics = CreateGraphics())
+            using (var back = new SolidBrush(BackColor))
+            using (var system = SystemFonts.MessageBoxFont)
+            using (var italic = new Font(system, FontStyle.Italic))
+            {
+                graphics.FillRectangle(back, area);
+                TextRenderer.DrawText(graphics, Note, italic, area, Theme.Secondary,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+        }
+    }
+
+    [DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr window, int message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")]
+    static extern bool GetClientRect(IntPtr window, int[] rect);
+    [DllImport("gdi32.dll")]
+    static extern int SetTextColor(IntPtr dc, int color);
+}
+
+// Light or dark, following the app mode in Settings, in Windows 11's colors; high
+// contrast keeps the system colors. Microsoft documents reading the mode and darkening
+// the title bar (learn.microsoft.com/windows/apps/desktop/modernize/ui/apply-windows-themes),
+// not dark controls: they get the styles File Explorer and the file dialog use.
+static class Theme
+{
+    static readonly Color Back = Color.FromArgb(32, 32, 32);
+    static readonly Color Field = Color.FromArgb(43, 43, 43);
+    // The icon font for marks, at the size last drawn.
+    static Font marks;
+
+    // As last read. The device list checks it as it draws.
+    public static bool Dark { get; private set; }
+
+    public static bool HighContrast { get; private set; }
+
+    // A main button's fill: darker in light mode, under white text, and lighter in dark
+    // mode, under black, as Windows 11 draws one.
+    public static Color Accent { get; private set; }
+
+    // Text that explains rather than states.
+    public static Color Secondary => HighContrast ? SystemColors.ControlText :
+        Dark ? Color.FromArgb(207, 207, 207) : Color.FromArgb(94, 94, 94);
+
+    // Reads the mode, high contrast and the accent color; true if any of them changed.
+    public static bool Read()
+    {
+        var settings = new Windows.UI.ViewManagement.UISettings();
+        var c = settings.GetColorValue(Windows.UI.ViewManagement.UIColorType.Foreground);
+        bool contrast = SystemInformation.HighContrast;
+        // A light foreground means dark mode.
+        bool dark = !contrast && 5 * c.G + 2 * c.R + c.B > 8 * 128;
+        var a = settings.GetColorValue(dark ? Windows.UI.ViewManagement.UIColorType.AccentLight2 :
+            Windows.UI.ViewManagement.UIColorType.AccentDark1);
+        var accent = Color.FromArgb(a.R, a.G, a.B);
+        bool changed = dark != Dark || contrast != HighContrast || accent != Accent;
+        Dark = dark;
+        HighContrast = contrast;
+        Accent = accent;
+        return changed;
+    }
+
+    // Windows 11's success, caution, critical and neutral colors. High contrast has one
+    // color; the marks' shapes and the words tell the states apart.
+    public static Color Signal(Verdict v) => HighContrast ? SystemColors.ControlText :
+        Dark ? Pick(v, 0x6CCB5F, 0xFCE100, 0xFF99A4, 0x9D9D9D) :
+        Pick(v, 0x0F7B0F, 0x9D5D00, 0xC42B1C, 0x8A8A8A);
+
+    // The background of a message in that state, or the window's in high contrast.
+    public static Color Tint(Verdict v) => HighContrast ? Color.Empty :
+        Dark ? Pick(v, 0x393D1B, 0x433519, 0x442726, 0x2B2B2B) :
+        Pick(v, 0xDFF6DD, 0xFFF4CE, 0xFDE7E9, 0xFBFBFB);
+
+    static Color Pick(Verdict v, int pass, int warn, int fail, int other) =>
+        Color.FromArgb(255, Color.FromArgb(v == Verdict.Pass ? pass : v == Verdict.Warn ? warn :
+            v == Verdict.Fail ? fail : other));
+
+    // Windows 11's status icon at the left of a line of text: a circle, or a triangle
+    // for a warning, in the state's color, with a check, !, x, - or ? on it.
+    public static void Mark(Graphics g, Verdict v, Font body, int top, int line)
+    {
+        float size = body.Size * 8 / 7;
+        if (marks == null || marks.Size != size)
+        {
+            marks?.Dispose();
+            // Windows 10 and 11 have these glyphs.
+            marks = new Font("Segoe MDL2 Assets", size);
+        }
+        var at = new Point(0, top + (line - marks.Height) / 2);
+        char shape = (char)(v == Verdict.Warn ? 0xF139 : 0xF136);
+        char sign = (char)(v == Verdict.Pass ? 0xF13E : v == Verdict.Warn ? 0xF13B :
+            v == Verdict.Fail ? 0xF13D : v == Verdict.Skipped ? 0xF141 : 0xF142);
+        TextRenderer.DrawText(g, shape.ToString(), marks, at, Signal(v),
+            TextFormatFlags.NoPadding);
+        TextRenderer.DrawText(g, sign.ToString(), marks, at, HighContrast ?
+            SystemColors.Control : Dark ? Color.Black : Color.White, TextFormatFlags.NoPadding);
+    }
+
+    // The main action, filled with the accent color; high contrast keeps the system's
+    // button.
+    public static void Primary(Button button)
+    {
+        var page = Dark ? Back : SystemColors.Control;
+        button.FlatStyle = HighContrast ? FlatStyle.System : FlatStyle.Flat;
+        button.BackColor = HighContrast ? Color.Empty : Accent;
+        button.ForeColor = HighContrast ? Color.Empty : Dark ? Color.Black : Color.White;
+        button.FlatAppearance.BorderSize = 0;
+        button.FlatAppearance.MouseOverBackColor = Blend(Accent, page, 0.9f);
+        button.FlatAppearance.MouseDownBackColor = Blend(Accent, page, 0.8f);
+    }
+
+    static Color Blend(Color a, Color b, float t) => Color.FromArgb(
+        (int)(a.R * t + b.R * (1 - t)), (int)(a.G * t + b.G * (1 - t)),
+        (int)(a.B * t + b.B * (1 - t)));
+
+    // Colors the control and the controls in it, and styles those Windows has created.
+    public static void Apply(Control control)
+    {
+        if (control is Form || control is ToolStrip || control is TextBoxBase ||
+            control is ComboBox || control is ListView)
+        {
+            control.BackColor = !Dark ? Color.Empty : control is Form ? Back : Field;
+            control.ForeColor = Dark ? Color.White : Color.Empty;
+        }
+        if (control is Form && control.IsHandleCreated)
+        {
+            // DWMWA_USE_IMMERSIVE_DARK_MODE
+            int dark = Dark ? 1 : 0;
+            DwmSetWindowAttribute(control.Handle, 20, ref dark, sizeof(int));
+        }
+        else if (control.IsHandleCreated)
+        {
+            SetWindowTheme(control.Handle, !Dark ? null :
+                control is TextBoxBase || control is ComboBox ? "DarkMode_CFD" :
+                "DarkMode_Explorer", null);
+        }
+        if (control is ToolStrip && control.IsHandleCreated)
+        {
+            // DWMWA_WINDOW_CORNER_PREFERENCE: small round corners, as Microsoft's
+            // rounded-corners guide does for a ContextMenuStrip. Windows 10 ignores it.
+            int round = 3;
+            DwmSetWindowAttribute(control.Handle, 33, ref round, sizeof(int));
+        }
+        if (control is DeviceList list && list.IsHandleCreated)
+        {
+            SetWindowTheme(list.Header, Dark ? "DarkMode_ItemsView" : null, null);
+        }
+        foreach (Control child in control.Controls)
+        {
+            Apply(child);
+        }
+    }
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value,
+        int size);
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    static extern int SetWindowTheme(IntPtr window, string app, string ids);
+}
+
+// Menus as Windows 11 draws them: a quiet, rounded highlight under the menu's own text
+// color. High contrast keeps the system's highlight.
+sealed class MenuRenderer : ToolStripSystemRenderer
+{
+    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+    {
+        if (Theme.HighContrast || !e.Item.Selected || !e.Item.Enabled)
+        {
+            base.OnRenderMenuItemBackground(e);
+            return;
+        }
+        int r = e.Item.Height / 4;
+        var box = new Rectangle(4, 1, e.Item.Width - 9, e.Item.Height - 3);
+        using (var path = new System.Drawing.Drawing2D.GraphicsPath())
+        using (var brush = new SolidBrush(Theme.Dark ? Color.FromArgb(61, 61, 61) :
+            Color.FromArgb(224, 224, 224)))
+        {
+            path.AddArc(box.Left, box.Top, 2 * r, 2 * r, 180, 90);
+            path.AddArc(box.Right - 2 * r, box.Top, 2 * r, 2 * r, 270, 90);
+            path.AddArc(box.Right - 2 * r, box.Bottom - 2 * r, 2 * r, 2 * r, 0, 90);
+            path.AddArc(box.Left, box.Bottom - 2 * r, 2 * r, 2 * r, 90, 90);
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            e.Graphics.FillPath(brush, path);
+        }
+    }
+
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+    {
+        if (!Theme.HighContrast && e.Item.Enabled)
+        {
+            e.TextColor = e.ToolStrip.ForeColor;
+        }
+        base.OnRenderItemText(e);
+    }
+}
+
+// The log records what the app did and what Windows said, never the network name or
+// password, and keeps about the newest 1 MB in two files. The support bundle hides the
+// network name, password, and MAC and IP addresses too.
+static class Support
+{
+    public const string LogName = "OneClickHotspot.log", OldLogName = "OneClickHotspot.1.log";
+    public const int LogLimit = 512 * 1024;
+
+    // Appends a line, first moving a full log to the old file.
+    public static void Append(string folder, string text)
+    {
+        try
+        {
+            Directory.CreateDirectory(folder);
+            string path = Path.Combine(folder, LogName);
+            if (File.Exists(path) && new FileInfo(path).Length >= LogLimit)
+            {
+                string old = Path.Combine(folder, OldLogName);
+                File.Delete(old);
+                File.Move(path, old);
+            }
+            File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss  ") + text +
+                Environment.NewLine);
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        {
+            // A full disk or a locked file must not stop the hotspot.
+        }
+    }
+
+    internal static string About(IWindows os)
+    {
+        return "One Click Hotspot version " + typeof(Support).Assembly.GetName().Version +
+            " on " + RuntimeInformation.OSDescription.Trim() + " (" +
+            RuntimeInformation.OSArchitecture + "), " + RuntimeInformation.FrameworkDescription +
+            (os.IsAdmin() ? ", administrator" : ", standard user");
+    }
+
+    // Hides network names, the password, and MAC, IPv4 and IPv6 addresses. Versions,
+    // times and the last part of ids look alike but stay.
+    internal static string Redact(string text, IEnumerable<string> names, string passphrase)
+    {
+        if (!string.IsNullOrEmpty(passphrase))
+        {
+            text = text.Replace(passphrase, "[password]");
+        }
+        // Longest first, so a name inside another doesn't leave part of it.
+        foreach (string name in names.Where(n => !string.IsNullOrEmpty(n))
+            .OrderByDescending(n => n.Length))
+        {
+            // Whole words only, so a short name doesn't take letters out of other words.
+            text = Regex.Replace(text, @"(?<!\w)" + Regex.Escape(name) + @"(?!\w)",
+                "[network name]");
+        }
+        text = Regex.Replace(text, @"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b|" +
+            @"(?<!-)\b[0-9A-Fa-f]{12}\b", "[MAC address]");
+        const string octet = @"(?:25[0-5]|2[0-4]\d|1?\d?\d)";
+        text = Regex.Replace(text, @"(?<!version )\b(?:" + octet + @"\.){3}" + octet + @"\b",
+            "[IPv4 address]");
+        // Hex groups with "::" or at least three colons, so times don't match.
+        return Regex.Replace(text, @"(?<![\w:])(?=[0-9A-Fa-f:]*(?:::|:[0-9A-Fa-f]*:" +
+            @"[0-9A-Fa-f]*:))[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%\w+)?(?![\w:])",
+            "[IPv6 address]");
+    }
+
+    // A zip of the app and Windows versions, the checks and the log.
+    public static void WriteBundle(string path, IWindows os, IEnumerable<Check> checks)
+    {
+        AccessPoint ap;
+        try
+        {
+            ap = os.ReadAccessPoint(null);
+        }
+        catch (Exception)
+        {
+            // Windows can't say now; the log and the checks never hold them anyway.
+            ap = new AccessPoint();
+        }
+        // Windows names Wi-Fi and cellular connections after their networks, and the log
+        // and checks name the connection shared.
+        var names = new List<string> { ap.Ssid };
+        try
+        {
+            names.AddRange(os.Sources().Where(s => s.IanaType == 71 || s.IanaType == 243 ||
+                s.IanaType == 244).Select(s => s.Name));
+        }
+        catch (Exception)
+        {
+            // Windows can't list them while a driver resets.
+        }
+        string gap = Environment.NewLine + Environment.NewLine;
+        var files = new Dictionary<string, string>
+        {
+            { "about.txt", About(os) },
+            {
+                "diagnostics.txt", string.Join(gap, checks.Select(c =>
+                    DiagnoseForm.Words[c.Verdict] + ": " + c.Name + Environment.NewLine +
+                    c.Text + (c.Fix == null ? "" : Environment.NewLine + "Fix offered: " +
+                    c.FixLabel)))
+            }
+        };
+        foreach (string name in new[] { OldLogName, LogName })
+        {
+            string log = Path.Combine(os.LogFolder(), name);
+            if (File.Exists(log))
+            {
+                files[name] = File.ReadAllText(log);
+            }
+        }
+        using (var zip = new ZipArchive(File.Create(path), ZipArchiveMode.Create))
+        {
+            using (var resource = typeof(Support).Assembly.GetManifestResourceStream("THIRD-PARTY-NOTICES.txt.gz"))
+            using (var unzip = new GZipStream(resource, CompressionMode.Decompress))
+            using (var entry = zip.CreateEntry("THIRD-PARTY-NOTICES.txt", CompressionLevel.Optimal).Open())
+            {
+                unzip.CopyTo(entry);
+            }
+            foreach (var file in files)
+            {
+                using (var writer = new StreamWriter(zip.CreateEntry(file.Key).Open()))
+                {
+                    writer.Write(Redact(file.Value, names, ap.Passphrase));
+                }
+            }
+        }
+    }
+}
+
+enum HotspotStatus
+{
+    Off,
+    Starting,
+    On,
+    Stopping,
+    Error
+}
+
+interface IClock
+{
+    long Ms { get; }
+    Task Delay(int milliseconds);
+}
+
+sealed class SystemClock : IClock
+{
+    readonly Stopwatch watch = Stopwatch.StartNew();
+
+    public long Ms => watch.ElapsedMilliseconds;
+
+    public Task Delay(int milliseconds) => Task.Delay(milliseconds);
+}
+
+// Turns the hotspot on and off, and keeps it on while the user wants it on. It runs on
+// the UI thread and reaches Windows only through IWindows, so tests drive it with fakes.
+sealed class HotspotController
+{
+    const int StartAttempts = 4, StopAttempts = 3, InternetWaitMs = 120000;
+    const int DropLimit = 3, DropWindowMs = 60000, StuckMs = 45000;
+    // Windows' power saving turns a hotspot off after 5 minutes with no devices.
+    const int IdleOffMs = 300000, HealthMs = 60000;
+    const string Busy = "Wait until the hotspot has finished turning on or off.";
+    readonly IWindows os;
+    readonly IClock clock;
+    readonly Queue<long> drops = new Queue<long>();
+    // state: the latest one read; last: the one at the previous poll, to spot drops.
+    TetherState state = TetherState.Unknown, last = TetherState.Unknown;
+    long transitionSince = -1;
+    // When the hotspot last had devices or came on; when its health was last checked;
+    // until when drops don't count, as the network settles after waking or a change.
+    long activeMs, checkedMs, graceUntil;
+    // The connection this app started the hotspot on, and Windows' internet connection
+    // then; null when the hotspot was started elsewhere.
+    string sharing, sharingVia;
+    bool busy, queued, started, failed, polling;
+    long revision;
+    // What the log last recorded.
+    HotspotStatus loggedStatus;
+
+    public HotspotController(IWindows os, IClock clock)
+    {
+        this.os = os;
+        this.clock = clock;
+    }
+
+    public event Action Changed;
+
+    public HotspotStatus Status { get; private set; }
+
+    public bool Wanted { get; private set; }
+
+    // The latest thing to tell the user, in plain words, or "".
+    public string Message { get; private set; } = "";
+
+    public IReadOnlyList<ClientInfo> Clients { get; private set; } = new ClientInfo[0];
+
+    public int MaxClients { get; private set; }
+
+    // While waiting for an internet connection to share, the seconds left; otherwise 0.
+    public int WaitSeconds { get; private set; }
+
+    // The connection the user chose to share, or null to choose automatically.
+    public string ChosenSource => os.ReadSetting("source");
+
+    // Asks the user a yes/no question. Unset, the answer is no.
+    public Func<string, Task<bool>> Ask;
+
+    public bool TurnsOff => Wanted || Status == HotspotStatus.On;
+
+    public Task Toggle() => TurnsOff ? TurnOff() : TurnOn();
+
+    public Task TurnOn()
+    {
+        Wanted = true;
+        failed = false;
+        Message = "";
+        drops.Clear();
+        return Apply();
+    }
+
+    // Never refused: a start in progress finishes, then the hotspot is stopped.
+    public Task TurnOff()
+    {
+        Wanted = false;
+        failed = false;
+        Message = "";
+        drops.Clear();
+        return Apply();
+    }
+
+    // The PC woke from sleep or hibernation. Windows turned the hotspot off and may do
+    // so again while the network comes back; the next poll turns it back on.
+    public void Resumed()
+    {
+        revision++;
+        os.Log("The PC woke from sleep or hibernation.");
+        transitionSince = -1;
+        graceUntil = clock.Ms + DropWindowMs;
+    }
+
+    public async Task Poll()
+    {
+        if (busy || polling)
+        {
+            return;
+        }
+        polling = true;
+        try { await PollCore(); }
+        finally { polling = false; }
+    }
+
+    async Task PollCore()
+    {
+        long version = revision;
+        long now = clock.Ms;
+        bool checkHealth = now - checkedMs >= HealthMs;
+        bool follow = Wanted && sharing != null;
+        var snapshot = await os.ReadAsync(() =>
+        {
+            var current = os.Tether(null);
+            var clients = current.State == TetherState.On ? os.Clients(null) : new ClientInfo[0];
+            string internet = follow ? os.InternetSourceId() : null;
+            string health = current.State == TetherState.On && checkHealth ? Unhealthy() : null;
+            return (Info: current, Clients: clients, Internet: internet, Health: health);
+        });
+        // A user's click or resume while a read was in flight wins over this snapshot.
+        if (busy || revision != version) { return; }
+        var info = snapshot.Info;
+        state = info.State;
+        if (state != TetherState.Unknown)
+        {
+            // It was on, or had just been started, and now isn't. A 3 s poll can miss a
+            // short On, so a start followed by Off counts too.
+            bool wasUp = last == TetherState.On || started && state == TetherState.Off;
+            if (wasUp && state != TetherState.On && Wanted && now >= graceUntil)
+            {
+                drops.Enqueue(now);
+            }
+            if (state != TetherState.Transition)
+            {
+                started = false;
+            }
+            last = state;
+        }
+        transitionSince = state != TetherState.Transition ? -1 :
+            transitionSince < 0 ? now : transitionSince;
+        while (drops.Count > 0 && now - drops.Peek() > DropWindowMs)
+        {
+            drops.Dequeue();
+        }
+        bool stuck = transitionSince >= 0 && now - transitionSince > StuckMs;
+        if (Wanted && (drops.Count >= DropLimit || stuck))
+        {
+            Wanted = false;
+            await Apply();
+            Fail((stuck ? "Windows got stuck turning the hotspot on or off" :
+                "The hotspot turned itself off " + DropLimit + " times in a minute") +
+                ", so One Click Hotspot stopped trying.");
+            return;
+        }
+        if (Wanted && state == TetherState.Off)
+        {
+            Message = IdledOff(now) ? "Windows turned the hotspot off after 5 minutes " +
+                "with no devices, so One Click Hotspot turned it back on. To stop this, " +
+                "choose Keep hotspot on with no devices." :
+                "Windows turned the hotspot off, so One Click Hotspot turned it back on.";
+            await Apply();
+            return;
+        }
+        MaxClients = info.MaxClients;
+        Clients = snapshot.Clients;
+        if (Clients.Count > 0)
+        {
+            activeMs = now;
+        }
+        if (Wanted && state == TetherState.On && sharing != null &&
+            snapshot.Internet != sharingVia)
+        {
+            await Follow(now);
+            return;
+        }
+        if (state == TetherState.On && now - checkedMs >= HealthMs)
+        {
+            checkedMs = now;
+            Message = snapshot.Health ?? Message;
+        }
+        Update();
+    }
+
+    bool IdledOff(long now) => now - activeMs >= IdleOffMs && os.PowerSaving() == true;
+
+    // Windows moved its internet to another connection. Drops while the network settles
+    // don't count, and the hotspot moves if another connection is now the one to share.
+    async Task Follow(long now)
+    {
+        sharingVia = os.InternetSourceId();
+        graceUntil = now + DropWindowMs;
+        var pick = Pick(Sources(), sharingVia, ChosenSource);
+        if (pick == null || pick.Id == sharing)
+        {
+            Update();
+            return;
+        }
+        if (await Restart() == null)
+        {
+            Message = "The internet connection changed, so the hotspot now shares " +
+                pick.Label + ".";
+            Update();
+        }
+    }
+
+    // Runs on a worker: a failed DNS lookup must not block buttons or tray clicks.
+    string Unhealthy()
+    {
+        try
+        {
+            if (os.Service("ipnat").ExitCode == 31)
+            {
+                return Diagnostics.NatStuck;
+            }
+            // Without internet on this PC, lookups fail for a reason the user can see.
+            return os.DnsAnswers(os.IcsGateway()) || os.InternetSourceId() == null ? null :
+                "Devices on the hotspot can't look up websites, because this PC isn't " +
+                "answering their requests (DNS). Diagnose shows what may be blocking it.";
+        }
+        catch (Exception)
+        {
+            // Windows didn't answer; checked again in a minute.
+            return null;
+        }
+    }
+
+    // Windows takes an SSID of 1-32 bytes and a passphrase of 8-63 printable ASCII
+    // characters. Anything else is refused here, before Windows sees it.
+    internal static string NetworkProblem(string ssid, string passphrase)
+    {
+        int problem = NativeCore.Validate(ssid, passphrase);
+        if (problem == 1)
+        {
+            return "The network name must be 1 to 32 bytes long. Accented letters, " +
+                "other alphabets and emoji take 2 to 4 bytes each.";
+        }
+        if (problem == 2)
+        {
+            return "The password must be 8 to 63 characters, using only English letters, " +
+                "digits, spaces and the symbols on a US keyboard.";
+        }
+        return null;
+    }
+
+    // The connection to share: the user's choice while it has internet; otherwise a
+    // physical adapter with internet, the one Windows uses first, as devices on a hotspot
+    // sharing a VPN or virtual adapter often get no internet. Null when nothing has
+    // internet.
+    internal static SourceInfo Pick(IEnumerable<SourceInfo> sources, string internetId,
+        string chosen)
+    {
+        return NativeCore.Pick(sources, internetId, chosen);
+    }
+
+    // Shares this connection from now on, or chooses automatically when null. A running
+    // hotspot restarts to switch. Returns what went wrong, or null.
+    public async Task<string> ChooseSource(string id)
+    {
+        if (busy)
+        {
+            Message = Busy;
+            Update();
+            return Message;
+        }
+        os.WriteSetting("source", id);
+        return os.Tether(null).State == TetherState.On ? await Restart() : null;
+    }
+
+    // Stops the hotspot and starts it again, as switching connections needs. Returns
+    // what went wrong, or null.
+    async Task<string> Restart()
+    {
+        await TurnOff();
+        if (!failed)
+        {
+            await TurnOn();
+        }
+        return failed ? Message : null;
+    }
+
+    // A null band or security stays as it is. Returns what went wrong, or null.
+    public async Task<string> SaveNetwork(string ssid, string passphrase, string band = null,
+        string security = null)
+    {
+        string problem = NetworkProblem(ssid, passphrase);
+        if (problem != null || busy)
+        {
+            Message = problem ?? Busy;
+            Update();
+            return Message;
+        }
+        busy = true;
+        revision++;
+        // Windows applies the settings at the next start, so a running hotspot restarts.
+        bool restart = os.Tether(null).State == TetherState.On;
+        Update();
+        string error = null;
+        try
+        {
+            var ap = os.ReadAccessPoint(null);
+            band = band ?? ap.Band;
+            security = security ?? ap.Security;
+            // An adapter without WPA3 can't start a WPA3 hotspot; every adapter has WPA2.
+            string unsupported = ap.Securities.Length > 0 &&
+                !ap.Securities.Contains(security) ? security : null;
+            security = unsupported == null ? security : "Wpa2";
+            if (restart)
+            {
+                await Stop();
+            }
+            ap.Ssid = ssid;
+            ap.Passphrase = passphrase;
+            ap.Band = band;
+            ap.Security = security;
+            await os.WriteAccessPoint(null, ap);
+            Message = unsupported == null ? "Saved the hotspot settings." :
+                "Saved the hotspot settings with WPA2 security, because this Wi-Fi adapter " +
+                "doesn't support " + Diagnostics.SecurityName(unsupported) + ".";
+        }
+        catch (Exception ex)
+        {
+            error = "The hotspot settings weren't changed: " + ex.Message;
+            Message = error;
+        }
+        busy = false;
+        // A turn on or off clicked meanwhile wins over the restart.
+        if (restart && !queued)
+        {
+            Wanted = true;
+        }
+        if (restart || queued)
+        {
+            await Apply();
+            return error;
+        }
+        state = os.Tether(null).State;
+        Update();
+        return error;
+    }
+
+    // Returns what went wrong, or null.
+    public async Task<string> SetPowerSaving(bool on)
+    {
+        try
+        {
+            bool? now = os.PowerSaving();
+            if (now == null || now == on)
+            {
+                return null;
+            }
+            await os.SetPowerSaving(on);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Message = "Power saving wasn't changed: " + ex.Message;
+            Update();
+            return Message;
+        }
+    }
+
+    // Turns start at sign-in on or off. Returns what went wrong, or null.
+    public string SetStartup(bool on)
+    {
+        try
+        {
+            os.SetStartup(on);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Message = "Start at sign-in wasn't changed: " + ex.Message;
+            Update();
+            return Message;
+        }
+    }
+
+    internal static string Explain(TetherResult result)
+    {
+        switch (result.Status)
+        {
+            case "WiFiDeviceOff":
+                return "Wi-Fi is off. Turn on Wi-Fi and turn off airplane mode, then try again.";
+            case "MobileBroadbandDeviceOff":
+                return "The cellular connection being shared is turned off.";
+            case "EntitlementCheckFailure":
+            case "EntitlementCheckTimeout":
+                return "Your mobile carrier didn't allow sharing this connection.";
+            case "OperationInProgress":
+                return "Windows was still busy turning the hotspot on or off.";
+            case "BluetoothDeviceOff":
+                return "Windows is set to share over Bluetooth, and Bluetooth is off.";
+            case "NetworkLimitedConnectivity":
+                return "The connection being shared has no internet access.";
+            case "RadioRestriction":
+                return "Windows isn't allowing the Wi-Fi radio to run a hotspot right now.";
+            case "BandInterference":
+                return "The hotspot's Wi-Fi band clashes with the Wi-Fi network this PC " +
+                    "uses for internet. Set the hotspot band to Any.";
+            case "Timeout":
+                return "Windows didn't answer within a minute.";
+            default:
+                return result.Message.Length > 0 ? "Windows said: " + result.Message :
+                    "Windows didn't say why (" + result.Status + ").";
+        }
+    }
+
+    async Task Apply()
+    {
+        if (busy)
+        {
+            queued = true;
+            Update();
+            return;
+        }
+        busy = true;
+        revision++;
+        do
+        {
+            queued = false;
+            // What this operation does to the hotspot must not count as drops.
+            last = TetherState.Unknown;
+            started = false;
+            transitionSince = -1;
+            Update();
+            try
+            {
+                await (Wanted ? Start() : Stop());
+            }
+            catch (Exception ex)
+            {
+                Wanted = false;
+                Fail("Something unexpected went wrong: " + ex.Message);
+            }
+        } while (queued);
+        busy = false;
+        state = os.Tether(null).State;
+        if (state == TetherState.On)
+        {
+            // Turned on, or found on: idle time and health count from now.
+            activeMs = checkedMs = clock.Ms;
+        }
+        Update();
+    }
+
+    async Task Start()
+    {
+        sharing = null;
+        try
+        {
+            var radio = await os.WifiRadio();
+            if (radio.Allowed && radio.Present && !radio.On)
+            {
+                await os.TurnOnWifiRadio();
+            }
+        }
+        catch (Exception)
+        {
+            // Not fatal: if Wi-Fi stays off, the start below says so in plain words.
+        }
+        if (os.Tether(null).State == TetherState.On)
+        {
+            started = true;
+            return;
+        }
+        var source = await Source();
+        if (source == null || !await Consent(source))
+        {
+            return;
+        }
+        var result = new TetherResult();
+        for (int attempt = 1; attempt <= StartAttempts && Wanted; attempt++)
+        {
+            result = await os.Start(source.Id);
+            if (result.Ok || result.Status == "AlreadyOn")
+            {
+                started = true;
+                sharing = source.Id;
+                sharingVia = os.InternetSourceId();
+                return;
+            }
+            if (attempt < StartAttempts && Wanted)
+            {
+                await clock.Delay(2000 * attempt);
+            }
+        }
+        if (Wanted)
+        {
+            Wanted = false;
+            Fail("The hotspot didn't turn on. " + Explain(result));
+        }
+    }
+
+    // Waits up to 2 minutes for a connection with internet to share, as one may be
+    // reconnecting. Null when none came, or the user turned the hotspot off meanwhile.
+    async Task<SourceInfo> Source()
+    {
+        long end = clock.Ms + InternetWaitMs;
+        while (true)
+        {
+            var sources = Sources();
+            var source = Pick(sources, os.InternetSourceId(), ChosenSource);
+            if (source != null || !Wanted || clock.Ms >= end)
+            {
+                WaitSeconds = 0;
+                if (source == null && Wanted)
+                {
+                    Wanted = false;
+                    Fail("The hotspot didn't turn on. " + Diagnostics.NoInternet(sources));
+                }
+                return Wanted ? source : null;
+            }
+            WaitSeconds = (int)((end - clock.Ms + 999) / 1000);
+            Update();
+            await clock.Delay(2000);
+        }
+    }
+
+    // Listing the connections fails while a driver is resetting; then only the one
+    // Windows uses for internet is known.
+    IReadOnlyList<SourceInfo> Sources()
+    {
+        try
+        {
+            return os.Sources();
+        }
+        catch (Exception)
+        {
+            string id = os.InternetSourceId();
+            return id == null ? new SourceInfo[0] :
+                new[] { new SourceInfo { Id = id, Internet = true } };
+        }
+    }
+
+    // Devices on the hotspot use a metered connection's data, so sharing one needs the
+    // user's yes: once per connection, and again when roaming.
+    async Task<bool> Consent(SourceInfo source)
+    {
+        string cost = Diagnostics.DataCost(source);
+        string key = "metered-ok " + source.Id + (source.Roaming ? " roaming" : "");
+        if (cost == null || os.ReadSetting(key) != null)
+        {
+            return true;
+        }
+        if (Ask == null || !await Ask(cost + " Turn on the hotspot anyway?"))
+        {
+            Wanted = false;
+            Message = "The hotspot stayed off, so it won't use " + source.Label + "'s data.";
+            return false;
+        }
+        os.WriteSetting(key, "yes");
+        return true;
+    }
+
+    async Task Stop()
+    {
+        var result = new TetherResult();
+        for (int attempt = 1; attempt <= StopAttempts; attempt++)
+        {
+            if (os.Tether(null).State == TetherState.Off)
+            {
+                return;
+            }
+            result = await os.Stop(null);
+            if (result.Ok)
+            {
+                return;
+            }
+            if (attempt < StopAttempts)
+            {
+                await clock.Delay(2000 * attempt);
+            }
+        }
+        Fail("Windows didn't confirm that the hotspot is off. " + Explain(result) +
+            " You can also turn it off in Settings > Network & internet > Mobile hotspot.");
+    }
+
+    void Fail(string text)
+    {
+        failed = true;
+        Message = text;
+        Update();
+    }
+
+    void Update()
+    {
+        Status = busy || state == TetherState.Transition ?
+                (Wanted ? HotspotStatus.Starting : HotspotStatus.Stopping) :
+            state == TetherState.On ? HotspotStatus.On :
+            failed ? HotspotStatus.Error : HotspotStatus.Off;
+        // The log gets each change the user is shown, once.
+        if (Status != loggedStatus)
+        {
+            loggedStatus = Status;
+            os.Log("Status: " + Status);
+        }
+        Changed?.Invoke();
+    }
+}
+
+// Fixes that need administrator rights run in a second copy of this exe, started
+// through a UAC prompt with the operations on its command line:
+// - service <name>: give it back its Windows start type if disabled, then start it;
+// - adapter-power <id>: stop Windows turning the Wi-Fi adapter off to save power;
+// - device-restart <id> and device-enable <id>, for the Wi-Fi adapter only.
+static class Admin
+{
+    static readonly Dictionary<string, string> DefaultStart = new Dictionary<string, string>
+    {
+        { "icssvc", "demand" },
+        { "SharedAccess", "demand" },
+        { "wlansvc", "auto" }
+    };
+
+    // App side. Returns null when every operation worked, else what to tell the user.
+    public static async Task<string> Run(IWindows os, IList<string> ops)
+    {
+        int? code = await os.Elevate(ops);
+        if (code == null)
+        {
+            return "You declined the administrator prompt, so nothing was changed.";
+        }
+        var failed = ops.Where((op, i) => code < 0 || code >= 1 << ops.Count ||
+            (code & 1 << i) != 0).Select(Describe).ToList();
+        return failed.Count == 0 ? null : "Windows didn't allow " +
+            string.Join(", or ", failed) + ".";
+    }
+
+    static string Describe(string op)
+    {
+        string[] words = op.Split(' ');
+        switch (words[0])
+        {
+            case "service":
+                return "starting the " + (words[1] == "icssvc" ? "Windows Mobile Hotspot" :
+                    words[1] == "wlansvc" ? "WLAN AutoConfig" : "Internet Connection Sharing") +
+                    " service";
+            case "adapter-power":
+                return "stopping Windows from turning off the Wi-Fi adapter to save power";
+            case "device-enable":
+                return "turning on the Wi-Fi adapter";
+            default:
+                return "restarting the Wi-Fi adapter";
+        }
+    }
+
+    // Helper side, elevated. Returns a bit per failed operation.
+    public static int Execute(IWindows os, IList<string> ops)
+    {
+        int failed = 0;
+        for (int i = 0; i < ops.Count; i++)
+        {
+            string[] op = ops[i].Split(' ');
+            try
+            {
+                if (!Valid(os, op))
+                {
+                    throw new ArgumentException(ops[i]);
+                }
+                Apply(os, op);
+            }
+            catch (Exception)
+            {
+                failed |= 1 << i;
+            }
+        }
+        return failed;
+    }
+
+    // Only known services, and only the Wi-Fi adapter, so a crafted command line can't
+    // turn this into a general admin tool.
+    static bool Valid(IWindows os, string[] op)
+    {
+        return op.Length == 2 && (op[0] == "service" ? DefaultStart.ContainsKey(op[1]) :
+            new[] { "adapter-power", "device-restart", "device-enable" }.Contains(op[0]) &&
+            op[1] == os.WifiAdapter().InstanceId);
+    }
+
+    static void Apply(IWindows os, string[] op)
+    {
+        switch (op[0])
+        {
+            case "service":
+                if (os.Service(op[1]).StartMode == "disabled")
+                {
+                    os.SetServiceStartMode(op[1], DefaultStart[op[1]]);
+                }
+                os.StartService(op[1]);
+                break;
+            case "adapter-power":
+                os.SetAdapterPower(op[1], false);
+                break;
+            case "device-enable":
+                os.EnableDevice(op[1]);
+                break;
+            default:
+                os.RestartDevice(op[1]);
+                break;
+        }
+    }
+}
+
+enum Verdict
+{
+    Pass,
+    Warn,
+    Fail,
+    // Not checked now: it needs something that failed above, or the hotspot on.
+    Skipped,
+    // No supported Windows API can tell; the text says so and what to look for instead.
+    CantCheck
+}
+
+// One line of the Diagnose screen. Fix is null when the app can't fix it; otherwise it
+// returns what to tell the user, or null when the fix worked.
+sealed class Check
+{
+    public int Mode;
+    public string Name = "", Text = "";
+    public Verdict Verdict;
+    public string FixLabel;
+    public bool FixNeedsAdmin;
+    public Func<Task<string>> Fix;
+    // Asked before the fix runs, or null.
+    public string Confirm;
+}
+
+// Checks this PC for each way the hotspot can fail, numbered as the failure modes in
+// the spec. Checks only read; a fix runs when its button is clicked. Of mode 15, only
+// restarts are checked: recovery handles sleep, network changes and updates.
+static class Diagnostics
+{
+    static readonly Dictionary<string, string> BandNames = new Dictionary<string, string>
+    {
+        { "Auto", "any band" },
+        { "TwoPointFourGigahertz", "2.4 GHz" },
+        { "FiveGigahertz", "5 GHz" },
+        { "SixGigahertz", "6 GHz" }
+    };
+
+    internal static string BandName(string band) =>
+        BandNames.TryGetValue(band, out var name) ? name : band;
+
+    internal static string SecurityName(string security) =>
+        security == "Wpa3TransitionMode" ? "WPA3/WPA2" : security.ToUpperInvariant();
+
+    public static async Task<List<Check>> Run(IWindows os, HotspotController hotspot)
+    {
+        // Each fact is read once. When Windows doesn't answer, every check that needs
+        // the fact says so.
+        var adapter = new Lazy<AdapterInfo>(os.WifiAdapter);
+        var sources = new Lazy<IReadOnlyList<SourceInfo>>(os.Sources);
+        var internet = new Lazy<SourceInfo>(() =>
+        {
+            string id = os.InternetSourceId();
+            return sources.Value.FirstOrDefault(s => s.Id == id);
+        });
+        // What turning the hotspot on would share.
+        var shared = new Lazy<SourceInfo>(() => HotspotController.Pick(sources.Value,
+            os.InternetSourceId(), hotspot.ChosenSource));
+        var ap = new Lazy<AccessPoint>(() => os.ReadAccessPoint(null));
+        var radio = os.WifiRadio();
+        try
+        {
+            await radio;
+        }
+        catch (Exception)
+        {
+            // The check that needs it reports it.
+        }
+        return await os.ReadAsync(() =>
+        {
+            var tether = os.Tether(null);
+            var clients = tether.State == TetherState.On ? os.Clients(null) : new ClientInfo[0];
+            var checks = new List<Check>();
+            void Add(int mode, string name, Action<Check> check)
+            {
+                var c = new Check { Mode = mode, Name = name };
+                try
+                {
+                    check(c);
+                }
+                catch (Exception ex)
+                {
+                    c = new Check
+                    {
+                        Mode = mode,
+                        Name = name,
+                        Verdict = Verdict.CantCheck,
+                        Text = "Windows didn't answer: " + ex.Message
+                    };
+                }
+                checks.Add(c);
+            }
+            Add(1, "Wi-Fi adapter", c => Adapter(c, os, adapter.Value));
+            Add(2, "Wi-Fi", c => WifiSwitch(c, os, radio.GetAwaiter().GetResult()));
+            Add(3, "Mobile Hotspot service", c => Service(c, os, "icssvc"));
+            Add(3, "Internet Connection Sharing service", c => Service(c, os, "SharedAccess"));
+            Add(3, "WLAN AutoConfig service", c => Service(c, os, "wlansvc"));
+            Add(3, "Internet sharing driver", c => Nat(c, os));
+            Add(4, "Internet connection", c => Internet(c, shared.Value, sources.Value));
+            Add(5, "Connection shared", c =>
+                Shared(c, hotspot, shared.Value, internet.Value, sources.Value));
+            Add(6, "Hotspot power saving", c => PowerSaving(c, os, hotspot));
+            Add(7, "Wi-Fi adapter power saving", c => AdapterPower(c, os, adapter.Value));
+            Add(8, "Wi-Fi band", c => Band(c, ap.Value, sources.Value, hotspot));
+            Add(9, "Network name and password", c => Network(c, ap.Value, hotspot));
+            Add(10, "Sharing allowed", c => Policy(c, os, shared.Value));
+            Add(11, "Address range", c => Subnet(c, os, sources.Value));
+            Add(12, "Addresses and name lookups", c => Traffic(c, os, tether, clients));
+            Add(13, "Connected devices", c => Devices(c, tether));
+            Add(14, "Data costs", c => Metered(c, shared.Value));
+            Add(15, "After a restart", c => Restarts(c, os, hotspot));
+            Add(16, "Mobile hotspot settings page", c => SettingsPage(c, os, checks));
+            Add(17, "Permissions", c => Permissions(c, os));
+            return checks;
+        });
+    }
+
+    // 1. Missing, turned off in Device Manager (code 22), or failed (any other code).
+    static void Adapter(Check c, IWindows os, AdapterInfo adapter)
+    {
+        if (adapter.Name.Length == 0)
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = "Windows can't find a Wi-Fi adapter, and a hotspot needs one. If this " +
+                "PC uses a USB Wi-Fi adapter, plug it in; otherwise look under Network " +
+                "adapters in Device Manager.";
+            return;
+        }
+        string driver = adapter.DriverVersion.Length == 0 ? "" : " Its driver is version " +
+            adapter.DriverVersion + (adapter.DriverDate.Length == 0 ? "" : ", from " +
+            adapter.DriverDate) + ".";
+        if (adapter.Problem == 0)
+        {
+            c.Text = adapter.Name + " is working." + driver;
+            return;
+        }
+        c.Verdict = Verdict.Fail;
+        if (adapter.Problem == 22)
+        {
+            c.Text = adapter.Name + " is turned off in Device Manager.";
+            Elevated(c, os, "Turn on the Wi-Fi adapter",
+                "device-enable " + adapter.InstanceId);
+            return;
+        }
+        c.Text = adapter.Name + " isn't working (Windows error code " + adapter.Problem +
+            "). Restarting it usually helps. If the problem comes back, update its driver " +
+            "from Settings > Windows Update > Advanced options > Optional updates, or from " +
+            "the PC or adapter maker's website." + driver;
+        Elevated(c, os, "Restart the Wi-Fi adapter", "device-restart " + adapter.InstanceId);
+    }
+
+    // 2. Wi-Fi switched off, or airplane mode. The Radios API needs no administrator.
+    static void WifiSwitch(Check c, IWindows os, RadioInfo radio)
+    {
+        if (!radio.Allowed)
+        {
+            c.Verdict = Verdict.CantCheck;
+            c.Text = "Windows doesn't let One Click Hotspot see or switch Wi-Fi. Allow it in " +
+                "Settings > Privacy & security > Radios, or turn on Wi-Fi from the network " +
+                "icon on the taskbar.";
+            c.FixLabel = "Open Radios settings";
+            c.Fix = () => Open(os, "ms-settings:privacy-radios");
+        }
+        else if (!radio.Present)
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = "Windows has no Wi-Fi to switch on, because the Wi-Fi adapter is " +
+                "missing or not working.";
+        }
+        else if (!radio.On)
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = radio.AllOff ? "Airplane mode is on, so Wi-Fi is off." : "Wi-Fi is off.";
+            c.FixLabel = "Turn on Wi-Fi";
+            c.Fix = async () => await os.TurnOnWifiRadio() ? null :
+                "Windows didn't turn on Wi-Fi. Turn it on from the network icon on the taskbar.";
+        }
+        else
+        {
+            c.Text = "Wi-Fi is on.";
+        }
+    }
+
+    // 3. Mobile Hotspot and Internet Connection Sharing start when needed, so only
+    // disabled is a fault; WLAN AutoConfig must also be running.
+    static void Service(Check c, IWindows os, string name)
+    {
+        var service = os.Service(name);
+        if (!service.Exists)
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = "The " + c.Name + " isn't part of this copy of Windows, so the hotspot " +
+                "can't run.";
+        }
+        else if (service.StartMode == "disabled")
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = "The " + c.Name + " is disabled, so Windows can't run the hotspot.";
+            Elevated(c, os, "Turn the service back on", "service " + name);
+        }
+        else if (name == "wlansvc" && !service.Running)
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = "The WLAN AutoConfig service isn't running, so Wi-Fi doesn't work.";
+            Elevated(c, os, "Start the service", "service " + name);
+        }
+        else
+        {
+            c.Text = "The " + c.Name + " is " + (service.Running ? "running." : "ready.");
+        }
+    }
+
+    // 3. After some Wi-Fi driver resets, the NAT driver can't load again (exit code 31)
+    // until Windows restarts. Devices then join but get no internet.
+    internal const string NatStuck = "Windows' internet sharing driver is stuck, usually " +
+        "after the Wi-Fi driver reset itself. Devices can join the hotspot but get no " +
+        "internet until the PC restarts. Choose Restart: Shut down doesn't clear it when " +
+        "Fast Startup is on.";
+
+    static void Nat(Check c, IWindows os)
+    {
+        if (os.Service("ipnat").ExitCode != 31)
+        {
+            c.Text = "Windows' internet sharing driver is working.";
+            return;
+        }
+        c.Verdict = Verdict.Fail;
+        c.Text = NatStuck;
+        c.FixLabel = "Restart the PC";
+        c.Confirm = "Restart the PC now? Save your work in other apps first.";
+        c.Fix = () =>
+        {
+            os.RestartPc();
+            return Task.FromResult<string>(null);
+        };
+    }
+
+    // 4. Nothing to share. Turning on waits 2 minutes for a connection; this only
+    // reports.
+    static void Internet(Check c, SourceInfo shared, IReadOnlyList<SourceInfo> sources)
+    {
+        if (shared == null)
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = NoInternet(sources);
+            return;
+        }
+        c.Text = "This PC is connected to the internet.";
+    }
+
+    // Why there's nothing to share. Virtual adapters are always connected, so only
+    // physical ones are named.
+    internal static string NoInternet(IEnumerable<SourceInfo> sources)
+    {
+        var local = sources.FirstOrDefault(s => s.Hardware);
+        return local == null ? "This PC isn't connected to the internet, so there's " +
+            "nothing to share. Connect to Wi-Fi or plug in a network cable." : local.Label +
+            " is connected but has no internet access, so there's nothing to share. If the " +
+            "network has a sign-in page, sign in from a browser; otherwise connect to " +
+            "another network.";
+    }
+
+    // 5. VPN and virtual adapters (WireGuard, Surfshark, NordVPN, Tailscale, Hyper-V and
+    // WSL vEthernet) aren't hardware. Devices on a hotspot sharing one, or on a PC whose
+    // internet goes through one, often get no internet. Whether a VPN passes their
+    // traffic can't be checked from here.
+    static void Shared(Check c, HotspotController hotspot, SourceInfo shared,
+        SourceInfo internet, IReadOnlyList<SourceInfo> sources)
+    {
+        if (shared == null)
+        {
+            c.Verdict = Verdict.Skipped;
+            c.Text = "Needs an internet connection.";
+            return;
+        }
+        c.Text = "The hotspot shares " + shared.Label + ".";
+        var vpn = new[] { shared, internet }.FirstOrDefault(s => s != null && !s.Hardware);
+        if (vpn == null)
+        {
+            return;
+        }
+        c.Verdict = Verdict.Warn;
+        c.Text += (vpn == shared ? " It's" : " This PC's internet goes through " +
+            vpn.Label + ",") + " a VPN or virtual adapter, so devices on the hotspot may " +
+            "connect but get no internet.";
+        // Only the user's choice puts a VPN ahead of a physical adapter.
+        var automatic = HotspotController.Pick(sources, internet?.Id, null);
+        if (vpn == shared && automatic.Hardware)
+        {
+            c.FixLabel = "Share " + automatic.Label + " instead";
+            c.Fix = () => hotspot.ChooseSource(null);
+            return;
+        }
+        c.Text += " If that happens, disconnect the VPN while you use the hotspot.";
+    }
+
+    // 6. Windows turns the hotspot off after 5 minutes with no devices.
+    static void PowerSaving(Check c, IWindows os, HotspotController hotspot)
+    {
+        bool? on = os.PowerSaving();
+        if (on == null)
+        {
+            c.Verdict = Verdict.CantCheck;
+            c.Text = "Windows didn't say whether it turns the hotspot off when no devices " +
+                "are connected.";
+        }
+        else if (on.Value)
+        {
+            c.Verdict = Verdict.Warn;
+            c.Text = "Windows turns the hotspot off after 5 minutes with no devices connected.";
+            c.FixLabel = "Keep the hotspot on";
+            c.Fix = () => hotspot.SetPowerSaving(false);
+        }
+        else
+        {
+            c.Text = "Windows keeps the hotspot on when no devices are connected.";
+        }
+    }
+
+    // 7. Device Manager's "Allow the computer to turn off this device to save power".
+    // The change applies when the adapter restarts, so the fix restarts it.
+    static void AdapterPower(Check c, IWindows os, AdapterInfo adapter)
+    {
+        if (adapter.Name.Length == 0)
+        {
+            c.Verdict = Verdict.Skipped;
+            c.Text = "Needs a Wi-Fi adapter.";
+            return;
+        }
+        string power = os.AdapterPowerManagement(adapter.InstanceId);
+        if (power == "blocked")
+        {
+            c.Text = "Windows never turns the Wi-Fi adapter off to save power.";
+            return;
+        }
+        c.Verdict = power == "allowed" ? Verdict.Warn : Verdict.CantCheck;
+        c.Text = (power == "allowed" ? "Windows may turn the Wi-Fi adapter off to save " +
+            "power, which drops the hotspot." : "Windows didn't say whether it may turn " +
+            "the Wi-Fi adapter off to save power, which would drop the hotspot.") +
+            " The fix restarts the adapter, so Wi-Fi drops for a few seconds.";
+        Elevated(c, os, "Stop Windows turning it off", "adapter-power " + adapter.InstanceId,
+            "device-restart " + adapter.InstanceId);
+    }
+
+    // 8. A band the adapter can't use, or one that differs from the Wi-Fi network this
+    // PC is on, shared or not: many adapters can only use one band at a time. Whether the
+    // devices joining support 5 or 6 GHz can't be checked from this PC.
+    static void Band(Check c, AccessPoint ap, IReadOnlyList<SourceInfo> sources,
+        HotspotController hotspot)
+    {
+        // The hotspot's own adapter is virtual, so it isn't taken for a Wi-Fi network.
+        var wifi = sources.FirstOrDefault(s => s.IanaType == 71 && s.Hardware);
+        string band = BandName(ap.Band);
+        if (ap.Bands.Length > 0 && !ap.Bands.Contains(ap.Band))
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = "The hotspot is set to " + band + ", which this Wi-Fi adapter can't use.";
+        }
+        else if (ap.Band != "Auto" && wifi?.WifiBand != null && wifi.WifiBand != band)
+        {
+            c.Verdict = Verdict.Warn;
+            c.Text = "This PC is on a " + wifi.WifiBand + " Wi-Fi network and the " +
+                "hotspot is set to " + band + ". Many adapters can only use one band at a " +
+                "time, so the hotspot may not start.";
+        }
+        else if (ap.Band != "Auto" && wifi != null && wifi.WifiBand == null)
+        {
+            c.Verdict = Verdict.CantCheck;
+            c.Text = "Windows won't say which band this PC's Wi-Fi network uses while " +
+                "location access is off, so a clash with the hotspot's " + band + " can't " +
+                "be checked. If the hotspot won't start, use any band.";
+        }
+        else
+        {
+            c.Text = "The hotspot uses " + band + "." + (band.StartsWith("2.4") ||
+                ap.Band == "Auto" ? "" : " Whether your devices support it can't be " +
+                "checked from here; if one can't see the hotspot, choose 2.4 GHz.");
+            return;
+        }
+        c.FixLabel = "Use any band";
+        c.Fix = () => hotspot.SaveNetwork(ap.Ssid, ap.Passphrase, "Auto");
+    }
+
+    // 9. A name or password Windows won't take, or a security type the adapter doesn't
+    // support. Whether the devices joining support WPA3 can't be checked from this PC.
+    static void Network(Check c, AccessPoint ap, HotspotController hotspot)
+    {
+        string problem = HotspotController.NetworkProblem(ap.Ssid, ap.Passphrase);
+        if (problem != null)
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = problem + " Change it in the main window.";
+        }
+        else if (ap.Security != null && !ap.Securities.Contains(ap.Security))
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = "The hotspot is set to " + SecurityName(ap.Security) + " security, which " +
+                "this Wi-Fi adapter doesn't support.";
+            c.FixLabel = "Use WPA2";
+            c.Fix = () => hotspot.SaveNetwork(ap.Ssid, ap.Passphrase, null, "Wpa2");
+        }
+        else
+        {
+            c.Text = "The network name and password are valid." + (ap.Security != "Wpa3" ?
+                "" : " The hotspot uses WPA3, which older devices can't join, and that " +
+                "can't be checked from here; if one can't connect, use WPA2.");
+        }
+    }
+
+    // 10. Sharing turned off by the organization (Group Policy or MDM), the carrier or
+    // the Windows edition. Explained only: getting round a policy isn't the app's call.
+    static void Policy(Check c, IWindows os, SourceInfo shared)
+    {
+        var policy = os.Policies();
+        string capability = shared?.Capability ?? "Enabled";
+        c.Verdict = Verdict.Fail;
+        if (policy.MdmInternetSharing == 0)
+        {
+            c.Text = "Your organization's device management has turned off internet " +
+                "sharing on this PC. Only your IT department can turn it back on.";
+        }
+        else if (policy.ShowSharedAccessUi == 0 || capability == "DisabledByGroupPolicy")
+        {
+            c.Text = "A Group Policy on this PC prohibits internet connection sharing. Only " +
+                "your IT department or an administrator of this PC can change it.";
+        }
+        else if (capability == "DisabledByOperator" ||
+            capability == "DisabledByRequiredAppNotInstalled")
+        {
+            c.Text = "Your mobile carrier doesn't allow sharing this connection" +
+                (capability == "DisabledByOperator" ? "." : " without its app installed.");
+        }
+        else if (capability == "DisabledBySku")
+        {
+            c.Text = "This edition of Windows doesn't include the mobile hotspot.";
+        }
+        else if (capability == "DisabledByHardwareLimitation")
+        {
+            c.Text = "Windows says the Wi-Fi adapter or its driver can't run a hotspot. A " +
+                "newer driver may add it.";
+        }
+        else if (capability != "Enabled" && capability != "Unknown")
+        {
+            c.Text = "Windows says this connection can't be shared (" + capability + ").";
+        }
+        else
+        {
+            c.Verdict = Verdict.Pass;
+            c.Text = "Nothing on this PC prevents sharing.";
+        }
+    }
+
+    // 11. The hotspot gives devices addresses in the ICS range, 192.168.137.0/24 unless
+    // changed. A network this PC is on that overlaps it breaks their internet.
+    // Explained only: the fix is on that network's router.
+    static void Subnet(Check c, IWindows os, IReadOnlyList<SourceInfo> sources)
+    {
+        string gateway = os.IcsGateway();
+        string range = gateway.Substring(0, gateway.LastIndexOf('.') + 1) + "x";
+        var clash = sources.FirstOrDefault(s => s.Addresses.Any(a => Overlaps(a, gateway)));
+        if (clash == null)
+        {
+            c.Text = "The hotspot's address range (" + range + ") is free.";
+            return;
+        }
+        c.Verdict = Verdict.Fail;
+        c.Text = clash.Label + " uses the same addresses as the hotspot (" + range + "), " +
+            "so devices on the hotspot can't reach the internet. Change the address range " +
+            "on that network's router, for example to 192.168.1.x, or connect this PC to " +
+            "another network.";
+    }
+
+    // Whether an address/prefix overlaps the gateway's /24, apart from the gateway itself
+    // (the hotspot's own adapter).
+    internal static bool Overlaps(string cidr, string gateway)
+    {
+        return NativeCore.Overlaps(cidr, gateway);
+    }
+
+    // 12. Security software blocking the hotspot's DNS or DHCP. DNS is asked directly;
+    // a DHCP block can only be inferred from devices that have no address.
+    static void Traffic(Check c, IWindows os, TetherInfo tether,
+        IReadOnlyList<ClientInfo> clients)
+    {
+        if (tether.State != TetherState.On)
+        {
+            c.Verdict = Verdict.Skipped;
+            c.Text = "Turn the hotspot on to check that devices get addresses and can look " +
+                "up websites.";
+            return;
+        }
+        var firewalls = os.Firewalls();
+        string blamed = "Security software or a firewall rule may be blocking " +
+            (firewalls.Count == 0 ? "it" : "it (found: " + string.Join(", ", firewalls) + ")");
+        if (!os.DnsAnswers(os.IcsGateway()))
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = "Devices on the hotspot can't look up websites, because this PC isn't " +
+                "answering their requests (DNS). " + blamed + ". Allow Internet Connection " +
+                "Sharing, or DNS on port 53, for the hotspot network.";
+        }
+        else if (clients.Any(client => client.Address.Length == 0))
+        {
+            c.Verdict = Verdict.Warn;
+            c.Text = "A device has joined but hasn't been given an address. If that lasts, " +
+                blamed.Substring(0, 1).ToLowerInvariant() + blamed.Substring(1) + ": " +
+                "allow DHCP on ports 67 and 68. A DHCP block can't be checked directly.";
+        }
+        else
+        {
+            c.Text = "Devices get addresses and can look up websites.";
+        }
+    }
+
+    // 13. Windows lets at most MaxClients (8) devices join.
+    static void Devices(Check c, TetherInfo tether)
+    {
+        int max = tether.MaxClients > 0 ? tether.MaxClients : 8;
+        if (tether.State != TetherState.On)
+        {
+            c.Text = "Up to " + max + " devices can join.";
+        }
+        else if (tether.Clients >= max)
+        {
+            c.Verdict = Verdict.Warn;
+            c.Text = "The hotspot is full: " + tether.Clients + " of " + max + " devices, " +
+                "the most Windows allows. Disconnect one to make room.";
+        }
+        else
+        {
+            c.Text = tether.Clients + " of " + max + " devices connected.";
+        }
+    }
+
+    // 14. Devices on the hotspot use this connection's data allowance. Turning on asks
+    // first.
+    static void Metered(Check c, SourceInfo shared)
+    {
+        if (shared == null)
+        {
+            c.Verdict = Verdict.Skipped;
+            c.Text = "Needs an internet connection.";
+            return;
+        }
+        string cost = DataCost(shared);
+        c.Verdict = cost == null ? Verdict.Pass : Verdict.Warn;
+        c.Text = cost ?? shared.Label + " isn't metered.";
+    }
+
+    // What sharing this connection costs, or null when it's unmetered.
+    internal static string DataCost(SourceInfo source)
+    {
+        if (source.Cost != "Fixed" && source.Cost != "Variable" && !source.Cellular &&
+            !source.Roaming && !source.OverDataLimit)
+        {
+            return null;
+        }
+        return source.Label + (source.Cellular ? " is a cellular connection" :
+            " is set as metered") + ", so devices on the hotspot use your data allowance." +
+            (source.Roaming ? " You're roaming, which can cost extra." : "") +
+            (source.OverDataLimit ? " You're already over your data limit." : "");
+    }
+
+    // 15. After a restart, the hotspot comes back only if the app starts at sign-in. The
+    // hotspot belongs to the signed-in user, so Windows can't start it before sign-in.
+    static void Restarts(Check c, IWindows os, HotspotController hotspot)
+    {
+        if (os.StartsAtSignIn())
+        {
+            c.Text = "After a restart, the hotspot turns on once you sign in. Windows " +
+                "doesn't allow it before sign-in.";
+            return;
+        }
+        c.Verdict = Verdict.Warn;
+        c.Text = "After a restart, the hotspot stays off until you turn it on, because " +
+            "start at sign-in is off.";
+        c.FixLabel = "Start at sign-in";
+        c.Fix = () => Task.FromResult(hotspot.SetStartup(true));
+    }
+
+    // 16. Whether the Settings page opens can't be checked from this PC. It needs the
+    // Wi-Fi adapter and the services, which are checked above.
+    static void SettingsPage(Check c, IWindows os, IReadOnlyList<Check> earlier)
+    {
+        if (earlier.Any(e => (e.Mode == 1 || e.Mode == 3) && e.Verdict == Verdict.Fail))
+        {
+            c.Verdict = Verdict.Fail;
+            c.Text = "The Mobile hotspot page in Settings stays blank or won't open until " +
+                "the Wi-Fi adapter and service problems above are fixed.";
+            return;
+        }
+        c.Verdict = Verdict.CantCheck;
+        c.Text = "Whether the Mobile hotspot page in Settings opens can't be checked from " +
+            "here, but the adapter and services it needs are working.";
+        c.FixLabel = "Open the page";
+        c.Fix = () => Open(os, "ms-settings:network-mobilehotspot");
+    }
+
+    // 17. Everything else works for a standard user; fixes that need administrator
+    // rights are marked and ask through UAC.
+    static void Permissions(Check c, IWindows os)
+    {
+        c.Text = os.IsAdmin() ? "One Click Hotspot is running as administrator." :
+            "One Click Hotspot runs without administrator rights. Fixes marked with a " +
+            "shield ask Windows for permission first.";
+    }
+
+    static void Elevated(Check c, IWindows os, string label, params string[] ops)
+    {
+        c.FixLabel = label;
+        c.FixNeedsAdmin = true;
+        c.Fix = () => Admin.Run(os, ops);
+    }
+
+    static Task<string> Open(IWindows os, string target)
+    {
+        os.Open(target);
+        return Task.FromResult<string>(null);
+    }
+}
+
+enum TetherState
+{
+    Unknown,
+    Off,
+    On,
+    Transition
+}
+
+sealed class TetherInfo
+{
+    public TetherState State;
+    public int Clients, MaxClients;
+}
+
+// Status is a TetheringOperationStatus name, or Timeout or Error.
+sealed class TetherResult
+{
+    public string Status = "", Message = "";
+
+    public bool Ok
+    {
+        get { return Status == "Success"; }
+    }
+}
+
+// A connected network the hotspot could share.
+sealed class SourceInfo
+{
+    public string Id = "", Name = "", Description = "";
+    public int IanaType;
+    public bool Hardware, Internet, Roaming, OverDataLimit, Cellular;
+    public string Cost = "Unknown", Capability = "Enabled";
+    public string[] Addresses = new string[0];
+    public string WifiBand;
+
+    public string Label => Description.Length > 0 && Description != Name ?
+        Name + " (" + Description + ")" : Name;
+}
+
+sealed class AccessPoint
+{
+    public string Ssid = "", Passphrase = "", Band = "Auto", Security;
+    public string[] Bands = new string[0], Securities = new string[0];
+}
+
+sealed class ClientInfo
+{
+    public string Mac = "", Name = "", Address = "";
+}
+
+sealed class AdapterInfo
+{
+    public string Name = "", InstanceId = "", DriverVersion = "", DriverDate = "";
+    public int Problem;
+}
+
+sealed class RadioInfo
+{
+    public bool Allowed, Present, On, AllOff;
+}
+
+sealed class ServiceInfo
+{
+    public bool Exists, Running;
+    // sc.exe's names: auto, delayed-auto, demand or disabled.
+    public string StartMode = "";
+    public int ExitCode;
+}
+
+sealed class PolicyInfo
+{
+    public int? MdmInternetSharing, ShowSharedAccessUi;
+}
+
+// The thin layer over Windows. Each member maps onto one WinRT, WMI, service,
+// registry or Win32 call, so the logic above it can be tested with a fake. Start and
+// Stop report failures in their result instead of throwing; Tether and Clients return
+// Unknown or nothing when Windows can't answer. A null sourceId means the connection
+// Windows uses for internet.
+interface IWindows
+{
+    // Potentially blocking reads run away from the window thread; fakes stay deterministic.
+    Task<T> ReadAsync<T>(Func<T> read);
+    IReadOnlyList<SourceInfo> Sources();
+    string InternetSourceId();
+    TetherInfo Tether(string sourceId);
+    Task<TetherResult> Start(string sourceId);
+    Task<TetherResult> Stop(string sourceId);
+    AccessPoint ReadAccessPoint(string sourceId);
+    Task WriteAccessPoint(string sourceId, AccessPoint ap);
+    IReadOnlyList<ClientInfo> Clients(string sourceId);
+    bool? PowerSaving();
+    Task SetPowerSaving(bool enabled);
+    Task<RadioInfo> WifiRadio();
+    Task<bool> TurnOnWifiRadio();
+    AdapterInfo WifiAdapter();
+    string AdapterPowerManagement(string instanceId);
+    ServiceInfo Service(string name);
+    PolicyInfo Policies();
+    string IcsGateway();
+    IReadOnlyList<string> Firewalls();
+    bool DnsAnswers(string gateway);
+    bool IsAdmin();
+    // The app's own settings for this user; null when unset. Writing null removes one.
+    string ReadSetting(string name);
+    void WriteSetting(string name, string value);
+    // The app's log: appends a line, and the folder that holds it.
+    void Log(string text);
+    string LogFolder();
+    // Opens a Settings page (an ms-settings: link) or a file.
+    void Open(string target);
+    // Like Start > Restart: apps with unsaved work can still hold it up.
+    void RestartPc();
+    // Start at sign-in, for this user.
+    bool StartsAtSignIn();
+    void SetStartup(bool on);
+    // Starts this exe with these operations through a UAC prompt. Returns its exit
+    // code, or null when the user declined.
+    Task<int?> Elevate(IList<string> ops);
+    // Need administrator rights; run in the elevated copy.
+    void SetServiceStartMode(string name, string mode);
+    void StartService(string name);
+    void SetAdapterPower(string instanceId, bool allowed);
+    void RestartDevice(string instanceId);
+    void EnableDevice(string instanceId);
+}
+
+static class Wait
+{
+    // Windows calls can hang while the Wi-Fi driver is resetting; give up on them
+    // so the app never freezes waiting.
+    public static async Task<T> Within<T>(Task<T> task, int milliseconds, string what)
+    {
+        await Within((Task)task, milliseconds, what);
+        return task.Result;
+    }
+
+    public static async Task Within(Task task, int milliseconds, string what)
+    {
+        if (await Task.WhenAny(task, Task.Delay(milliseconds)) != task)
+        {
+            throw new System.TimeoutException(what + " took longer than " +
+                milliseconds / 1000 + " s.");
+        }
+        await task;
+    }
+}
+
+sealed class WindowsPlatform : IWindows
+{
+    public Task<T> ReadAsync<T>(Func<T> read) => Task.Run(read);
+    const string ApConfig =
+        "Windows.Networking.NetworkOperators.NetworkOperatorTetheringAccessPointConfiguration";
+    readonly Dictionary<string, NetworkOperatorTetheringManager> managers =
+        new Dictionary<string, NetworkOperatorTetheringManager>(StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlyList<SourceInfo> Sources()
+    {
+        var hardware = NativeCore.HardwareIds();
+        var nics = NetworkInterface.GetAllNetworkInterfaces();
+        var sources = new List<SourceInfo>();
+        foreach (var profile in NetworkInformation.GetConnectionProfiles())
+        {
+            var adapter = profile.NetworkAdapter;
+            var level = profile.GetNetworkConnectivityLevel();
+            if (adapter == null || level == NetworkConnectivityLevel.None)
+            {
+                continue;
+            }
+            string id = adapter.NetworkAdapterId.ToString("B");
+            if (sources.Any(s => s.Id == id))
+            {
+                continue;
+            }
+            var nic = nics.FirstOrDefault(n => SameAdapter(n.Id, adapter.NetworkAdapterId));
+            var cost = profile.GetConnectionCost();
+            sources.Add(new SourceInfo
+            {
+                Id = id,
+                Name = profile.ProfileName ?? "",
+                Description = nic == null ? "" : nic.Description,
+                IanaType = (int)adapter.IanaInterfaceType,
+                Hardware = hardware.Contains(id),
+                Internet = level == NetworkConnectivityLevel.InternetAccess,
+                Cost = cost.NetworkCostType.ToString(),
+                Roaming = cost.Roaming,
+                OverDataLimit = cost.OverDataLimit,
+                Cellular = profile.IsWwanConnectionProfile,
+                Capability = Capability(profile),
+                Addresses = Ipv4(nic),
+                WifiBand = profile.IsWlanConnectionProfile ?
+                    Wlan.Band(adapter.NetworkAdapterId) : null
+            });
+        }
+        return sources;
+    }
+
+    static bool SameAdapter(string nicId, Guid adapterId)
+    {
+        Guid parsed;
+        return Guid.TryParse(nicId, out parsed) && parsed == adapterId;
+    }
+
+    static string Capability(ConnectionProfile profile)
+    {
+        try
+        {
+            return NetworkOperatorTetheringManager
+                .GetTetheringCapabilityFromConnectionProfile(profile).ToString();
+        }
+        catch (Exception)
+        {
+            return "Unknown";
+        }
+    }
+
+    static string[] Ipv4(NetworkInterface nic)
+    {
+        if (nic == null)
+        {
+            return new string[0];
+        }
+        return nic.GetIPProperties().UnicastAddresses
+            .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
+            .Select(a => a.Address + "/" + a.PrefixLength)
+            .ToArray();
+    }
+
+    public string InternetSourceId()
+    {
+        var profile = NetworkInformation.GetInternetConnectionProfile();
+        return profile == null || profile.NetworkAdapter == null ? null :
+            profile.NetworkAdapter.NetworkAdapterId.ToString("B");
+    }
+
+    NetworkOperatorTetheringManager Manager(string sourceId)
+    {
+        // Without internet, any connection still reaches the one hotspot, so it can
+        // be read and stopped.
+        sourceId = sourceId ?? InternetSourceId() ?? NetworkInformation.GetConnectionProfiles()
+            .Where(p => p.NetworkAdapter != null)
+            .Select(p => p.NetworkAdapter.NetworkAdapterId.ToString("B"))
+            .FirstOrDefault();
+        if (sourceId == null)
+        {
+            throw new InvalidOperationException("This PC isn't connected to any network.");
+        }
+        lock (managers)
+        {
+            NetworkOperatorTetheringManager manager;
+            if (managers.TryGetValue(sourceId, out manager))
+            {
+                return manager;
+            }
+            var profile = NetworkInformation.GetConnectionProfiles().FirstOrDefault(p =>
+                p.NetworkAdapter != null &&
+                p.NetworkAdapter.NetworkAdapterId.ToString("B") == sourceId);
+            if (profile == null)
+            {
+                throw new InvalidOperationException("That connection is no longer available.");
+            }
+            manager = NetworkOperatorTetheringManager.CreateFromConnectionProfile(profile);
+            managers[sourceId] = manager;
+            return manager;
+        }
+    }
+
+    // A manager for a vanished or reset connection throws from then on.
+    void Forget()
+    {
+        lock (managers)
+        {
+            managers.Clear();
+        }
+    }
+
+    public TetherInfo Tether(string sourceId)
+    {
+        try
+        {
+            var manager = Manager(sourceId);
+            var state = manager.TetheringOperationalState;
+            return new TetherInfo
+            {
+                State = state == TetheringOperationalState.On ? TetherState.On :
+                    state == TetheringOperationalState.Off ? TetherState.Off :
+                    state == TetheringOperationalState.InTransition ? TetherState.Transition :
+                    TetherState.Unknown,
+                Clients = (int)manager.ClientCount,
+                MaxClients = (int)manager.MaxClientCount
+            };
+        }
+        catch (Exception)
+        {
+            Forget();
+            return new TetherInfo();
+        }
+    }
+
+    public Task<TetherResult> Start(string sourceId)
+    {
+        return Operate(sourceId, true);
+    }
+
+    public Task<TetherResult> Stop(string sourceId)
+    {
+        return Operate(sourceId, false);
+    }
+
+    async Task<TetherResult> Operate(string sourceId, bool start)
+    {
+        try
+        {
+            var manager = Manager(sourceId);
+            var result = await Wait.Within(start ? manager.StartTetheringAsync().AsTask() :
+                manager.StopTetheringAsync().AsTask(), 60000,
+                start ? "Starting the hotspot" : "Stopping the hotspot");
+            return new TetherResult
+            {
+                Status = result.Status.ToString(),
+                Message = result.AdditionalErrorMessage ?? ""
+            };
+        }
+        catch (Exception ex)
+        {
+            Forget();
+            return new TetherResult
+            {
+                Status = ex is System.TimeoutException ? "Timeout" : "Error",
+                Message = ex.Message
+            };
+        }
+    }
+
+    public AccessPoint ReadAccessPoint(string sourceId)
+    {
+        var config = Manager(sourceId).GetCurrentAccessPointConfiguration();
+        var ap = new AccessPoint { Ssid = config.Ssid, Passphrase = config.Passphrase };
+        if (ApiInformation.IsPropertyPresent(ApConfig, "Band"))
+        {
+            ap.Band = config.Band.ToString();
+            ap.Bands = Enum.GetValues(typeof(TetheringWiFiBand)).Cast<TetheringWiFiBand>()
+                .Where(band => BandSupported(config, band))
+                .Select(band => band.ToString())
+                .ToArray();
+        }
+        if (ApiInformation.IsPropertyPresent(ApConfig, "AuthenticationKind"))
+        {
+            ReadSecurity(config, ap);
+        }
+        return ap;
+    }
+
+    static bool BandSupported(NetworkOperatorTetheringAccessPointConfiguration config,
+        TetheringWiFiBand band)
+    {
+        try
+        {
+            return config.IsBandSupported(band);
+        }
+        catch (ArgumentException)
+        {
+            // Bands newer than this Windows version.
+            return false;
+        }
+    }
+
+    // Kept out of line: TetheringWiFiAuthenticationKind only exists on Windows 11
+    // 24H2+, and the JIT must not see it on older versions.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void ReadSecurity(NetworkOperatorTetheringAccessPointConfiguration config,
+        AccessPoint ap)
+    {
+        ap.Security = config.AuthenticationKind.ToString();
+        ap.Securities = Enum.GetValues(typeof(TetheringWiFiAuthenticationKind))
+            .Cast<TetheringWiFiAuthenticationKind>()
+            .Where(kind => config.IsAuthenticationKindSupported(kind))
+            .Select(kind => kind.ToString())
+            .ToArray();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void WriteSecurity(NetworkOperatorTetheringAccessPointConfiguration config,
+        string security)
+    {
+        config.AuthenticationKind = (TetheringWiFiAuthenticationKind)Enum.Parse(
+            typeof(TetheringWiFiAuthenticationKind), security);
+    }
+
+    public async Task WriteAccessPoint(string sourceId, AccessPoint ap)
+    {
+        var manager = Manager(sourceId);
+        var config = manager.GetCurrentAccessPointConfiguration();
+        config.Ssid = ap.Ssid;
+        config.Passphrase = ap.Passphrase;
+        if (ApiInformation.IsPropertyPresent(ApConfig, "Band"))
+        {
+            config.Band = (TetheringWiFiBand)Enum.Parse(typeof(TetheringWiFiBand), ap.Band);
+        }
+        if (ap.Security != null && ApiInformation.IsPropertyPresent(ApConfig, "AuthenticationKind"))
+        {
+            WriteSecurity(config, ap.Security);
+        }
+        await Wait.Within(manager.ConfigureAccessPointAsync(config).AsTask(), 30000,
+            "Saving the network settings");
+    }
+
+    public IReadOnlyList<ClientInfo> Clients(string sourceId)
+    {
+        var clients = new List<ClientInfo>();
+        IReadOnlyList<NetworkOperatorTetheringClient> found;
+        try
+        {
+            found = Manager(sourceId).GetTetheringClients();
+        }
+        catch (Exception)
+        {
+            Forget();
+            return clients;
+        }
+        // Most polls find no devices. Avoid enumerating addresses and neighbours
+        // until a connected client actually needs an IPv4 fallback.
+        Dictionary<string, string> arp = null;
+        foreach (var client in found)
+        {
+            var names = client.HostNames;
+            string mac = client.MacAddress ?? "";
+            string address = names.Where(h => h.Type == HostNameType.Ipv4)
+                .Select(h => h.CanonicalName).FirstOrDefault();
+            if (address == null)
+            {
+                if (arp == null)
+                {
+                    try { arp = NativeCore.Neighbors(IcsGateway()); }
+                    catch (Win32Exception) { arp = new Dictionary<string, string>(); }
+                }
+                if (arp.TryGetValue(MacKey(mac), out var neighbor)) { address = neighbor; }
+            }
+            clients.Add(new ClientInfo
+            {
+                Mac = mac,
+                Name = names.Where(h => h.Type == HostNameType.DomainName)
+                    .Select(h => h.DisplayName).FirstOrDefault() ?? "",
+                Address = address ?? ""
+            });
+        }
+        return clients;
+    }
+
+    static string MacKey(string mac)
+    {
+        return Regex.Replace(mac, "[^0-9a-fA-F]", "").ToUpperInvariant();
+    }
+
+    // Null before Windows 10 2004, or while the hotspot service can't say.
+    public bool? PowerSaving()
+    {
+        if (!ApiInformation.IsMethodPresent(
+            "Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager",
+            "IsNoConnectionsTimeoutEnabled"))
+        {
+            return null;
+        }
+        try
+        {
+            return NetworkOperatorTetheringManager.IsNoConnectionsTimeoutEnabled();
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    public Task SetPowerSaving(bool enabled)
+    {
+        var operation = enabled ?
+            NetworkOperatorTetheringManager.EnableNoConnectionsTimeoutAsync() :
+            NetworkOperatorTetheringManager.DisableNoConnectionsTimeoutAsync();
+        return Wait.Within(operation.AsTask(), 15000, "Changing power saving");
+    }
+
+    public async Task<RadioInfo> WifiRadio()
+    {
+        var info = new RadioInfo();
+        info.Allowed = await Wait.Within(Radio.RequestAccessAsync().AsTask(), 15000,
+            "Asking for radio access") == RadioAccessStatus.Allowed;
+        if (!info.Allowed)
+        {
+            return info;
+        }
+        var radios = await Wait.Within(Radio.GetRadiosAsync().AsTask(), 15000, "Reading radios");
+        var wifi = radios.FirstOrDefault(r => r.Kind == RadioKind.WiFi);
+        info.Present = wifi != null;
+        info.On = wifi != null && wifi.State == RadioState.On;
+        info.AllOff = radios.Count > 0 && radios.All(r => r.State != RadioState.On);
+        return info;
+    }
+
+    public async Task<bool> TurnOnWifiRadio()
+    {
+        var radios = await Wait.Within(Radio.GetRadiosAsync().AsTask(), 15000, "Reading radios");
+        var wifi = radios.FirstOrDefault(r => r.Kind == RadioKind.WiFi);
+        if (wifi == null)
+        {
+            return false;
+        }
+        var status = await Wait.Within(wifi.SetStateAsync(RadioState.On).AsTask(), 15000,
+            "Turning on Wi-Fi");
+        return status == RadioAccessStatus.Allowed;
+    }
+
+    public AdapterInfo WifiAdapter() => NativeCore.WifiAdapter();
+
+    // Device Manager's "Allow the computer to turn off this device to save power", which
+    // NDIS keeps as bit 8 of the adapter's PnPCapabilities: "allowed", "blocked", or
+    // "unknown". Unlike MSPower_DeviceEnable, anyone can read it.
+    public string AdapterPowerManagement(string instanceId)
+    {
+        try
+        {
+            using (var key = DriverKey(instanceId, false))
+            {
+                return key == null ? "unknown" :
+                    ((key.GetValue("PnPCapabilities") as int? ?? 0) & 8) != 0 ? "blocked" :
+                    "allowed";
+            }
+        }
+        catch (System.Security.SecurityException)
+        {
+            return "unknown";
+        }
+    }
+
+    // The adapter's driver settings, Class\{guid}\NNNN, named in its Enum key.
+    static Microsoft.Win32.RegistryKey DriverKey(string instanceId, bool writable)
+    {
+        using (var device = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+            @"SYSTEM\CurrentControlSet\Enum\" + instanceId))
+        {
+            var driver = device?.GetValue("Driver") as string;
+            return driver == null ? null : Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SYSTEM\CurrentControlSet\Control\Class\" + driver, writable);
+        }
+    }
+
+    public ServiceInfo Service(string name) => NativeCore.Service(name);
+
+    public PolicyInfo Policies()
+    {
+        return new PolicyInfo
+        {
+            MdmInternetSharing = RegistryInt(
+                @"SOFTWARE\Microsoft\PolicyManager\current\device\Wifi", "AllowInternetSharing"),
+            ShowSharedAccessUi = RegistryInt(
+                @"SOFTWARE\Policies\Microsoft\Windows\Network Connections",
+                "NC_ShowSharedAccessUI")
+        };
+    }
+
+    static int? RegistryInt(string key, string name)
+    {
+        using (var opened = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(key))
+        {
+            var value = opened == null ? null : opened.GetValue(name);
+            return value is int ? (int?)value : null;
+        }
+    }
+
+    public string IcsGateway()
+    {
+        using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+            @"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters"))
+        {
+            var value = key == null ? null : key.GetValue("ScopeAddress") as string;
+            return string.IsNullOrEmpty(value) ? "192.168.137.1" : value;
+        }
+    }
+
+    public IReadOnlyList<string> Firewalls()
+    {
+        return Query(@"root\SecurityCenter2", "SELECT displayName FROM FirewallProduct")
+            .Select(row => Convert.ToString(row["displayName"]))
+            .ToArray();
+    }
+
+    public bool DnsAnswers(string gateway) => NativeCore.DnsAnswers(gateway);
+
+    public bool IsAdmin()
+    {
+        return new WindowsPrincipal(WindowsIdentity.GetCurrent())
+            .IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    const string SettingsKey = @"Software\OneClickHotspot";
+
+    public string ReadSetting(string name)
+    {
+        using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(SettingsKey))
+        {
+            return key?.GetValue(name) as string;
+        }
+    }
+
+    public void WriteSetting(string name, string value)
+    {
+        using (var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(SettingsKey))
+        {
+            key.DeleteValue(name, false);
+            if (value != null)
+            {
+                key.SetValue(name, value);
+            }
+        }
+    }
+
+    public void Log(string text) => Support.Append(LogFolder(), text);
+
+    public string LogFolder() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "OneClickHotspot");
+
+    public void Open(string target)
+    {
+        Process.Start(new ProcessStartInfo(target) { UseShellExecute = true })?.Dispose();
+    }
+
+    public void RestartPc()
+    {
+        Run("shutdown.exe", "/r /t 0");
+    }
+
+    // An entry in this user's Run key starts the app in the tray at sign-in. Task Manager
+    // and Settings turn such an entry off by giving its StartupApproved value an odd first
+    // byte, and leave the entry.
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    const string ApprovedKey =
+        @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    const string RunName = "OneClickHotspot";
+
+    // Not Application.ExecutablePath, which turns %20 in a folder name into a space.
+    static string RunCommand =>
+        "\"" + Process.GetCurrentProcess().MainModule.FileName + "\" --tray";
+
+    // Off when the entry starts another copy, such as one moved since.
+    public bool StartsAtSignIn()
+    {
+        using (var run = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey))
+        using (var approved = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(ApprovedKey))
+        {
+            return string.Equals(run?.GetValue(RunName) as string, RunCommand,
+                StringComparison.OrdinalIgnoreCase) &&
+                !(approved?.GetValue(RunName) is byte[] state && state.Length > 0 &&
+                    (state[0] & 1) != 0);
+        }
+    }
+
+    // Turning it on also undoes turning it off in Task Manager.
+    public void SetStartup(bool on)
+    {
+        using (var run = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKey))
+        using (var approved = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(ApprovedKey, true))
+        {
+            approved?.DeleteValue(RunName, false);
+            if (on)
+            {
+                run.SetValue(RunName, RunCommand);
+            }
+            else
+            {
+                run.DeleteValue(RunName, false);
+            }
+        }
+    }
+
+    public async Task<int?> Elevate(IList<string> ops)
+    {
+        string payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join("\n", ops)));
+        var info = new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName,
+            "--admin " + payload)
+        {
+            UseShellExecute = true,
+            Verb = "runas"
+        };
+        try
+        {
+            using (var process = Process.Start(info))
+            {
+                // Its own steps time out sooner; an unprivileged process can't kill it.
+                bool exited = await Task.Run(() => process.WaitForExit(300000));
+                return exited ? process.ExitCode : -1;
+            }
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            return null;
+        }
+    }
+
+    public void SetServiceStartMode(string name, string mode)
+    {
+        Run("sc.exe", "config " + name + " start= " + mode);
+    }
+
+    public void StartService(string name)
+    {
+        using (var service = new ServiceController(name))
+        {
+            if (service.Status == ServiceControllerStatus.Stopped)
+            {
+                service.Start();
+            }
+            service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(30));
+        }
+    }
+
+    // Applies when the adapter next starts.
+    public void SetAdapterPower(string instanceId, bool allowed)
+    {
+        using (var key = DriverKey(instanceId, true))
+        {
+            if (key == null)
+            {
+                throw new InvalidOperationException("Windows has no settings for the adapter.");
+            }
+            int caps = key.GetValue("PnPCapabilities") as int? ?? 0;
+            key.SetValue("PnPCapabilities", allowed ? caps & ~8 : caps | 8,
+                Microsoft.Win32.RegistryValueKind.DWord);
+        }
+    }
+
+    public void RestartDevice(string instanceId)
+    {
+        Run("pnputil.exe", "/restart-device \"" + instanceId + "\"");
+    }
+
+    public void EnableDevice(string instanceId)
+    {
+        Run("pnputil.exe", "/enable-device \"" + instanceId + "\"");
+    }
+
+    // Runs a Windows tool, and throws with its output when it fails.
+    static void Run(string exe, string arguments)
+    {
+        // A 32-bit process on 64-bit Windows sees SysWOW64 as System32, and it has no
+        // pnputil.exe.
+        string system = Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess ?
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                "Sysnative") : Environment.SystemDirectory;
+        var info = new ProcessStartInfo(Path.Combine(system, exe), arguments)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        using (var process = Process.Start(info))
+        {
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(60000))
+            {
+                process.Kill();
+                throw new System.TimeoutException(exe + " didn't finish within a minute.");
+            }
+            if (process.ExitCode != 0)
+            {
+                throw new InvalidOperationException(exe + " failed (" + process.ExitCode + "): " +
+                    (error.Result + " " + output.Result).Trim());
+            }
+        }
+    }
+
+    // WMI waits forever by default, and network adapter queries block while a
+    // driver is resetting, so every query has a time limit.
+    static List<Dictionary<string, object>> Query(string scope, string wql)
+    {
+        var rows = new List<Dictionary<string, object>>();
+        using (var searcher = new ManagementObjectSearcher(scope, wql))
+        {
+            searcher.Options.Timeout = TimeSpan.FromSeconds(10);
+            using (var results = searcher.Get())
+            {
+                foreach (ManagementBaseObject item in results)
+                {
+                    using (item)
+                    {
+                        rows.Add(item.Properties.Cast<PropertyData>()
+                            .ToDictionary(p => p.Name, p => p.Value));
+                    }
+                }
+            }
+        }
+        return rows;
+    }
+}
+
+static class Wlan
+{
+    public static string Band(Guid iface) => NativeCore.WifiBand(iface);
+}
+
+static class WifiQr
+{
+    public static string Payload(string ssid, string pass) => NativeCore.WifiPayload(ssid, pass);
+    public static Bitmap Render(string payload, int pixels) => NativeCore.RenderQr(payload, pixels);
+}

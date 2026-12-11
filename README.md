@@ -1,0 +1,85 @@
+# One Click Hotspot
+
+[MIT license](LICENSE) · [Privacy](docs/PRIVACY.md) · [Release notice](docs/NOTICE.md) · [Third-party licenses](docs/THIRD-PARTY-NOTICES.txt)
+
+A free, portable Windows mobile-hotspot app. All features are free, with no account,
+licence key, paid tier, ads or telemetry. No installer or certificate setup is needed.
+
+## Use it
+
+1. Put `OneClickHotspot.exe` somewhere you want to keep it and open it.
+2. Click **Turn on**. Choose **Show** to read the password and join from your phone,
+   or scan the QR code.
+3. Left-click its tray icon to turn the hotspot on or off. Right-click for the window,
+   Diagnose, startup setting or Exit. Closing the window leaves the tray icon running.
+
+Both windows can be resized. Settings and the QR code stack on narrow windows;
+short windows scroll, and long messages wrap instead of being cut off. A tinted
+banner with a status icon shows whether the hotspot is on, and Diagnose marks each
+check with an icon. The app follows Windows' light or dark mode, accent color and
+high-contrast themes.
+
+Version 1.1.0 uses an embedded Rust core for adapter/service queries, neighbor lookup,
+Wi-Fi band detection, DNS probes, network validation, source selection and QR pixels.
+The WinForms interface and Windows hotspot control remain in C#. Diagnostics,
+routine health reads and reads of the saved network and connections run on a worker;
+slow reads cannot overwrite a newer button click or a newer read, and the window
+paints before they finish. Turning the hotspot on or off, saving settings and opening
+the connection list still ask Windows from the window's thread, so a slow answer
+there can pause the window briefly. The app skips unused neighbor scans and checks
+saved settings less often.
+
+**Start at sign-in** is optional and off by default. It starts this EXE in the tray and
+turns the hotspot on after you sign in to Windows. If you move the EXE, enable the
+option again from its new location. **Keep hotspot on with no devices** controls
+Windows' idle timeout.
+
+Choose **Diagnose...** for problems and available fixes. Normal use does not require
+administrator rights; service and adapter repairs request them when needed. See
+[Troubleshooting](docs/TROUBLESHOOTING.md) for the checks and manual fixes.
+
+Requires Windows 10/11 with .NET Framework 4.8 and a compatible Wi-Fi adapter. The
+EXE carries x86, x64 and ARM64 builds of its native core; the ARM64 build is compiled
+but untested on real ARM64 hardware. The release is the unsigned EXE plus
+`THIRD-PARTY-NOTICES.txt`; Windows may display its usual downloaded-app warning.
+Updates are manual: exit the app and replace the EXE at the same path.
+
+## Local data and removal
+
+The app keeps its connection choice and metered-network consent under
+`HKCU\Software\OneClickHotspot`, and local logs under
+`%LOCALAPPDATA%\OneClickHotspot`. On first use, the EXE extracts its matching Rust
+library to a hash-verified `native` cache inside that folder. Elevated runs use
+`OneClickHotspot\native` under the process's Program Files folder. You can delete
+that cache with administrator rights after exiting. No separate DLL, Rust
+installation or Visual C++ runtime installer is needed to run the app. Support
+bundles are exported only when you choose
+to save one; the app does not upload them. Wi-Fi credentials stay in Windows' hotspot
+configuration. Windows' connectivity host is queried through the hotspot gateway
+when checking DNS.
+
+To remove the app, turn off **Start at sign-in**, choose **Exit** in the tray menu and
+delete the EXE. You can also remove the above app settings and log folder. Hotspot,
+service and adapter settings you changed remain in Windows; there is no background
+uninstaller or scheduled cleanup task.
+
+## Build and test
+
+Use a .NET SDK that supports this SDK-style .NET Framework project (this checkout
+uses .NET 10). The build uses `.dotnet\dotnet.exe` when present, or `dotnet` on PATH.
+Install Rust through rustup and MSVC Build Tools with the Windows SDK and x86, x64
+and ARM64 libraries. `native/rust-toolchain.toml` pins Rust 1.100.1 and all three
+targets. A repo-local `.rust/cargo` / `.rust/rustup` toolchain is used when present.
+If only the ARM64 CRT libraries are missing, `native/prepare-arm64.ps1` can download
+the pinned Microsoft package, verify its SHA-256, and extract it under `.rust/`.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 build
+```
+
+Build produces `out\OneClickHotspot.exe` with `out\THIRD-PARTY-NOTICES.txt` beside it,
+and refreshes `OneClickHotspot.exe` in the repository root. Native libraries and
+third-party notices are also gzip-compressed inside the EXE, and the notices are
+included in exported support bundles. No signing tools or installer SDK are needed. See
+[Test plan](docs/TEST-PLAN.md) for hardware checks and remaining platform coverage.

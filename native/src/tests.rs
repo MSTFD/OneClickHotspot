@@ -1,0 +1,164 @@
+use super::*;
+use std::ptr::{null, null_mut};
+
+#[test]
+fn credentials_measure_utf8_bytes_and_printable_ascii() {
+    for (ssid, pass, expected) in [
+        ("", "password", 1),
+        ("My hotspot", "password", 0),
+        ("\u{65e5}\u{672c}", "password", 0),
+        ("wifi", "short", 2),
+        ("wifi", "caf\u{e9}12345", 2),
+        ("wifi", "password\n", 2),
+    ] {
+        assert_eq!(
+            unsafe {
+                oh_validate(
+                    ssid.as_ptr(),
+                    ssid.len() as u32,
+                    pass.as_ptr(),
+                    pass.len() as u32,
+                )
+            },
+            expected
+        );
+    }
+    let long = "\u{65e5}".repeat(11);
+    assert_eq!(
+        unsafe { oh_validate(long.as_ptr(), long.len() as u32, b"password".as_ptr(), 8) },
+        1
+    );
+    assert_eq!(
+        unsafe { oh_validate(b"wifi".as_ptr(), 4, null(), 100_000) },
+        2
+    );
+}
+
+#[test]
+fn wifi_payload_escapes_delimiters_and_preserves_unicode() {
+    let mut output = [0; 200];
+    let ssid = "Caf\u{e9};,";
+    let pass = "a:b\\c\"d";
+    let len = unsafe {
+        oh_wifi_payload(
+            ssid.as_ptr(),
+            ssid.len() as u32,
+            pass.as_ptr(),
+            pass.len() as u32,
+            output.as_mut_ptr(),
+            output.len() as u32,
+        )
+    };
+    assert_eq!(
+        std::str::from_utf8(&output[..len as usize]).unwrap(),
+        "WIFI:T:WPA;S:Caf\u{e9}\\;\\,;P:a\\:b\\\\c\\\"d;;"
+    );
+}
+
+#[test]
+fn bounded_outputs_leave_the_callers_tail_untouched() {
+    let payload = b"WIFI:T:WPA;S:Example;P:password123;;";
+    let mut output = vec![37; 200 * 200 * 4 + 16];
+    let side = unsafe {
+        oh_qr_render(
+            payload.as_ptr(),
+            payload.len() as u32,
+            200,
+            output.as_mut_ptr(),
+            200 * 200 * 4,
+        )
+    } as usize;
+    assert!((21..=200).contains(&side));
+    assert!(output[side * side * 4..].iter().all(|v| *v == 37));
+    assert!(output[..side * 4].iter().all(|v| *v == 255));
+    assert!(
+        output[..side * side * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [0, 0, 0, 255] || *p == [255, 255, 255, 255])
+    );
+}
+
+#[test]
+fn invalid_buffers_are_rejected_before_dereferencing() {
+    assert_eq!(unsafe { oh_validate(null(), 8, null(), 8) }, INVALID);
+    assert_eq!(
+        unsafe { oh_qr_render(null(), 10, 200, null_mut(), 0) },
+        INVALID
+    );
+    assert_eq!(
+        unsafe { oh_qr_render(b"x".as_ptr(), 1, u32::MAX, null_mut(), 0) },
+        INVALID
+    );
+    let mut output = [91; 4];
+    assert_eq!(
+        unsafe { oh_qr_render(b"x".as_ptr(), 1, 200, output.as_mut_ptr(), 4) },
+        -122
+    );
+    assert_eq!(output, [91; 4]);
+    assert_eq!(unsafe { oh_pick_source(null(), 2) }, INVALID);
+    assert_eq!(unsafe { oh_pick_source(null(), 0) }, -1);
+    assert_eq!(unsafe { windows::oh_wifi_adapter(null_mut()) }, INVALID);
+    assert_eq!(
+        unsafe { windows::oh_hardware_guids(null_mut(), 0) },
+        INVALID
+    );
+}
+
+#[test]
+fn source_choice_is_stable_and_prefers_online_user_choice_then_hardware() {
+    for (flags, expected) in [
+        (vec![0, 2, 4, 8], -1),
+        (vec![1 | 4, 1 | 2], 1),
+        (vec![1 | 2, 1 | 2 | 4], 1),
+        (vec![1 | 8, 1 | 2 | 4], 0),
+        (vec![1 | 2, 1 | 2], 0),
+        (vec![8, 1], 1),
+    ] {
+        assert_eq!(
+            unsafe { oh_pick_source(flags.as_ptr(), flags.len() as u32) },
+            expected
+        );
+    }
+}
+
+#[test]
+fn subnet_validation_and_boundaries() {
+    assert_eq!(overlaps("192.168.136.10/23", "192.168.137.1"), Ok(true));
+    assert_eq!(overlaps("192.168.136.10/24", "192.168.137.1"), Ok(false));
+    assert_eq!(overlaps("192.168.137.1/24", "192.168.137.1"), Ok(false));
+    assert_eq!(overlaps("1.2.3.4/0", "192.168.137.1"), Ok(true));
+    for invalid in [
+        "x/24",
+        "192.168.0.1/-1",
+        "192.168.0.1/33",
+        "1.2.3.4",
+        "::1/24",
+    ] {
+        assert!(overlaps(invalid, "192.168.137.1").is_err());
+    }
+}
+
+#[test]
+fn dns_health_requires_a_matching_successful_nontruncated_answer() {
+    let query = [7, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
+    let mut reply = query.to_vec();
+    reply[2] = 0x81;
+    reply[7] = 1;
+    assert!(dns_reply_matches(&reply, &query));
+    for length in 0..query.len() {
+        assert!(!dns_reply_matches(&reply[..length], &query));
+    }
+    reply[0] ^= 1;
+    assert!(!dns_reply_matches(&reply, &query));
+    reply[0] ^= 1;
+    reply[2] |= 2;
+    assert!(!dns_reply_matches(&reply, &query));
+    reply[2] &= !2;
+    reply[3] = 2;
+    assert!(!dns_reply_matches(&reply, &query));
+    reply[3] = 0;
+    reply[13] = b'b';
+    assert!(!dns_reply_matches(&reply, &query));
+}

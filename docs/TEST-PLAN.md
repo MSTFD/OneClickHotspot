@@ -1,0 +1,158 @@
+# Test plan
+
+## Automated
+
+Run with `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test`.
+It builds the Rust core for x86, x64 and ARM64, runs seven Rust tests on x64, then
+runs 172 xUnit tests (net48, including the gated hardware/measurement checks).
+`cargo fmt --check` and `cargo clippy --release --locked --target
+x86_64-pc-windows-msvc --all-targets -- -D warnings` also pass in `native/`.
+
+All Windows access goes through `IWindows`, a thin interface whose members map one to
+one onto WinRT, WMI, SCM, registry or Win32 calls. Tests drive the logic through
+`FakeWindows`, which records every call. Set `ONECLICK_HARDWARE=1` to opt in to the
+three real Windows checks: platform reads, diagnostics and startup registration.
+The startup test temporarily registers the test host, cleans up in `finally`, and
+refuses to run if an app startup entry already exists. The remaining integration
+scenarios are covered by the manual matrix.
+
+Set `ONECLICK_NATIVE_ARTIFACTS` to a folder and filter to `NativeCoreTests` to record
+six warmed timing samples per query on both UI and worker apartments, plus QR PNGs
+using test credentials. The same tests run under x86 with
+`dotnet test tests -c Release --no-build --filter FullyQualifiedName~NativeCoreTests
+-- RunConfiguration.TargetPlatform=x86`. The Rust-to-C# ABI is verified in both
+process architectures. ARM64 is cross-compiled only; no ARM64 machine was available.
+OpenCV independently decoded all six exported QR PNGs (ASCII, Unicode/delimiters,
+maximum credentials on x64 and x86) to their exact expected payloads.
+
+### One or more unit tests per failure mode
+
+Each test sets up the fault in `FakeWindows`, runs the check, and asserts four things:
+- the status is Fail or Warn;
+- the plain-language text names the cause;
+- the right fix is offered;
+- running the fix calls the right platform operation and uses UAC only when the
+  operation needs admin.
+
+| # | Fault set up in `FakeWindows` | Expected fix |
+|---|------------------------------|--------------|
+| 1 | Adapter missing; disabled (Code 22); failed (Code 10, 43) | Enable or restart through UAC, then driver-update advice; missing: steps only |
+| 2 | Wi-Fi radio off; airplane mode (all radios off) | Radios API turns Wi-Fi on, no UAC |
+| 3 | icssvc, wlansvc or SharedAccess Disabled or stopped | Windows default start type and start, through UAC |
+| 4 | No internet profile; profile appears after 30 s; never appears; turned off while waiting | Countdown, retry for 120 s, then explanation (fake clock); turning off ends the wait |
+| 5 | Internet profile is WireGuard, Surfshark, Tailscale or vEthernet; physical Ethernet also up | Default is the physical source; picker lists all; the choice is remembered; a chosen VPN can be swapped back from Diagnose |
+| 6 | Power saving on; hotspot drops while wanted | Disable offered; restart after the drop; a drop after 5 minutes with no devices is put down to power saving |
+| 7 | Power management allows turn-off; setting can't be read | Change and adapter restart through UAC |
+| 8 | 5 GHz chosen but unsupported; PC on 2.4 GHz Wi-Fi, shared or not, with 5 GHz chosen | Offer "Use any band" (Auto) |
+| 9 | SSID of 33 bytes; passwords of 7 and 64 characters; non-ASCII; WPA3 unsupported | Rejected before applying; WPA2 fallback |
+| 10 | Capability DisabledByGroupPolicy; MDM AllowInternetSharing=0; GP NC_ShowSharedAccessUI=0 | Explanation only, no fix button |
+| 11 | Upstream address 192.168.137.20/24; custom ICS scope | Explanation only |
+| 12 | A connected client with no IPv4 address yet (warned at once); third-party firewall registered; DNS probe fails | Explanation naming the product |
+| 13 | 8/8 clients | Limit shown, explanation |
+| 14 | Cost Variable or Fixed; WWAN profile; roaming | Confirmation required before start; remembered per connection, asked again when roaming |
+| 15 | Wake from sleep; Windows' internet moves to another connection; a VPN connects; sharing driver stuck or DNS unanswered while on; start at sign-in on or off; Windows refuses a startup write | Restart after drops, which don't count for a minute after waking or a network change; the hotspot follows a better connection but not a VPN; a broken running hotspot is reported within a minute; Diagnose offers to enable startup, and registry failures are explained |
+| 16 | "Settings page won't open" | Runs checks 1 and 3, offers the Settings link |
+| 17 | Standard user; UAC declined | Non-admin work succeeds; a declined UAC says "nothing changed" |
+
+### Other units
+
+- **Start flow:** radio on, then source, then metered confirmation, then start; Turn off
+  is never blocked.
+- **Recovery:** 3 drops in 60 s trigger one recovery, then the app turns the hotspot
+  off with an explanation (existing behaviour).
+- **Main window lists:** the connection list starts with Automatic, naming what it
+  shares, marks VPNs, virtual adapters and connections without internet, and keeps a
+  remembered connection that isn't connected; bands and security types are the
+  adapter's plus the one set now, marked when unsupported.
+- **Diagnose window:** every check is listed with its verdict, problems first; each
+  problem the app can fix has a button under it; a fix runs, then every check runs
+  again; a declined UAC prompt is said; restarting the PC asks first.
+- **Support bundle:** SSID, password, the names of connected Wi-Fi and cellular
+  networks, MACs (`:`/`-`/bare), IPv4 and IPv6 are all redacted; the zip contains the
+  log, diagnostics and unmodified dependency notices.
+- **Rust core:** invalid buffers, UTF-8 SSID byte limits, passphrase rules, subnet
+  boundaries, source ordering, DNS response matching, QR pixel bounds and escaping.
+- **Background work:** a delayed poll cannot overwrite a later Turn off; duplicate
+  polls do not overlap; diagnostics can wait without blocking their caller.
+- **Elevated helper:** touches only the hotspot services and the Wi-Fi adapter;
+  refused operations are reported individually.
+- **Startup:** opt-in hardware test checks the quoted EXE path and `--tray` argument,
+  enabled/disabled/empty approval records, re-enabling, a moved EXE and removal.
+- **Portable release:** the EXE launches from a directory with no companion files;
+  startup and diagnostics do not require an installed package.
+- **Layout:** real WinForms controls are measured at simulated 100%, 125%, 150% and
+  200% scaling, with narrow, normal, wide and short windows. Checks cover overlapping
+  controls, clipped labels, QR size, device columns, scrolling to the Diagnose
+  button, diagnostic heading fonts and visible footer actions. Set
+  `ONECLICK_LAYOUT_ARTIFACTS` to a folder to save control-rendered PNGs for inspection.
+- **Main window updates:** an unchanged poll neither lays out nor repaints the
+  window; an older read of the saved network cannot replace a newer one; the fields
+  fill even when the QR code can't be drawn; a failed save leaves them usable; the
+  window can be disposed twice, as Exit does; dark mode
+  colors the window, banner, accent toggle and secondary text, and high contrast
+  keeps the system's colors and button.
+- **Log:** rotation at the size limit, and no secrets written.
+- **Docs:** `docs/TROUBLESHOOTING.md` has a section for each Diagnose check, with its
+  name, in Diagnose's order.
+
+## Manual matrix
+
+Each cell is the smoke run plus the failure-mode scenarios that apply. Mark each one
+pass, fail or not run, with the build number.
+
+| Axis | Values |
+|------|--------|
+| OS | Windows 10 22H2 x64; Windows 11 23H2 x64; Windows 11 24H2+ x64; Windows 11 ARM64 |
+| Wi-Fi chipset | Realtek; Intel; MediaTek; Qualcomm |
+| Source | Ethernet; Wi-Fi 2.4 GHz; Wi-Fi 5 GHz; VPN (WireGuard, Surfshark, Tailscale); cellular/metered |
+| Account | Administrator (UAC); standard user (over-the-shoulder UAC) |
+
+**Smoke run:** build with `./build.ps1 build`, copy only `out\OneClickHotspot.exe`
+to an empty directory and run it, then:
+1. Turn on, and connect a phone that loads a page.
+2. Tray left click turns it off.
+3. Start at login: sign out and back in.
+4. Sleep for 2 minutes, then resume.
+5. Diagnose: all pass.
+6. Export the support bundle and inspect the redaction; View log opens the log.
+7. Exit, replace the EXE at the same path, reopen and confirm saved choices remain.
+8. Disable startup, exit and delete the EXE. Confirm its Run/StartupApproved values
+   are gone. The local app settings and logs can be deleted manually; Windows network
+   settings remain as chosen. No package or scheduled cleanup task is created.
+
+**How to set up each failure mode by hand:**
+
+| # | Setup | Revert |
+|---|-------|--------|
+| 1 | Device Manager: disable the adapter | Re-enable it |
+| 2 | Turn airplane mode on | Turn it off |
+| 3 | Run `sc config icssvc start= disabled` as admin | Run `sc config icssvc start= demand` |
+| 4 | Unplug the cable during the countdown | Plug it back in |
+| 5 | Connect a VPN | Disconnect it |
+| 6 | Turn Settings > Mobile hotspot > Power saving on; wait 5 minutes with no clients | Turn it off |
+| 7 | Device Manager > adapter > Power Management: allow turn-off | Untick it |
+| 8 | Set the band to 5 GHz while connected to 2.4 GHz Wi-Fi | Set the band to Any |
+| 9 | Pick WPA3 on an adapter that lacks it | Pick WPA2 |
+| 10 | Set the policy `NC_ShowSharedAccessUI=0` on a domain PC | Remove the policy |
+| 11 | Set the router LAN to 192.168.137.0/24 | Restore it |
+| 12 | Install a third-party firewall and block DHCP | Uninstall it |
+| 13 | Connect 8 devices | Disconnect them |
+| 14 | Settings: set the connection as metered | Unset it |
+| 15 | Sleep, hibernate, Fast Startup boot, `pnputil /restart-device`; unplug the shared cable while on Wi-Fi | Plug it back in |
+| 16 | Disable icssvc, then open `ms-settings:network-mobilehotspot` | Re-enable it |
+| 17 | Use a standard account; decline UAC | Nothing to revert |
+
+**Look and access, on each OS:**
+
+| Check | Pass when |
+|-------|-----------|
+| Dark and light mode, switched in Settings while the windows are open | The main window, Diagnose, tray menu and title bars follow at once; column headings stay readable |
+| High contrast (Aquatic, Desert) | Every window uses the contrast theme's colors |
+| Keyboard only | Tab reaches every control in reading order; Alt+T turns the hotspot on or off; Win+B, then Enter on the icon, opens the tray menu; in Diagnose, Tab reaches the results, and the arrow and Page keys scroll them; Esc closes Diagnose |
+| Narrator | Fields are read with their labels; a status change is read once, not every second of the countdown; a new message is read; Diagnose reads its summary, and each fix button with its check |
+| Display scaling 125%, 150%, 200% | Text is sharp; nothing is clipped; the UAC shield doesn't cover the fix button's text |
+
+This PC covers Windows 11 x64, Realtek and Ethernet. Its displays run at 100%.
+Automated layout checks simulate larger fonts and scaled controls; changing Windows'
+actual display scaling and moving between monitors still need manual checks.
+Other hardware and account combinations remain untested.
