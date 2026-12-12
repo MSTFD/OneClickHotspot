@@ -144,7 +144,10 @@ function Invoke-SandboxedInstaller {
     param(
         [string]$Block,
         [PSCustomObject]$Fixture,
-        [switch]$Upgrade
+        [switch]$Upgrade,
+        # Files already installed, by name, and one of them held open so it can't be replaced.
+        [hashtable]$Existing = @{},
+        [string]$Lock = $null
     )
 
     New-Item -ItemType Directory -Path $outRoot -Force | Out-Null
@@ -165,11 +168,19 @@ function Invoke-SandboxedInstaller {
     $restCalls = New-Object System.Collections.ArrayList
     $downloadCalls = New-Object System.Collections.ArrayList
     $blockedCalls = New-Object System.Collections.ArrayList
+    $held = $null
 
     try {
         if ($Upgrade) {
             [IO.Directory]::CreateDirectory($sandboxDest) | Out-Null
             [IO.File]::WriteAllText((Join-Path $sandboxDest 'OneClickHotspot.exe'), 'older version')
+        }
+        foreach ($name in $Existing.Keys) {
+            [IO.Directory]::CreateDirectory($sandboxDest) | Out-Null
+            [IO.File]::WriteAllBytes((Join-Path $sandboxDest $name), [byte[]]$Existing[$name])
+        }
+        if ($Lock) {
+            $held = [IO.File]::Open((Join-Path $sandboxDest $Lock), 'Open', 'Read', 'Read')
         }
         $env:TEMP = $sandboxTemp
         $env:LOCALAPPDATA = $sandboxLocalAppData
@@ -342,6 +353,7 @@ function Invoke-SandboxedInstaller {
             RemainingTempCount = $remainingTempItems.Count
         }
     } finally {
+        if ($held) { $held.Dispose() }
         $env:TEMP = $origTemp
         $env:LOCALAPPDATA = $origLocalAppData
         [Net.ServicePointManager]::SecurityProtocol = $origSecurityProtocol
@@ -511,6 +523,46 @@ Run-Case 'Checksum mismatch in SHA256SUMS.txt fails even when asset digests matc
     if ($res.RemainingTempCount -ne 0) {
         throw 'Sandbox temp directory must be cleaned up on checksum mismatch.'
     }
+}
+
+function Assert-RolledBack {
+    param($Result, [hashtable]$Existing)
+    if (-not $Result.Error) { throw 'Expected the locked file to stop the install.' }
+    if ($Result.Shortcuts.Count -ne 0) { throw 'A failed install must not save a shortcut.' }
+    $staging = @($Result.InstalledFiles.Keys | Where-Object { $_ -match '\.(tmp|bak)$' })
+    if ($staging.Count -ne 0) { throw "Staging files were left: $($staging -join ', ')" }
+    $names = @($Result.InstalledFiles.Keys | Sort-Object)
+    $expected = @($Existing.Keys | Sort-Object)
+    if (($names -join '|') -ne ($expected -join '|')) {
+        throw "Expected only $($expected -join ', '), found $($names -join ', ')."
+    }
+    foreach ($name in $Existing.Keys) {
+        if ((Get-Sha256Hex $Result.InstalledFiles[$name]) -ne (Get-Sha256Hex $Existing[$name])) {
+            throw "$name was not restored byte for byte."
+        }
+    }
+    if ($Result.RemainingTempCount -ne 0) { throw 'Download temp folder was not cleaned up.' }
+}
+
+Run-Case 'A later file that cannot be replaced restores every replaced file' {
+    $existing = @{
+        'OneClickHotspot.exe'     = [Text.Encoding]::UTF8.GetBytes('older exe')
+        'LICENSE'                 = [Text.Encoding]::UTF8.GetBytes('older license')
+        'THIRD-PARTY-NOTICES.txt' = [Text.Encoding]::UTF8.GetBytes('older notices')
+    }
+    $res = Invoke-SandboxedInstaller -Block $block -Fixture (New-ReleaseFixture) `
+        -Existing $existing -Lock 'THIRD-PARTY-NOTICES.txt'
+    Assert-RolledBack $res $existing
+}
+
+Run-Case 'A failed install removes files it added and restores the EXE' {
+    $existing = @{
+        'OneClickHotspot.exe'     = [Text.Encoding]::UTF8.GetBytes('older exe')
+        'THIRD-PARTY-NOTICES.txt' = [Text.Encoding]::UTF8.GetBytes('older notices')
+    }
+    $res = Invoke-SandboxedInstaller -Block $block -Fixture (New-ReleaseFixture) `
+        -Existing $existing -Lock 'THIRD-PARTY-NOTICES.txt'
+    Assert-RolledBack $res $existing
 }
 
 Write-Host "Summary: $passed passed, $($failures.Count) failed."

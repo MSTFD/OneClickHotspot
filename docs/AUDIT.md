@@ -1,5 +1,41 @@
 # Freeware implementation notes
 
+## Version 1.3.3 review
+
+- `WindowsPlatform.IcsGateway()` (`NormalizeGateway`) and `NativeCore.IcsDhcp` enforce
+  strict 4-octet dotted-quad IPv4 validation, falling back to `192.168.137.1` / `false`
+  when `ScopeAddress` is whitespace, malformed, shorthand, or non-IPv4.
+- `Admin.Run`, `Admin.Batch`, `Admin.Failure`, and `Admin.Execute` reject null, empty,
+  blank, or oversized (`> 30`) operation lists so failed/empty helper calls are never
+  reported as success.
+- `Support.Redact` applies `\w` word-boundary assertions only on edges that are themselves
+  word characters, hiding symbol-edged SSIDs (such as `@Cafe` or `Wifi!`) even adjacent
+  to word characters.
+- `NativeCore.Load` checks `LocalFinalPath` on `GetFinalPathNameByHandle` output so mapped
+  network drives resolving to `\\?\UNC\...` cannot load the native DLL.
+- `Main` handles `UnauthorizedAccessException` when creating `Local\OneClickHotspot` (for
+  example, when an elevated instance owns the mutex) and wakes the running window cleanly.
+- The PowerShell setup block in `README.md` stages and SHA-256 verifies all four files
+  before replacing any existing target, records `.bak` backups before `[IO.File]::Replace`,
+  preserves unrecoverable `.bak` files with a warning, and isolates per-file rollback
+  deletes/restores while rethrowing the original failure.
+- `HotspotForm.Rethemed` marshals and coalesces theme updates onto the UI thread; `Woke`
+  and `Crashed` guard handle creation and disposal; `Theme.Mark` locks font creation and
+  `Theme.Reset()` releases it on disposal; `HotspotForm.Dispose` closes any open
+  `DiagnoseForm`; `ViewLog` catches file-launch exceptions; and `RenderQr` guards empty
+  credentials, non-positive sizes, and caps pixels at `4096`.
+- `Wait.Within` defers `CancellationTokenSource` disposal on timeout until the abandoned
+  WinRT task settles (still observing faults), `WindowsPlatform.Manager` verifies a
+  `managerEpoch` around profile creation after `Watch()`, and `Support.WriteBundle` /
+  `DiagnoseForm.ExportTo` honor cancellation so timed-out exports do not commit late.
+- Rust core (`native/src/lib.rs`, `native/src/windows.rs`) adds `ERROR_INSUFFICIENT_BUFFER`
+  verification and retry loops in `oh_service` (plus `NativeCore.Service` null/empty guard),
+  RAII `Drop` sentinel/null guards, per-device `continue` resilience in `oh_wifi_adapter`,
+  surrogate-safe `copy_text`, `error == 0` / `ERROR_NO_DATA` / retry-slack handling in
+  `ip_table` (`oh_ics_dhcp`, `oh_neighbors`), pointer alignment guards, `StrictUtf8` in
+  `NativeCore`, `2.4–7.2 GHz` bounds in `oh_band_of`, case-insensitive DNS QNAME echo,
+  and full `ANCOUNT` answer-record and compression-pointer validation in `dns_reply_matches`.
+
 ## Version 1.3.2 review
 
 - Enabling **Start at sign-in** verifies the EXE against its launch-time SHA-256

@@ -73,6 +73,11 @@ static class NativeCore
         (root[0] >= 'A' && root[0] <= 'Z' || root[0] >= 'a' && root[0] <= 'z') &&
         root[1] == ':' && root[2] == '\\';
 
+    internal static bool LocalFinalPath(string path) => path != null && path.Length >= 7 &&
+        path.StartsWith(@"\\?\", StringComparison.Ordinal) &&
+        (path[4] >= 'A' && path[4] <= 'Z' || path[4] >= 'a' && path[4] <= 'z') &&
+        path[5] == ':' && path[6] == '\\';
+
     static void CheckCacheEntry(string path)
     {
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
@@ -153,9 +158,14 @@ static class NativeCore
                     {
                         throw new Win32Exception(Marshal.GetLastWin32Error());
                     }
+                    string finalPath = final.ToString();
+                    if (!LocalFinalPath(finalPath))
+                    {
+                        throw new IOException("The native library cache is not on a local drive.");
+                    }
                     // Restrict dependency lookup to Windows' system directory. The CRT is
                     // linked statically.
-                    var loaded = LoadLibraryEx(final.ToString(), IntPtr.Zero, 0x800);
+                    var loaded = LoadLibraryEx(finalPath, IntPtr.Zero, 0x800);
                     if (loaded == IntPtr.Zero)
                     {
                         throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -189,7 +199,11 @@ static class NativeCore
         return result;
     }
     static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
-    static byte[] Utf8(string value) => Encoding.UTF8.GetBytes(value ?? "");
+    static byte[] Utf8(string value)
+    {
+        try { return StrictUtf8.GetBytes(value ?? ""); }
+        catch (EncoderFallbackException) { throw new Win32Exception(87); }
+    }
     static void Clear(byte[] buffer)
     {
         if (buffer != null) { Array.Clear(buffer, 0, buffer.Length); }
@@ -300,7 +314,8 @@ static class NativeCore
         int index = pick(flags, (uint)flags.Length);
         return index == -1 ? null : list[Checked(index)];
     }
-    public static string BandOf(int kilohertz) => BandName(band((uint)kilohertz));
+    public static string BandOf(int kilohertz) =>
+        kilohertz <= 0 ? null : BandName(band((uint)kilohertz));
     static string BandName(int value) => value == 24 ? "2.4 GHz" : value == 5 ? "5 GHz" :
         value == 6 ? "6 GHz" : null;
     public static string WifiBand(Guid id)
@@ -326,6 +341,10 @@ static class NativeCore
     }
     public static ServiceInfo Service(string name)
     {
+        if (string.IsNullOrEmpty(name))
+        {
+            throw new ArgumentException("Service name is required.", nameof(name));
+        }
         Checked(service(name, (uint)name.Length, out var value));
         var modes = new[] { "boot", "system", "auto", "demand", "disabled" };
         return new ServiceInfo { Exists = value.Exists != 0, Running = value.Running != 0,
@@ -354,7 +373,15 @@ static class NativeCore
     }
     public static bool IcsDhcp(string gateway)
     {
-        var bytes = IPAddress.Parse(gateway).GetAddressBytes();
+        if (string.IsNullOrWhiteSpace(gateway)) { return false; }
+        var trimmed = gateway.Trim();
+        if (trimmed.Count(c => c == '.') != 3 || !IPAddress.TryParse(trimmed, out var ip) ||
+            ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
+            ip.ToString() != trimmed)
+        {
+            return false;
+        }
+        var bytes = ip.GetAddressBytes();
         return bytes.Length == 4 && Checked(dhcp(BitConverter.ToUInt32(bytes, 0))) != 0;
     }
     public static bool DnsAnswers(string gateway)

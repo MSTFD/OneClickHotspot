@@ -9,6 +9,10 @@ downloads, incorrect asset digests and manifest mismatches.
 verification, malformed SSID rejection, direct QR rendering, atomic and async
 support ZIP exports, duplicate connection query avoidance, filtering both logs,
 timeout and cancellation paths, and password and QR visibility.
+`tests/EdgeCaseTests.cs` covers all 1.3.3 security/concurrency/UI/native fixes
+plus rarely used Windows paths (power saving, metered/roaming consent, WPA3/6 GHz
+fallbacks, multi-adapter/VPN switching, `--admin` bitmasks, custom ICS gateways,
+8-device limits, tray startup, and theme transitions).
 
 `tests/HardeningTests.cs` covers canceled and stale data approvals, unconfirmed
 password changes, changing credentials during a repair, invalid device IDs,
@@ -17,7 +21,7 @@ The UI tests also verify password hiding on focus loss and the safe default
 button for the driver-repair confirmation.
 
 Run with `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test`.
-It builds the Rust core for x86, x64 and ARM64, runs ten Rust tests on x64, then
+It builds the Rust core for x86, x64 and ARM64, runs fifteen Rust tests on x64, then
 runs the xUnit suite (net48, including the gated hardware/measurement checks).
 `cargo fmt --check` and `cargo clippy --release --locked --target
 x86_64-pc-windows-msvc --all-targets -- -D warnings` also pass in `native/`.

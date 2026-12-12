@@ -86,12 +86,24 @@ sealed class FakeWindows : IWindows
     // Thrown by reads on a worker, as when Windows doesn't answer in time.
     public Exception ReadError;
     public bool ClientsFail;
+    // Reads run on a worker the caller stops waiting for at once, as when Windows doesn't
+    // answer in time; Abandoned is that worker.
+    public bool AbandonReads;
+    public Task Abandoned;
+    // When set, ReadAccessPoint signals Entered, then waits for Gate.
+    public System.Threading.ManualResetEventSlim ApEntered, ApGate;
 
     public async Task<T> ReadAsync<T>(Func<T> read, int milliseconds = 30000)
     {
         if (ReadError != null)
         {
             throw ReadError;
+        }
+        if (AbandonReads)
+        {
+            Abandoned = Task.Run(read);
+            ApEntered?.Wait(10000);
+            throw new System.TimeoutException("Reading from Windows took longer than 30 s.");
         }
         var result = read();
         if (ReadGate != null) { await ReadGate.Task; }
@@ -183,6 +195,11 @@ sealed class FakeWindows : IWindows
 
     public AccessPoint ReadAccessPoint(string sourceId)
     {
+        if (ApGate != null)
+        {
+            ApEntered?.Set();
+            ApGate.Wait(10000);
+        }
         return new AccessPoint
         {
             Ssid = Ap.Ssid, Passphrase = Ap.Passphrase, Band = Ap.Band, Security = Ap.Security,
@@ -345,12 +362,17 @@ sealed class FakeWindows : IWindows
     public string LogFolder() => LogDir;
 
     public bool OpenFails;
+    public Exception OpenError;
 
     public void Open(string target)
     {
         if (OpenFails)
         {
             throw new System.ComponentModel.Win32Exception(2);
+        }
+        if (OpenError != null)
+        {
+            throw OpenError;
         }
         Calls.Add("open " + target);
     }

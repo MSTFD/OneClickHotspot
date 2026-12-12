@@ -60,7 +60,7 @@ sealed class HotspotForm : Form
     DiagnoseForm diagnoseForm;
 
     bool exiting, saving, errorShown, refreshing, settingKeep;
-    int configurationTicks, idleTicks;
+    int configurationTicks, idleTicks, retheming;
     // The controller's count of connection changes when the connections were last read.
     long connectionChanges;
     // The hotspot settings Windows has, or null until they're read.
@@ -384,23 +384,46 @@ sealed class HotspotForm : Form
 
     void Woke(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
     {
-        if (e.Mode == Microsoft.Win32.PowerModes.Resume)
+        if (e.Mode != Microsoft.Win32.PowerModes.Resume || !IsHandleCreated || IsDisposed)
         {
-            BeginInvoke(new Action(hotspot.Resumed));
+            return;
+        }
+        try
+        {
+            BeginInvoke((Action)(() => { if (!IsDisposed) { hotspot.Resumed(); } }));
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException || ex is InvalidOperationException)
+        {
         }
     }
 
     // Settings switched between light, dark and high contrast, or the accent color.
     void Rethemed(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
     {
-        if (!Theme.Read())
+        if (!IsHandleCreated || IsDisposed ||
+            System.Threading.Interlocked.Exchange(ref retheming, 1) != 0)
         {
             return;
         }
-        Restyle();
-        if (diagnoseForm != null && !diagnoseForm.IsDisposed)
+        try
         {
-            diagnoseForm.Restyle();
+            BeginInvoke((Action)(() =>
+            {
+                System.Threading.Interlocked.Exchange(ref retheming, 0);
+                if (IsDisposed || !Theme.Read())
+                {
+                    return;
+                }
+                Restyle();
+                if (diagnoseForm != null && !diagnoseForm.IsDisposed)
+                {
+                    diagnoseForm.Restyle();
+                }
+            }));
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException || ex is InvalidOperationException)
+        {
+            System.Threading.Interlocked.Exchange(ref retheming, 0);
         }
     }
 
@@ -426,14 +449,20 @@ sealed class HotspotForm : Form
     void Crashed(Exception ex)
     {
         os.Log("Unexpected error: " + ex.GetType().Name);
-        if (errorShown)
+        if (errorShown || IsDisposed)
         {
             return;
         }
         errorShown = true;
-        tray.ShowBalloonTip(10000, Text, "Something went wrong inside One Click Hotspot. " +
-            "It's still running; Diagnose, then View log, shows what happened.",
-            ToolTipIcon.Error);
+        try
+        {
+            tray.ShowBalloonTip(10000, Text, "Something went wrong inside One Click Hotspot. " +
+                "It's still running; Diagnose, then View log, shows what happened.",
+                ToolTipIcon.Error);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     protected override void OnLoad(EventArgs e)
@@ -549,7 +578,9 @@ sealed class HotspotForm : Form
 
     void RenderQr()
     {
-        if (saved == null || qr.ClientSize.Width == 0 || qr.ClientSize.Height == 0)
+        if (saved == null || string.IsNullOrEmpty(saved.Ssid) ||
+            string.IsNullOrEmpty(saved.Passphrase) ||
+            qr.ClientSize.Width <= 0 || qr.ClientSize.Height <= 0)
         {
             HideQr();
             return;
@@ -557,8 +588,8 @@ sealed class HotspotForm : Form
         HideQr(redrawing: true);
         try
         {
-            qr.Image = WifiQr.Render(saved.Ssid, saved.Passphrase, saved.Security,
-                Math.Min(qr.ClientSize.Width, qr.ClientSize.Height));
+            int pixels = Math.Min(4096, Math.Min(qr.ClientSize.Width, qr.ClientSize.Height));
+            qr.Image = WifiQr.Render(saved.Ssid, saved.Passphrase, saved.Security, pixels);
         }
         catch (Win32Exception)
         {
@@ -979,6 +1010,11 @@ sealed class HotspotForm : Form
             // Static events: left attached, they would keep this form alive.
             Microsoft.Win32.SystemEvents.PowerModeChanged -= Woke;
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= Rethemed;
+            if (diagnoseForm != null && !diagnoseForm.IsDisposed)
+            {
+                diagnoseForm.Dispose();
+            }
+            diagnoseForm = null;
             timer.Dispose();
             secretTimer.Dispose();
             hotspot.Changed -= Render;
@@ -991,8 +1027,11 @@ sealed class HotspotForm : Form
             red.Dispose();
             if (qr.Image != null)
             {
-                qr.Image.Dispose();
+                var image = qr.Image;
+                qr.Image = null;
+                image.Dispose();
             }
+            Theme.Reset();
         }
         base.Dispose(disposing);
     }
@@ -1062,7 +1101,17 @@ sealed class HotspotForm : Form
         // hotspot on.
         bool atLogin = args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
         bool first;
-        using (var instance = new System.Threading.Mutex(true, @"Local\OneClickHotspot", out first))
+        System.Threading.Mutex instance;
+        try
+        {
+            instance = new System.Threading.Mutex(true, @"Local\OneClickHotspot", out first);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            instance = null;
+            first = false;
+        }
+        using (instance)
         {
             if (!first)
             {
@@ -1561,12 +1610,24 @@ sealed class DiagnoseForm : Form
         bool canFix = fixAll.Enabled;
         list.Enabled = again.Enabled = export.Enabled = fixAll.Enabled = false;
         summary.Text = "Saving the support bundle...";
+        var cts = new System.Threading.CancellationTokenSource();
+        var token = cts.Token;
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int started = 0;
         try
         {
             await os.ReadAsync(() =>
             {
-                Support.WriteBundle(path, os, checks, names);
-                return true;
+                System.Threading.Interlocked.Exchange(ref started, 1);
+                try
+                {
+                    Support.WriteBundle(path, os, checks, names, null, token);
+                    return true;
+                }
+                finally
+                {
+                    done.TrySetResult(true);
+                }
             });
             if (!IsDisposed)
             {
@@ -1575,8 +1636,12 @@ sealed class DiagnoseForm : Form
             }
         }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
-            ex is System.TimeoutException)
+            ex is System.TimeoutException || ex is OperationCanceledException)
         {
+            if (ex is System.TimeoutException)
+            {
+                cts.Cancel();
+            }
             if (!IsDisposed)
             {
                 summary.Text = "The support bundle wasn't saved: " + ex.Message;
@@ -1584,6 +1649,14 @@ sealed class DiagnoseForm : Form
         }
         finally
         {
+            if (System.Threading.Volatile.Read(ref started) == 0 || done.Task.IsCompleted)
+            {
+                cts.Dispose();
+            }
+            else
+            {
+                _ = done.Task.ContinueWith(_ => cts.Dispose(), TaskScheduler.Default);
+            }
             if (!IsDisposed)
             {
                 list.Enabled = again.Enabled = export.Enabled = true;
@@ -1598,7 +1671,8 @@ sealed class DiagnoseForm : Form
         {
             os.Open(Path.Combine(os.LogFolder(), Support.LogName));
         }
-        catch (Win32Exception ex)
+        catch (Exception ex) when (ex is Win32Exception || ex is InvalidOperationException ||
+            ex is FileNotFoundException || ex is ArgumentException)
         {
             summary.Text = "The log didn't open: " + ex.Message;
         }
@@ -1853,8 +1927,20 @@ static class Theme
         Dark ? Color.FromArgb(129, 202, 255) : Color.FromArgb(16, 92, 170);
     public static Color Disabled => HighContrast ? SystemColors.GrayText :
         Dark ? Color.FromArgb(174, 185, 200) : Color.FromArgb(94, 108, 126);
-    // The icon font for marks, at the size last drawn.
+    // The icon font for marks, at the size last drawn on the UI thread.
+    static readonly object markLock = new object();
     static Font marks;
+    static float markSize;
+
+    public static void Reset()
+    {
+        lock (markLock)
+        {
+            marks?.Dispose();
+            marks = null;
+            markSize = 0;
+        }
+    }
 
     // As last read. The device list checks it as it draws.
     public static bool Dark { get; private set; }
@@ -1914,20 +2000,24 @@ static class Theme
     public static void Mark(Graphics g, Verdict v, Font body, int top, int line, int left = 0)
     {
         float size = body.Size * 8 / 7;
-        if (marks == null || marks.Size != size)
+        lock (markLock)
         {
-            marks?.Dispose();
-            // Windows 10 and 11 have these glyphs.
-            marks = new Font("Segoe MDL2 Assets", size);
+            if (marks == null || markSize != size)
+            {
+                marks?.Dispose();
+                // Windows 10 and 11 have these glyphs.
+                marks = new Font("Segoe MDL2 Assets", size);
+                markSize = size;
+            }
+            var at = new Point(left, top + (line - marks.Height) / 2);
+            char shape = (char)(v == Verdict.Warn ? 0xF139 : 0xF136);
+            char sign = (char)(v == Verdict.Pass ? 0xF13E : v == Verdict.Warn ? 0xF13B :
+                v == Verdict.Fail ? 0xF13D : v == Verdict.Skipped ? 0xF141 : 0xF142);
+            TextRenderer.DrawText(g, shape.ToString(), marks, at, Signal(v),
+                TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, sign.ToString(), marks, at, HighContrast ?
+                SystemColors.Control : Dark ? Color.Black : Color.White, TextFormatFlags.NoPadding);
         }
-        var at = new Point(left, top + (line - marks.Height) / 2);
-        char shape = (char)(v == Verdict.Warn ? 0xF139 : 0xF136);
-        char sign = (char)(v == Verdict.Pass ? 0xF13E : v == Verdict.Warn ? 0xF13B :
-            v == Verdict.Fail ? 0xF13D : v == Verdict.Skipped ? 0xF141 : 0xF142);
-        TextRenderer.DrawText(g, shape.ToString(), marks, at, Signal(v),
-            TextFormatFlags.NoPadding);
-        TextRenderer.DrawText(g, sign.ToString(), marks, at, HighContrast ?
-            SystemColors.Control : Dark ? Color.Black : Color.White, TextFormatFlags.NoPadding);
     }
 
     // The main action, filled with the accent color; high contrast keeps the system's
@@ -2092,9 +2182,12 @@ static class Support
         foreach (string name in names.Where(n => !string.IsNullOrEmpty(n))
             .OrderByDescending(n => n.Length))
         {
-            // Whole words only, so a short name doesn't take letters out of other words.
-            text = Regex.Replace(text, @"(?<!\w)" + Regex.Escape(name) + @"(?!\w)",
-                "[network name]");
+            // Whole words only on word-character edges, so a short name doesn't take letters
+            // out of other words while punctuation-edged names still match.
+            string start = char.IsLetterOrDigit(name[0]) || name[0] == '_' ? @"(?<!\w)" : "";
+            string end = char.IsLetterOrDigit(name[name.Length - 1]) ||
+                name[name.Length - 1] == '_' ? @"(?!\w)" : "";
+            text = Regex.Replace(text, start + Regex.Escape(name) + end, "[network name]");
         }
         text = Regex.Replace(text, @"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b|" +
             @"\b(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}\b|" +
@@ -2186,7 +2279,8 @@ static class Support
         IEnumerable<string> seen) => WriteBundle(path, os, checks, seen, null);
 
     internal static void WriteBundle(string path, IWindows os, IEnumerable<Check> checks,
-        IEnumerable<string> seen, Action<ZipArchive> beforeCommit)
+        IEnumerable<string> seen, Action<ZipArchive> beforeCommit,
+        System.Threading.CancellationToken cancellation = default)
     {
         string fullPath = Path.GetFullPath(path);
         string folder = Path.GetDirectoryName(fullPath);
@@ -2238,6 +2332,7 @@ static class Support
         }
         // Write to a sibling temporary file so a failure never leaves a partial ZIP
         // or overwrites an existing good file.
+        cancellation.ThrowIfCancellationRequested();
         string temp = Path.Combine(folder, ".OneClickHotspot-" + Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
@@ -2252,6 +2347,7 @@ static class Support
                 }
                 foreach (var file in files)
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     using (var writer = new StreamWriter(zip.CreateEntry(file.Key).Open()))
                     {
                         writer.Write(Redact(file.Value, names, ap?.Passphrase));
@@ -2259,6 +2355,7 @@ static class Support
                 }
                 beforeCommit?.Invoke(zip);
             }
+            cancellation.ThrowIfCancellationRequested();
             ReplaceFile(temp, fullPath);
             temp = null;
         }
@@ -3515,6 +3612,10 @@ static class Admin
     // App side. Returns null when every operation worked, else what to tell the user.
     public static async Task<string> Run(IWindows os, IList<string> ops)
     {
+        if (ops == null || ops.Count == 0)
+        {
+            return "Windows didn't run the administrator repair.";
+        }
         return Failure(await os.Elevate(ops), ops);
     }
 
@@ -3525,6 +3626,14 @@ static class Admin
             op.StartsWith("device-restart ") ? 2 : op == "service wlansvc" ? 3 :
             op == "service SharedAccess" ? 4 : op == "service icssvc" ? 5 : 6;
         var ops = elevated.SelectMany(c => c.Operations).Distinct().OrderBy(Order).ToList();
+        if (ops.Count == 0)
+        {
+            foreach (var fix in elevated)
+            {
+                fix.Error = "Windows didn't run the administrator repair.";
+            }
+            return false;
+        }
         try
         {
             int? code = await os.Elevate(ops);
@@ -3551,8 +3660,11 @@ static class Admin
         }
         var failed = (selected ?? ops).Where(op => code < 0 || code >= 1 << ops.Count ||
             (code & 1 << ops.IndexOf(op)) != 0).Select(Describe).ToList();
-        return failed.Count == 0 ? null : "Windows didn't allow " +
-            string.Join(", or ", failed) + ".";
+        if (failed.Count == 0)
+        {
+            return code < 0 ? "Windows didn't run the administrator repair." : null;
+        }
+        return "Windows didn't allow " + string.Join(", or ", failed) + ".";
     }
 
     static string Describe(string op)
@@ -3578,7 +3690,10 @@ static class Admin
     // Helper side, elevated. Returns a bit per failed operation.
     public static int Execute(IWindows os, IList<string> ops)
     {
-        if (ops.Count == 0 || ops.Count > 30) { return -1; }
+        if (ops == null || ops.Count == 0 || ops.Count > 30 || ops.Any(string.IsNullOrWhiteSpace))
+        {
+            return -1;
+        }
         int failed = 0;
         for (int i = 0; i < ops.Count; i++)
         {
@@ -4634,7 +4749,9 @@ static class Wait
     public static async Task Within(Func<System.Threading.CancellationToken, Task> start,
         int milliseconds, string what)
     {
-        using (var cancel = new System.Threading.CancellationTokenSource())
+        var cancel = new System.Threading.CancellationTokenSource();
+        bool timedOut = false;
+        try
         {
             var task = start(cancel.Token);
             if (!task.IsCompleted)
@@ -4646,8 +4763,16 @@ static class Wait
                     var timeout = Task.Delay(milliseconds, deadline.Token);
                     if (await Task.WhenAny(task, timeout) != task && !task.IsCompleted)
                     {
-                        _ = task.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-                        cancel.Cancel();
+                        timedOut = true;
+                        try { cancel.Cancel(); }
+                        finally
+                        {
+                            _ = task.ContinueWith(t =>
+                            {
+                                _ = t.Exception;
+                                cancel.Dispose();
+                            }, TaskScheduler.Default);
+                        }
                         throw new System.TimeoutException(what + " took longer than " +
                             milliseconds / 1000 + " s.");
                     }
@@ -4655,6 +4780,13 @@ static class Wait
                 }
             }
             await task;
+        }
+        finally
+        {
+            if (!timedOut)
+            {
+                cancel.Dispose();
+            }
         }
     }
 }
@@ -4688,6 +4820,7 @@ sealed class WindowsPlatform : IWindows
         "Windows.Networking.NetworkOperators.NetworkOperatorTetheringAccessPointConfiguration";
     readonly Dictionary<string, NetworkOperatorTetheringManager> managers =
         new Dictionary<string, NetworkOperatorTetheringManager>(StringComparer.OrdinalIgnoreCase);
+    long managerEpoch;
     bool watching;
     Action networkChanged;
 
@@ -4812,12 +4945,15 @@ sealed class WindowsPlatform : IWindows
     NetworkOperatorTetheringManager Manager(string sourceId)
     {
         string key = sourceId ?? "";
+        Watch();
+        long epoch;
         lock (managers)
         {
             if (managers.TryGetValue(key, out var cached))
             {
                 return cached;
             }
+            epoch = managerEpoch;
         }
         var profile = sourceId == null ? NetworkInformation.GetInternetConnectionProfile() :
             null;
@@ -4848,10 +4984,12 @@ sealed class WindowsPlatform : IWindows
                 "That connection is no longer available.");
         }
         var manager = NetworkOperatorTetheringManager.CreateFromConnectionProfile(profile);
-        Watch();
         lock (managers)
         {
-            managers[key] = manager;
+            if (epoch == managerEpoch)
+            {
+                managers[key] = manager;
+            }
         }
         return manager;
     }
@@ -4892,6 +5030,7 @@ sealed class WindowsPlatform : IWindows
     {
         lock (managers)
         {
+            managerEpoch++;
             managers.Clear();
         }
     }
@@ -5253,13 +5392,22 @@ sealed class WindowsPlatform : IWindows
         }
     }
 
+    internal static string NormalizeGateway(string value)
+    {
+        var trimmed = value?.Trim();
+        return trimmed != null && trimmed.Count(c => c == '.') == 3 &&
+            System.Net.IPAddress.TryParse(trimmed, out var ip) &&
+            ip.AddressFamily == AddressFamily.InterNetwork &&
+            ip.ToString() == trimmed ? trimmed : "192.168.137.1";
+    }
+
     public string IcsGateway()
     {
         using (var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
             @"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters"))
         {
             var value = key == null ? null : key.GetValue("ScopeAddress") as string;
-            return string.IsNullOrEmpty(value) ? "192.168.137.1" : value;
+            return NormalizeGateway(value);
         }
     }
 

@@ -313,7 +313,7 @@ pub unsafe extern "C" fn oh_pick_source(flags: *const u32, count: u32) -> i32 {
         if count == 0 {
             return -1;
         }
-        if flags.is_null() || count > 4096 {
+        if flags.is_null() || !flags.is_aligned() || count > 4096 {
             return INVALID;
         }
         let flags = unsafe { slice::from_raw_parts(flags, count as usize) };
@@ -336,7 +336,9 @@ pub unsafe extern "C" fn oh_pick_source(flags: *const u32, count: u32) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oh_band_of(kilohertz: u32) -> i32 {
-    if kilohertz < 3_000_000 {
+    if !(2_400_000..=7_200_000).contains(&kilohertz) {
+        0
+    } else if kilohertz < 3_000_000 {
         24
     } else if kilohertz < 5_925_000 {
         5
@@ -345,14 +347,88 @@ pub extern "C" fn oh_band_of(kilohertz: u32) -> i32 {
     }
 }
 
+fn skip_dns_name(packet: &[u8], start: usize) -> Option<usize> {
+    let mut cur = start;
+    let mut end = None;
+    for _ in 0..128 {
+        let b = *packet.get(cur)?;
+        if b == 0 {
+            return Some(end.unwrap_or(cur + 1));
+        }
+        if b & 0xc0 == 0xc0 {
+            let b2 = *packet.get(cur + 1)?;
+            let target = (((b & 0x3f) as usize) << 8) | (b2 as usize);
+            if target < 12 || target >= cur {
+                return None;
+            }
+            if end.is_none() {
+                end = Some(cur + 2);
+            }
+            cur = target;
+        } else if b & 0xc0 != 0 {
+            return None;
+        } else {
+            let next = cur.checked_add(1 + b as usize)?;
+            if next >= packet.len() {
+                return None;
+            }
+            cur = next;
+        }
+    }
+    None
+}
+
 fn dns_reply_matches(reply: &[u8], query: &[u8]) -> bool {
-    reply.len() >= query.len()
+    if !(query.len() >= 16
+        && reply.len() >= query.len()
         && reply[..2] == query[..2]
         && reply[2] & 0xfa == 0x80
         && reply[3] & 15 == 0
         && reply[4..6] == [0, 1]
         && reply[6..8] != [0, 0]
-        && reply[12..query.len()] == query[12..]
+        && reply[12..query.len() - 4].eq_ignore_ascii_case(&query[12..query.len() - 4])
+        && reply[query.len() - 4..query.len()] == query[query.len() - 4..])
+    {
+        return false;
+    }
+    let ancount = u16::from_be_bytes([reply[6], reply[7]]) as usize;
+    if ancount == 0 {
+        return false;
+    }
+    let mut pos = query.len();
+    let mut has_a = false;
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(reply, pos) else {
+            return false;
+        };
+        pos = next;
+        let Some(rdata_start) = pos.checked_add(10) else {
+            return false;
+        };
+        if rdata_start > reply.len() {
+            return false;
+        }
+        let rtype = u16::from_be_bytes([reply[pos], reply[pos + 1]]);
+        let rclass = u16::from_be_bytes([reply[pos + 2], reply[pos + 3]]);
+        let rdlen = u16::from_be_bytes([reply[pos + 8], reply[pos + 9]]) as usize;
+        let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
+            return false;
+        };
+        if rdata_end > reply.len() {
+            return false;
+        }
+        if rtype == 1 && rclass == 1 {
+            if rdlen != 4 {
+                return false;
+            }
+            has_a = true;
+        } else if rtype == 5 && rclass == 1 && skip_dns_name(reply, rdata_start) != Some(rdata_end)
+        {
+            return false;
+        }
+        pos = rdata_end;
+    }
+    has_a
 }
 
 fn dns_probe(gateway: &str, timeout_ms: u32) -> bool {

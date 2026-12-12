@@ -22,10 +22,21 @@ fn wide(text: &str) -> Vec<u16> {
 fn string(value: &[u16]) -> String {
     String::from_utf16_lossy(&value[..value.iter().position(|c| *c == 0).unwrap_or(value.len())])
 }
-fn copy_text<const N: usize>(destination: &mut [u16; N], value: &str) {
-    for (slot, ch) in destination.iter_mut().take(N - 1).zip(value.encode_utf16()) {
-        *slot = ch;
+pub(crate) fn copy_text<const N: usize>(destination: &mut [u16; N], value: &str) {
+    if N == 0 {
+        return;
     }
+    let mut pos = 0;
+    let mut buf = [0u16; 2];
+    for c in value.chars() {
+        let encoded = c.encode_utf16(&mut buf);
+        if pos + encoded.len() > N - 1 {
+            break;
+        }
+        destination[pos..pos + encoded.len()].copy_from_slice(encoded);
+        pos += encoded.len();
+    }
+    destination[pos] = 0;
 }
 fn guid_text(g: &GUID) -> String {
     format!(
@@ -47,8 +58,10 @@ fn guid_text(g: &GUID) -> String {
 struct IfTable(*mut MIB_IF_TABLE2);
 impl Drop for IfTable {
     fn drop(&mut self) {
-        unsafe {
-            FreeMibTable(self.0.cast());
+        if !self.0.is_null() {
+            unsafe {
+                FreeMibTable(self.0.cast());
+            }
         }
     }
 }
@@ -57,6 +70,8 @@ fn interfaces() -> Result<IfTable, i32> {
     let error = unsafe { GetIfTable2(&mut table) };
     if error != 0 {
         Err(-(error as i32))
+    } else if table.is_null() {
+        Err(-31)
     } else {
         Ok(IfTable(table))
     }
@@ -70,7 +85,7 @@ impl IfTable {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oh_hardware_guids(output: *mut GUID, capacity: u32) -> i32 {
     guarded(|| {
-        if output.is_null() || capacity > 4096 {
+        if output.is_null() || !output.is_aligned() || capacity > 4096 {
             return INVALID;
         }
         let table = match interfaces() {
@@ -106,8 +121,10 @@ pub struct Service {
 struct ServiceHandle(SC_HANDLE);
 impl Drop for ServiceHandle {
     fn drop(&mut self) {
-        unsafe {
-            CloseServiceHandle(self.0);
+        if !self.0.is_null() {
+            unsafe {
+                CloseServiceHandle(self.0);
+            }
         }
     }
 }
@@ -149,7 +166,13 @@ fn service_status(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oh_service(name: *const u16, length: u32, output: *mut Service) -> i32 {
     guarded(|| {
-        if output.is_null() || name.is_null() || length == 0 || length > 256 {
+        if output.is_null()
+            || !output.is_aligned()
+            || name.is_null()
+            || !name.is_aligned()
+            || length == 0
+            || length > 256
+        {
             return INVALID;
         }
         let name = unsafe { slice::from_raw_parts(name, length as usize) };
@@ -166,17 +189,35 @@ pub unsafe extern "C" fn oh_service(name: *const u16, length: u32, output: *mut 
             Err(e) => return e,
         };
         let mut needed = 0;
-        unsafe {
-            QueryServiceConfigW(service.0, null_mut(), 0, &mut needed);
+        if unsafe { QueryServiceConfigW(service.0, null_mut(), 0, &mut needed) } != 0 {
+            return -31;
         }
-        if needed == 0 || needed > 65536 {
-            return last_error();
+        let error = unsafe { GetLastError() };
+        if error != ERROR_INSUFFICIENT_BUFFER {
+            return -(error.max(1) as i32);
         }
-        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-        let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-        if unsafe { QueryServiceConfigW(service.0, config, needed, &mut needed) } == 0 {
-            return last_error();
+        let mut start_mode = None;
+        for _ in 0..3 {
+            if needed == 0 || needed > 65536 {
+                return INVALID;
+            }
+            let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+            let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+            if unsafe { QueryServiceConfigW(service.0, config, needed, &mut needed) } != 0 {
+                if buffer.len() * 8 < size_of::<QUERY_SERVICE_CONFIGW>() {
+                    return -13;
+                }
+                start_mode = Some(unsafe { (*config).dwStartType });
+                break;
+            }
+            let error = unsafe { GetLastError() };
+            if error != ERROR_INSUFFICIENT_BUFFER {
+                return -(error.max(1) as i32);
+            }
         }
+        let Some(start_mode) = start_mode else {
+            return -122;
+        };
         let mut delay = SERVICE_DELAYED_AUTO_START_INFO::default();
         let delayed = unsafe {
             QueryServiceConfig2W(
@@ -193,7 +234,7 @@ pub unsafe extern "C" fn oh_service(name: *const u16, length: u32, output: *mut 
                 exists: 1,
                 running: (status.dwCurrentState == SERVICE_RUNNING) as u32,
                 exit_code: status.dwWin32ExitCode,
-                start_mode: (*config).dwStartType,
+                start_mode,
                 delayed: delayed as u32,
             });
         }
@@ -217,8 +258,10 @@ impl Default for Adapter {
 struct DeviceSet(HDEVINFO);
 impl Drop for DeviceSet {
     fn drop(&mut self) {
-        unsafe {
-            SetupDiDestroyDeviceInfoList(self.0);
+        if self.0 != 0 && self.0 != -1 {
+            unsafe {
+                SetupDiDestroyDeviceInfoList(self.0);
+            }
         }
     }
 }
@@ -390,7 +433,7 @@ fn wifi_name(name: &str) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oh_wifi_adapter(output: *mut Adapter) -> i32 {
     guarded(|| {
-        if output.is_null() {
+        if output.is_null() || !output.is_aligned() {
             return INVALID;
         }
         unsafe {
@@ -411,7 +454,7 @@ pub unsafe extern "C" fn oh_wifi_adapter(output: *mut Adapter) -> i32 {
         let devices = DeviceSet(unsafe {
             SetupDiGetClassDevsW(&GUID_DEVCLASS_NET, null(), null_mut(), DIGCF_PRESENT)
         });
-        if devices.0 == -1 {
+        if devices.0 == 0 || devices.0 == -1 {
             return last_error();
         }
         let mut selected = Adapter::default();
@@ -445,7 +488,7 @@ pub unsafe extern "C" fn oh_wifi_adapter(output: *mut Adapter) -> i32 {
             if unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, device.DevInst, 0) }
                 != CR_SUCCESS
             {
-                return -31;
+                continue;
             }
             if status & DN_HAS_PROBLEM == 0 {
                 problem = 0;
@@ -464,7 +507,7 @@ pub unsafe extern "C" fn oh_wifi_adapter(output: *mut Adapter) -> i32 {
                 )
             } == 0
             {
-                return last_error();
+                continue;
             }
             copy_text(&mut candidate.name, &name);
             copy_text(
@@ -489,21 +532,31 @@ pub unsafe extern "C" fn oh_wifi_adapter(output: *mut Adapter) -> i32 {
 fn ip_table(mut read: impl FnMut(*mut std::ffi::c_void, *mut u32) -> u32) -> Result<Vec<u64>, i32> {
     let mut size = 0;
     let error = read(null_mut(), &mut size);
-    if error != ERROR_INSUFFICIENT_BUFFER {
-        return Err(-(error.max(1) as i32));
+    if error == 0 {
+        return Ok(Vec::new());
     }
-    for _ in 0..3 {
+    if error != ERROR_INSUFFICIENT_BUFFER {
+        return Err(-(error as i32));
+    }
+    for attempt in 0..3 {
         if size == 0 || size > 16 * 1024 * 1024 {
             return Err(INVALID);
         }
-        let mut data = vec![0u64; (size as usize).div_ceil(8)];
-        let error = read(data.as_mut_ptr().cast(), &mut size);
+        let alloc = if attempt == 0 {
+            size
+        } else {
+            size.saturating_add(1024).min(16 * 1024 * 1024)
+        };
+        let mut data = vec![0u64; (alloc as usize).div_ceil(8)];
+        let mut capacity = (data.len() * 8) as u32;
+        let error = read(data.as_mut_ptr().cast(), &mut capacity);
         if error == 0 {
             return Ok(data);
         }
         if error != ERROR_INSUFFICIENT_BUFFER {
             return Err(-(error as i32));
         }
+        size = capacity;
     }
     Err(-122)
 }
@@ -539,8 +592,12 @@ pub extern "C" fn oh_ics_dhcp(gateway: u32) -> i32 {
             )
         }) {
             Ok(data) => data,
+            Err(e) if e == -(ERROR_NO_DATA as i32) => return 0,
             Err(e) => return e,
         };
+        if data.len() * 8 < size_of::<MIB_UDPTABLE_OWNER_PID>() {
+            return 0;
+        }
         let table = data.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>();
         let count = unsafe { (*table).dwNumEntries as usize };
         let offset = offset_of!(MIB_UDPTABLE_OWNER_PID, table);
@@ -586,7 +643,7 @@ pub unsafe extern "C" fn oh_neighbors(
     capacity: u32,
 ) -> i32 {
     guarded(|| {
-        if output.is_null() || capacity > 4096 {
+        if output.is_null() || !output.is_aligned() || capacity > 4096 {
             return INVALID;
         }
         let Ok(gateway) = (unsafe { input(gateway, len, 64) }) else {
@@ -601,31 +658,40 @@ pub unsafe extern "C" fn oh_neighbors(
         let gateway = u32::from_ne_bytes(gateway.octets());
         let addresses = match ip_table(|p, n| unsafe { GetIpAddrTable(p.cast(), n, 0) }) {
             Ok(t) => t,
+            Err(e) if e == -(ERROR_NO_DATA as i32) => return 0,
             Err(e) => return e,
         };
+        let addr_offset = offset_of!(MIB_IPADDRTABLE, table);
+        if addresses.len() * 8 < addr_offset {
+            return 0;
+        }
         let table = addresses.as_ptr().cast::<MIB_IPADDRTABLE>();
         let count = unsafe { (*table).dwNumEntries as usize };
-        if offset_of!(MIB_IPADDRTABLE, table) + count * size_of::<MIB_IPADDRROW_XP>()
-            > addresses.len() * 8
-        {
+        if count > (addresses.len() * 8 - addr_offset) / size_of::<MIB_IPADDRROW_XP>() {
             return -13;
         }
-        let rows = unsafe { slice::from_raw_parts((*table).table.as_ptr(), count) };
+        let rows: &[MIB_IPADDRROW_XP] = unsafe {
+            slice::from_raw_parts(addresses.as_ptr().byte_add(addr_offset).cast(), count)
+        };
         let Some(index) = rows.iter().find(|r| r.dwAddr == gateway).map(|r| r.dwIndex) else {
             return 0;
         };
         let neighbors = match ip_table(|p, n| unsafe { GetIpNetTable(p.cast(), n, 0) }) {
             Ok(t) => t,
-            Err(e) => return if e == -(ERROR_NO_DATA as i32) { 0 } else { e },
+            Err(e) if e == -(ERROR_NO_DATA as i32) => return 0,
+            Err(e) => return e,
         };
+        let net_offset = offset_of!(MIB_IPNETTABLE, table);
+        if neighbors.len() * 8 < net_offset {
+            return 0;
+        }
         let table = neighbors.as_ptr().cast::<MIB_IPNETTABLE>();
         let count = unsafe { (*table).dwNumEntries as usize };
-        if offset_of!(MIB_IPNETTABLE, table) + count * size_of::<MIB_IPNETROW_LH>()
-            > neighbors.len() * 8
-        {
+        if count > (neighbors.len() * 8 - net_offset) / size_of::<MIB_IPNETROW_LH>() {
             return -13;
         }
-        let rows = unsafe { slice::from_raw_parts((*table).table.as_ptr(), count) };
+        let rows: &[MIB_IPNETROW_LH] =
+            unsafe { slice::from_raw_parts(neighbors.as_ptr().byte_add(net_offset).cast(), count) };
         let selected: Vec<_> = rows
             .iter()
             .filter(|r| {
@@ -656,16 +722,20 @@ pub unsafe extern "C" fn oh_neighbors(
 struct WlanHandle(HANDLE);
 impl Drop for WlanHandle {
     fn drop(&mut self) {
-        unsafe {
-            WlanCloseHandle(self.0, null());
+        if !self.0.is_null() {
+            unsafe {
+                WlanCloseHandle(self.0, null());
+            }
         }
     }
 }
 struct WlanMemory(*mut std::ffi::c_void);
 impl Drop for WlanMemory {
     fn drop(&mut self) {
-        unsafe {
-            WlanFreeMemory(self.0);
+        if !self.0.is_null() {
+            unsafe {
+                WlanFreeMemory(self.0);
+            }
         }
     }
 }
@@ -673,7 +743,7 @@ impl Drop for WlanMemory {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oh_wlan_frequency(id: *const GUID) -> i32 {
     guarded(|| {
-        if id.is_null() {
+        if id.is_null() || !id.is_aligned() {
             return INVALID;
         }
         let mut handle = null_mut();
@@ -682,6 +752,9 @@ pub unsafe extern "C" fn oh_wlan_frequency(id: *const GUID) -> i32 {
             return 0;
         }
         let handle = WlanHandle(handle);
+        if handle.0.is_null() {
+            return 0;
+        }
         let mut connection = null_mut();
         if unsafe {
             WlanQueryInterface(
@@ -698,7 +771,7 @@ pub unsafe extern "C" fn oh_wlan_frequency(id: *const GUID) -> i32 {
             return 0;
         }
         let connection = WlanMemory(connection);
-        if (bytes as usize) < size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+        if connection.0.is_null() || (bytes as usize) < size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
             return 0;
         }
         let info = unsafe { &*connection.0.cast::<WLAN_CONNECTION_ATTRIBUTES>() };
@@ -721,10 +794,15 @@ pub unsafe extern "C" fn oh_wlan_frequency(id: *const GUID) -> i32 {
             return 0;
         }
         let memory = WlanMemory(networks.cast());
+        if memory.0.is_null() {
+            return 0;
+        }
         let list = unsafe { &*memory.0.cast::<WLAN_BSS_LIST>() };
         let count = list.dwNumberOfItems as usize;
-        if offset_of!(WLAN_BSS_LIST, wlanBssEntries) + count * size_of::<WLAN_BSS_ENTRY>()
-            > list.dwTotalSize as usize
+        if count
+            .checked_mul(size_of::<WLAN_BSS_ENTRY>())
+            .and_then(|n| n.checked_add(offset_of!(WLAN_BSS_LIST, wlanBssEntries)))
+            .is_none_or(|total| total > list.dwTotalSize as usize)
         {
             return 0;
         }

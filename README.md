@@ -75,17 +75,59 @@ to a temporary folder and checks all four files before installing them.
             if ($sums -notcontains "$hash  $file") { throw "Checksum failed for $file." }
         }
         New-Item -ItemType Directory -Path $dest -Force | Out-Null
-        foreach ($file in $files + 'SHA256SUMS.txt') {
-            $target = Join-Path $dest $file
-            $stage = Join-Path $dest ([guid]::NewGuid().ToString())
-            try {
+        $all = $files + 'SHA256SUMS.txt'
+        $staged = @{}
+        $backups = @{}
+        $created = @()
+        $kept = @()
+        try {
+            foreach ($file in $all) {
+                $stage = Join-Path $dest ([guid]::NewGuid().ToString() + '.tmp')
+                $staged[$file] = $stage
                 [IO.File]::Copy((Join-Path $temp $file), $stage)
                 if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $verified[$file]) {
                     throw "Copy verification failed for $file."
                 }
-                if ([IO.File]::Exists($target)) { [IO.File]::Replace($stage, $target, [NullString]::Value) }
-                else { [IO.File]::Move($stage, $target) }
-            } finally { [IO.File]::Delete($stage) }
+            }
+            foreach ($file in $all) {
+                $target = Join-Path $dest $file
+                $stage = $staged[$file]
+                if ([IO.File]::Exists($target)) {
+                    # Noted first: a replace that fails halfway can leave the old file here.
+                    $bak = Join-Path $dest ([guid]::NewGuid().ToString() + '.bak')
+                    $backups[$target] = $bak
+                    [IO.File]::Replace($stage, $target, $bak)
+                } else {
+                    [IO.File]::Move($stage, $target)
+                    $created += $target
+                }
+                $staged.Remove($file)
+            }
+        } catch {
+            $failure = $_
+            foreach ($entry in $backups.GetEnumerator()) {
+                if (-not [IO.File]::Exists($entry.Value)) { continue }
+                try {
+                    if ([IO.File]::Exists($entry.Key)) {
+                        [IO.File]::Replace($entry.Value, $entry.Key, [NullString]::Value)
+                    } else {
+                        [IO.File]::Move($entry.Value, $entry.Key)
+                    }
+                } catch {
+                    $kept += $entry.Value
+                    Write-Warning "Couldn't restore $($entry.Key); the old copy is $($entry.Value)."
+                }
+            }
+            foreach ($path in $created) {
+                try { [IO.File]::Delete($path) } catch { }
+            }
+            throw $failure
+        } finally {
+            foreach ($path in @($staged.Values) + @($backups.Values)) {
+                if ($kept -notcontains $path) {
+                    try { [IO.File]::Delete($path) } catch { }
+                }
+            }
         }
         $menu = [Environment]::GetFolderPath('Programs')
         $shell = New-Object -ComObject WScript.Shell
@@ -133,7 +175,7 @@ password. It lets anyone who scans it join the network. If Windows can't verify
 a settings change after stopping the hotspot, review the settings and turn it
 back on manually. This prevents an automatic restart with an old password.
 
-Version 1.3.2 uses an embedded Rust core for adapter/service queries, neighbor lookup,
+Version 1.3.3 uses an embedded Rust core for adapter/service queries, neighbor lookup,
 Wi-Fi band detection, DNS probes, network validation, source selection and QR pixels.
 The WinForms interface and Windows hotspot control remain in C#. Diagnostics,
 routine health reads and reads of the saved network and connections run on a worker;
@@ -225,7 +267,7 @@ GitHub release.
 
 ## Code signing policy
 
-Version 1.3.2 is unsigned. The workflow supports optional signing through
+Version 1.3.3 is unsigned. The workflow supports optional signing through
 [SignPath.io](https://about.signpath.io) and [SignPath Foundation](https://signpath.org)
 when the project has been approved and configured.
 

@@ -205,6 +205,7 @@ fn dns_health_requires_a_matching_successful_nontruncated_answer() {
     let mut reply = query.to_vec();
     reply[2] = 0x81;
     reply[7] = 1;
+    reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 1]);
     assert!(dns_reply_matches(&reply, &query));
     for length in 0..query.len() {
         assert!(!dns_reply_matches(&reply[..length], &query));
@@ -317,4 +318,176 @@ fn direct_wifi_qr_render_matches_two_step_and_scrubs_bytes() {
     let mut sensitive = b"super-secret-passphrase".to_vec();
     scrub(&mut sensitive);
     assert!(sensitive.iter().all(|b| *b == 0));
+}
+
+#[test]
+fn copy_text_keeps_surrogate_pairs_whole_and_always_terminates() {
+    use crate::windows::copy_text;
+    // U+1F4F6 is the pair D83D DCF6: it fits only with room for the terminator too.
+    let mut short = [0xffff_u16; 3];
+    copy_text(&mut short, "a\u{1f4f6}");
+    assert_eq!(short, [0x61, 0, 0xffff]);
+    let mut exact = [0xffff_u16; 4];
+    copy_text(&mut exact, "a\u{1f4f6}");
+    assert_eq!(exact, [0x61, 0xd83d, 0xdcf6, 0]);
+    let mut pair_only = [0xffff_u16; 2];
+    copy_text(&mut pair_only, "\u{1f4f6}");
+    assert_eq!(pair_only, [0, 0xffff]);
+    let mut one = [0xffff_u16; 1];
+    copy_text(&mut one, "abc");
+    assert_eq!(one, [0]);
+    let mut none: [u16; 0] = [];
+    copy_text(&mut none, "abc");
+}
+
+#[test]
+fn band_of_rejects_frequencies_outside_wifi() {
+    for kilohertz in [0, 1, 2_399_999, 7_200_001, u32::MAX] {
+        assert_eq!(oh_band_of(kilohertz), 0, "{kilohertz}");
+    }
+    for (kilohertz, band) in [
+        (2_400_000, 24),
+        (2_450_000, 24),
+        (2_999_999, 24),
+        (5_180_000, 5),
+        (5_924_999, 5),
+        (5_925_000, 6),
+        (5_955_000, 6),
+        (7_200_000, 6),
+    ] {
+        assert_eq!(oh_band_of(kilohertz), band, "{kilohertz}");
+    }
+}
+
+#[test]
+fn dns_reply_may_change_the_name_case_but_nothing_else() {
+    let query = [
+        7, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, b'A', b'b', 0, 0, 1, 0, 1,
+    ];
+    let mut reply = query.to_vec();
+    reply[2] = 0x81;
+    reply[7] = 1;
+    reply[13] = b'a';
+    reply[14] = b'B';
+    reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 1]);
+    assert!(dns_reply_matches(&reply, &query));
+    let changes: [(usize, u8); 7] = [
+        (2, 0x83),  // TC=1
+        (2, 0x01),  // not a response
+        (3, 3),     // RCODE NXDOMAIN
+        (7, 0),     // ANCOUNT 0
+        (17, 0x1c), // QTYPE AAAA
+        (19, 3),    // QCLASS CH
+        (14, b'c'), // another name
+    ];
+    for (index, value) in changes {
+        let mut changed = reply.clone();
+        changed[index] = value;
+        assert!(!dns_reply_matches(&changed, &query), "byte {index}");
+    }
+    // A query too short to hold a header, a name and its type and class.
+    assert!(!dns_reply_matches(&reply[..15], &query[..15]));
+    assert!(!dns_reply_matches(&reply, &query[..15]));
+}
+
+#[test]
+fn dns_reply_validates_answer_records_and_compression_pointers() {
+    let query = [7, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
+    // Header + question with ANCOUNT=1 but no answer bytes.
+    let mut header_only = query.to_vec();
+    header_only[2] = 0x81;
+    header_only[7] = 1;
+    assert!(!dns_reply_matches(&header_only, &query));
+
+    // Valid CNAME + IN A chain (ANCOUNT=2).
+    let mut cname_and_a = header_only.clone();
+    cname_and_a[7] = 2;
+    let cname_target_offset = cname_and_a.len() + 12;
+    cname_and_a.extend_from_slice(&[
+        0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 60, 0, 3, // CNAME header, rdlen=3
+        1, b'c', 0, // target: c.
+    ]);
+    cname_and_a.extend_from_slice(&[
+        0xc0,
+        cname_target_offset as u8,
+        0,
+        1,
+        0,
+        1,
+        0,
+        0,
+        0,
+        60,
+        0,
+        4,
+        203,
+        0,
+        113,
+        2,
+    ]);
+    assert!(dns_reply_matches(&cname_and_a, &query));
+
+    // CNAME-only response (ANCOUNT=1, no IN A record) must fail.
+    let mut cname_only = header_only.clone();
+    cname_only.extend_from_slice(&[0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 60, 0, 3, 1, b'c', 0]);
+    assert!(!dns_reply_matches(&cname_only, &query));
+
+    // Truncated answer header and truncated RDATA.
+    let mut valid_a = header_only.clone();
+    valid_a.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 1]);
+    assert!(dns_reply_matches(&valid_a, &query));
+    for truncated in query.len()..valid_a.len() {
+        assert!(!dns_reply_matches(&valid_a[..truncated], &query));
+    }
+
+    // Wrong IN A rdlen (e.g. 2 instead of 4).
+    let mut short_a = header_only.clone();
+    short_a.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 2, 203, 0]);
+    assert!(!dns_reply_matches(&short_a, &query));
+
+    // Invalid compression pointers: header (<12), self/forward loop, out-of-bounds, reserved tag.
+    for bad_name in [
+        [0xc0, 0x00],
+        [0xc0, query.len() as u8],
+        [0xc0, 0xff],
+        [0x40, 0x00],
+    ] {
+        let mut bad = header_only.clone();
+        bad.extend_from_slice(&bad_name);
+        bad.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 1]);
+        assert!(!dns_reply_matches(&bad, &query));
+    }
+
+    // Corrupt CNAME target pointer pointing into DNS header.
+    let mut bad_cname = header_only;
+    bad_cname.extend_from_slice(&[0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 0x04]);
+    assert!(!dns_reply_matches(&bad_cname, &query));
+}
+
+#[test]
+fn unaligned_pointers_are_rejected_before_use() {
+    let mut words = [0_u64; 512];
+    let odd = unsafe { words.as_mut_ptr().cast::<u8>().add(1) };
+    assert_eq!(unsafe { oh_pick_source(odd.cast::<u32>(), 2) }, INVALID);
+    assert_eq!(
+        unsafe { windows::oh_hardware_guids(odd.cast(), 4) },
+        INVALID
+    );
+    let name: Vec<u16> = "wlansvc".encode_utf16().collect();
+    assert_eq!(
+        unsafe { windows::oh_service(name.as_ptr(), name.len() as u32, odd.cast()) },
+        INVALID
+    );
+    let mut service = windows::Service::default();
+    assert_eq!(
+        unsafe { windows::oh_service(odd.cast::<u16>(), 7, &mut service) },
+        INVALID
+    );
+    assert_eq!(unsafe { windows::oh_wifi_adapter(odd.cast()) }, INVALID);
+    let gateway = b"192.168.137.1";
+    assert_eq!(
+        unsafe { windows::oh_neighbors(gateway.as_ptr(), gateway.len() as u32, odd.cast(), 4) },
+        INVALID
+    );
+    assert_eq!(unsafe { windows::oh_wlan_frequency(odd.cast()) }, INVALID);
 }
