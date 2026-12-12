@@ -368,7 +368,10 @@ public class LayoutTests
             os.Ap.Passphrase = new string('x', 1100);
             using (var form = new HotspotForm(os, new FakeClock(), false))
             {
-                Assert.Throws<Win32Exception>(() => Pump((Task)Call(form, "ReadNetwork")));
+                Pump((Task)Call(form, "ReadNetwork"));
+                Call(form, "ToggleQr");
+                Assert.Null(Field<PictureBox>(form, "qr").Image);
+                Assert.Contains("unavailable", Field<Label>(form, "scan").Text);
                 var ssid = Field<TextBox>(form, "ssid");
                 Assert.Equal("MyHotspot", ssid.Text);
                 Assert.True(ssid.Enabled);
@@ -473,6 +476,7 @@ public class LayoutTests
                 Call(form, "ReadStartup");
                 Pump(Field<HotspotController>(form, "hotspot").Poll());
                 Verify(form, "main-default-" + (int)(scale * 100));
+                Assert.Null(Field<PictureBox>(form, "qr").Image);
                 if (scale == 1)
                 {
                     try
@@ -489,6 +493,8 @@ public class LayoutTests
                     Assert.False(form.VerticalScroll.Visible,
                         "The window opens with a scroll bar.");
                 }
+                Call(form, "ToggleQr");
+                Assert.NotNull(Field<PictureBox>(form, "qr").Image);
                 Field<Label>(form, "status").Text = "Waiting for internet: 120 s";
                 Field<Label>(form, "message").Text = "Windows couldn't start the hotspot. " +
                     "Choose Diagnose to check the Wi-Fi adapter, services and internet connection.";

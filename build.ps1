@@ -11,6 +11,8 @@ if (-not (Test-Path -LiteralPath $dotnet)) {
 }
 
 if ($Task -eq 'test') {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\tests\InstallerTests.ps1"
+    if ($LASTEXITCODE -ne 0) { throw 'Installer checks failed' }
     & powershell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\native\build.ps1" -Test
     if ($LASTEXITCODE -ne 0) { throw 'Native core checks failed' }
     & $dotnet test "$PSScriptRoot\tests" -c Release

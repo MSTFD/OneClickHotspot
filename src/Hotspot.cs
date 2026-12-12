@@ -37,6 +37,8 @@ sealed class HotspotForm : Form
     readonly ComboBox band = new ChoiceBox(), security = new ChoiceBox(), source = new ChoiceBox();
     readonly CheckBox keep = new CheckBox(), startup = new CheckBox();
     readonly PictureBox qr = new PictureBox();
+    readonly Button qrToggle = new ActionButton();
+    readonly Timer secretTimer = new Timer { Interval = 30000 };
     readonly DeviceList clients = new DeviceList();
     readonly NotifyIcon tray = new NotifyIcon();
     readonly ToolStripMenuItem trayToggle = new ToolStripMenuItem();
@@ -160,8 +162,9 @@ sealed class HotspotForm : Form
         reveal.Margin = new Padding(8, 0, 0, 6);
         reveal.Dock = DockStyle.Fill;
         reveal.Click += (s, e) => SetPasswordVisible(password.UseSystemPasswordChar);
-        VisibleChanged += (s, e) => { if (!Visible) { SetPasswordVisible(false); } };
-        Deactivate += (s, e) => SetPasswordVisible(false);
+        VisibleChanged += (s, e) => { if (!Visible) { HideSecrets(); } };
+        Deactivate += (s, e) => HideSecrets();
+        secretTimer.Tick += (s, e) => HideSecrets();
         passwordField.Controls.Add(reveal, 1, 1);
         fields.Controls.Add(passwordField);
         var radioOptions = UiLayout.Column();
@@ -185,21 +188,30 @@ sealed class HotspotForm : Form
         join.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         join.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         join.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        join.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var title = new Label { Font = UiLayout.Subtitle, TextAlign = ContentAlignment.MiddleCenter };
         UiLayout.Text(title, "Scan to join");
         join.Controls.Add(title);
         qr.Size = new Size(204, 204);
         qr.Anchor = AnchorStyles.None;
-        qr.Margin = new Padding(0, 10, 0, 10);
+        qr.Margin = new Padding(0, 3, 0, 3);
         qr.SizeMode = PictureBoxSizeMode.CenterImage;
-        // A light tile in either theme, as phones need to scan it.
-        qr.BackColor = Color.White;
-        qr.AccessibleName = "Scan to join the saved Wi-Fi network";
-        qr.SizeChanged += (s, e) => RenderQr();
+        qr.AccessibleName = "Wi-Fi QR code hidden";
+        qr.Paint += (s, e) =>
+        {
+            if (qr.Image == null) { Artwork.PrivateCode(e.Graphics, qr.ClientRectangle); }
+        };
+        qr.SizeChanged += (s, e) => { if (qr.Image != null) { RenderQr(); } };
+        UiLayout.Button(qrToggle, "Show &QR code", 148);
+        qrToggle.Anchor = AnchorStyles.None;
+        qrToggle.Margin = new Padding(0, 0, 0, 6);
+        qrToggle.Enabled = false;
+        qrToggle.Click += (s, e) => ToggleQr();
         UiLayout.Text(scan, "Waiting for network settings.");
         scan.TextAlign = ContentAlignment.MiddleCenter;
         scan.Font = UiLayout.Caption;
         join.Controls.Add(qr);
+        join.Controls.Add(qrToggle);
         join.Controls.Add(scan);
         network.Controls.Add(fields, 0, 0);
         network.Controls.Add(join, 0, 1);
@@ -490,21 +502,58 @@ sealed class HotspotForm : Form
         password.UseSystemPasswordChar = !show;
         reveal.Text = show ? "Hide" : "Show";
         reveal.AccessibleName = reveal.Text + " password";
+        if (show) { secretTimer.Start(); }
+        else if (qr.Image == null) { secretTimer.Stop(); }
+    }
+
+    // The QR code contains the same password as the text box. Do not
+    // generate it during background refreshes or keep its bitmap when hidden.
+    void HideSecrets()
+    {
+        secretTimer.Stop();
+        SetPasswordVisible(false);
+        HideQr();
+    }
+
+    void HideQr(bool redrawing = false)
+    {
+        var old = qr.Image;
+        if (old == null) { return; }
+        qr.Image = null;
+        old.Dispose();
+        qr.AccessibleName = "Wi-Fi QR code hidden";
+        qrToggle.Text = "Show &QR code";
+        if (!redrawing && password.UseSystemPasswordChar) { secretTimer.Stop(); }
+        ScanNote();
+    }
+
+    void ToggleQr()
+    {
+        if (qr.Image != null) { HideQr(); }
+        else if (qrToggle.Enabled) { RenderQr(); }
     }
 
     void RenderQr()
     {
         if (saved == null || qr.ClientSize.Width == 0 || qr.ClientSize.Height == 0)
         {
+            HideQr();
             return;
         }
-        var old = qr.Image;
-        // A failed redraw must never leave an old network's credentials on display.
-        qr.Image = null;
-        old?.Dispose();
-        scan.Text = "QR code unavailable.";
-        qr.Image = WifiQr.Render(WifiQr.Payload(saved.Ssid, saved.Passphrase, saved.Security),
-            Math.Min(qr.ClientSize.Width, qr.ClientSize.Height));
+        HideQr(redrawing: true);
+        try
+        {
+            qr.Image = WifiQr.Render(WifiQr.Payload(saved.Ssid, saved.Passphrase, saved.Security),
+                Math.Min(qr.ClientSize.Width, qr.ClientSize.Height));
+        }
+        catch (Win32Exception)
+        {
+            scan.Text = "QR code unavailable. Use the password to join.";
+            return;
+        }
+        qrToggle.Text = "Hide &QR code";
+        qr.AccessibleName = "Scan to join the saved Wi-Fi network";
+        secretTimer.Start();
         ScanNote();
     }
 
@@ -514,6 +563,10 @@ sealed class HotspotForm : Form
         {
             scan.Text = NetworkEdited() ? "The code still uses your saved settings." :
                 "Point your phone’s camera at the code to join this network.";
+        }
+        else if (saved != null)
+        {
+            scan.Text = "Hides after 30 seconds.";
         }
     }
 
@@ -605,6 +658,7 @@ sealed class HotspotForm : Form
         catch (Exception)
         {
             // No connection to read it through yet; the next tick tries again.
+            if (read == networkReads && !IsDisposed) { HideSecrets(); }
             return;
         }
         // A newer read, such as the one after a save, wins.
@@ -619,18 +673,16 @@ sealed class HotspotForm : Form
         }
         // What the user is typing stays until it's saved.
         bool editing = NetworkEdited();
+        HideSecrets();
         saved = ap;
         if (!editing)
         {
-            SetPasswordVisible(false);
             ssid.Text = ap.Ssid;
             password.Text = ap.Passphrase;
             Fill(band, BandChoices(ap), ap.Band);
             Fill(security, SecurityChoices(ap), ap.Security);
         }
         Buttons();
-        // Last, so the fields are filled even if it fails.
-        RenderQr();
     }
 
     // On a worker, or at once as the list opens, to show what it reads.
@@ -700,7 +752,8 @@ sealed class HotspotForm : Form
     void Buttons()
     {
         ssid.Enabled = password.Enabled = band.Enabled = saved != null && !saving;
-        reveal.Enabled = password.Enabled;
+        reveal.Enabled = qrToggle.Enabled = password.Enabled;
+        if (saving) { HideSecrets(); }
         security.Enabled = ssid.Enabled && security.Items.Count > 1;
         source.Enabled = !saving && source.Items.Count > 1;
         save.Enabled = !saving && (NetworkEdited() || SourceEdited());
@@ -910,6 +963,7 @@ sealed class HotspotForm : Form
             Microsoft.Win32.SystemEvents.PowerModeChanged -= Woke;
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= Rethemed;
             timer.Dispose();
+            secretTimer.Dispose();
             hotspot.Changed -= Render;
             tips.Dispose();
             // Gone on the second call: closing disposes the form, then Main does.
@@ -971,12 +1025,15 @@ sealed class HotspotForm : Form
                 return 1;
             }
         }
-        if (args.Length >= 2 && args[0] == "--admin")
+        if (args.Length > 0 && args[0] == "--admin")
         {
             try
             {
-                var ops = Encoding.UTF8.GetString(Convert.FromBase64String(args[1])).Split('\n');
-                return Admin.Execute(new WindowsPlatform(), ops);
+                var platform = new WindowsPlatform();
+                if (args.Length != 2 || !platform.IsAdmin()) { return -1; }
+                var ops = new UTF8Encoding(false, true).GetString(
+                    Convert.FromBase64String(args[1])).Split('\n');
+                return Admin.Execute(platform, ops);
             }
             catch (Exception)
             {
@@ -1016,7 +1073,7 @@ sealed class HotspotForm : Form
                     "One Click Hotspot", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
-            using (var form = new HotspotForm())
+            using (var form = new HotspotForm(WindowsPlatform.ForApp()))
             {
                 // Instead of .NET's error dialog.
                 Application.ThreadException += (s, e) => form.Crashed(e.Exception);
@@ -1932,7 +1989,8 @@ static class Support
                 File.Delete(old);
                 File.Move(path, old);
             }
-            File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss  ") + text +
+            File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss  ",
+                System.Globalization.CultureInfo.InvariantCulture) + text +
                 Environment.NewLine);
         }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
@@ -2004,11 +2062,57 @@ static class Support
         }
     }
 
+    // Old logs may contain connection names and credentials that are no longer
+    // available for redaction. Only export events with a known, fixed vocabulary.
+    static string ExportEvents(string log, IEnumerable<Check> checks)
+    {
+        var events = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "The PC woke from sleep or hibernation.", "Diagnose: no problems."
+        };
+        var results = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var state in Enum.GetNames(typeof(HotspotStatus))) { events.Add("Status: " + state); }
+        foreach (var check in checks)
+        {
+            events.Add("Fix for " + check.Name + ": done.");
+            events.Add("Fix for " + check.Name + ": see the window for details.");
+            results.Add("Problem: " + check.Name);
+            results.Add("Warning: " + check.Name);
+        }
+        var clean = new StringBuilder();
+        using (var reader = new StringReader(log))
+        {
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (line.Length < 22 || line.Length > 2048 || line[19] != ' ' || line[20] != ' ' ||
+                    !DateTime.TryParseExact(line.Substring(0, 19), "yyyy-MM-dd HH:mm:ss",
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.None, out _)) { continue; }
+                string text = line.Substring(21);
+                if (text.StartsWith("Started One Click Hotspot version ", StringComparison.Ordinal))
+                {
+                    clean.Append(line, 0, 21).AppendLine("Application started.");
+                }
+                else if (events.Contains(text) ||
+                    text.StartsWith("Diagnose: ", StringComparison.Ordinal) &&
+                    text.EndsWith(".", StringComparison.Ordinal) &&
+                    text.Substring(10, text.Length - 11).Split(new[] { "; " },
+                        StringSplitOptions.None).All(results.Contains))
+                {
+                    clean.AppendLine(line);
+                }
+            }
+        }
+        return clean.ToString();
+    }
+
     // A zip of the app and Windows versions, the checks and the log. Seen are the network
     // names read with the checks, which may since have changed.
     public static void WriteBundle(string path, IWindows os, IEnumerable<Check> checks,
         IEnumerable<string> seen)
     {
+        var report = checks.ToList();
         AccessPoint ap;
         try
         {
@@ -2035,7 +2139,7 @@ static class Support
         {
             { "about.txt", About(os) },
             {
-                "diagnostics.txt", string.Join(gap, checks.Select(c =>
+                "diagnostics.txt", string.Join(gap, report.Select(c =>
                     DiagnoseForm.Words[c.Verdict] + ": " + c.Name + Environment.NewLine +
                     (!complete ? "Details omitted because credentials could not be checked." :
                         c.Verdict == Verdict.CantCheck ? "Check unavailable." : c.Text) +
@@ -2046,7 +2150,7 @@ static class Support
         foreach (string name in new[] { OldLogName, LogName })
         {
             string log = complete ? ReadLog(os.LogFolder(), name) : null;
-            if (log != null) { files[name] = log; }
+            if (log != null) { files[name] = ExportEvents(log, report); }
         }
         using (var zip = new ZipArchive(File.Create(path), ZipArchiveMode.Create))
         {
@@ -4402,13 +4506,22 @@ static class Wait
         using (var cancel = new System.Threading.CancellationTokenSource())
         {
             var task = start(cancel.Token);
-            if (await Task.WhenAny(task, Task.Delay(milliseconds)) != task)
+            if (!task.IsCompleted)
             {
-                cancel.Cancel();
-                // Observed, so an error it ends with later isn't unhandled.
-                _ = task.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-                throw new System.TimeoutException(what + " took longer than " +
-                    milliseconds / 1000 + " s.");
+                // Let successful reads release their timers immediately without
+                // signaling the operation's cancellation token.
+                using (var deadline = new System.Threading.CancellationTokenSource())
+                {
+                    var timeout = Task.Delay(milliseconds, deadline.Token);
+                    if (await Task.WhenAny(task, timeout) != task && !task.IsCompleted)
+                    {
+                        _ = task.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                        cancel.Cancel();
+                        throw new System.TimeoutException(what + " took longer than " +
+                            milliseconds / 1000 + " s.");
+                    }
+                    deadline.Cancel();
+                }
             }
             await task;
         }
@@ -4417,6 +4530,26 @@ static class Wait
 
 sealed class WindowsPlatform : IWindows
 {
+    VerifiedExecutable executable;
+
+    public static WindowsPlatform ForApp()
+    {
+        var platform = new WindowsPlatform();
+        try
+        {
+            using (var process = Process.GetCurrentProcess())
+            {
+                platform.executable = new VerifiedExecutable(process.MainModule.FileName);
+            }
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+            ex is Win32Exception || ex is System.Security.SecurityException)
+        {
+            // Normal sharing still works. A missing baseline disables elevation.
+        }
+        return platform;
+    }
+
     // A read that hangs, as while a driver resets, is given up on; its thread is left.
     public Task<T> ReadAsync<T>(Func<T> read, int milliseconds = 30000) =>
         Wait.Within(token => Task.Run(read), milliseconds, "Reading from Windows");
@@ -5086,15 +5219,20 @@ sealed class WindowsPlatform : IWindows
 
     public async Task<int?> Elevate(IList<string> ops)
     {
+        if (executable == null)
+        {
+            throw new IOException("The EXE couldn't be verified at launch. Reopen it from a local folder.");
+        }
         string payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join("\n", ops)));
-        var info = new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName,
-            "--admin " + payload)
+        var info = new ProcessStartInfo(executable.FileName, "--admin " + payload)
         {
             UseShellExecute = true,
+            WorkingDirectory = Environment.SystemDirectory,
             Verb = "runas"
         };
         try
         {
+            using (executable.OpenVerified())
             using (var process = Process.Start(info))
             {
                 // Its own steps time out sooner; an unprivileged process can't kill it.

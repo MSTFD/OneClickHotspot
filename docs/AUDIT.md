@@ -1,5 +1,23 @@
 # Freeware implementation notes
 
+## Version 1.3.1 review
+
+- The QR code contains a reusable password. The app draws it on request, limits
+  both reveals to a shared 30-second window and discards the image on hide.
+- For administrator repairs, the app compares the EXE with its launch-time
+  SHA-256 digest and holds a read handle that denies writes and deletion during
+  relaunch. If it cannot verify the file, the repair stops before the UAC prompt.
+  This checks for changes since launch. It cannot establish who published the EXE.
+- Older logs can contain names or credentials that Windows no longer supplies.
+  Support ZIPs keep only recognized events and replace startup details with a
+  fixed message. The local logs are left intact for local troubleshooting.
+- The optional PowerShell setup checks GitHub's digests for all four files,
+  checks the three payloads against the manifest and verifies each staged copy
+  before replacing its destination. Both sources of hashes rely on GitHub
+  release integrity. The portable EXE remains unsigned.
+- Completed Windows calls avoid or cancel unused timeout timers. A timeout
+  still requests cancellation. A driver call that ignores it can continue.
+
 ## Version 1.3.0 review
 
 Tests with synthetic credentials reproduced several ways an old or canceled

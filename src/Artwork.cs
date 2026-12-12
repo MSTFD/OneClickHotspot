@@ -46,6 +46,42 @@ static class Artwork
         g.Restore(state);
     }
 
+    // A lock inside scan corners, drawn without any network data.
+    public static void PrivateCode(Graphics g, Rectangle bounds)
+    {
+        int size = Math.Min(bounds.Width, bounds.Height);
+        if (size < 12) { return; }
+        var state = g.Save();
+        g.Clear(Theme.Surface);
+        g.TranslateTransform(bounds.Width / 2f, bounds.Height / 2f);
+        g.ScaleTransform(size / 204f, size / 204f);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        var ink = Theme.Ink;
+        using (var pen = new Pen(ink, 4) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        using (var wash = new SolidBrush(Theme.HighContrast ? Theme.Surface :
+            Theme.Blend(ink, Theme.Surface, .09f)))
+        {
+            g.FillEllipse(wash, -57, -57, 114, 114);
+            for (int side = 0; side < 4; side++)
+            {
+                g.DrawLine(pen, -68, -48, -68, -60);
+                g.DrawArc(pen, -68, -68, 16, 16, 180, 90);
+                g.DrawLine(pen, -60, -68, -48, -68);
+                g.RotateTransform(90);
+            }
+            g.DrawArc(pen, -14, -29, 28, 28, 180, 180);
+            g.DrawLine(pen, -14, -15, -14, -6);
+            g.DrawLine(pen, 14, -15, 14, -6);
+            Box(g, new Rectangle(-24, -8, 48, 36), ink, ink, 7);
+            using (var key = new SolidBrush(Theme.Surface))
+            {
+                g.FillEllipse(key, -5, 3, 10, 10);
+                g.FillRectangle(key, -2, 10, 4, 8);
+            }
+        }
+        g.Restore(state);
+    }
+
     // A transmitter with two rings of radio waves. Also used in the tray,
     // where it must remain recognizable at just 16 physical pixels.
     public static void Beacon(Graphics g, Rectangle bounds, Color fill, Color ink)

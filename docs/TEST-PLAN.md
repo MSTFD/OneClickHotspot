@@ -2,6 +2,12 @@
 
 ## Automated
 
+The test build runs the README setup offline with synthetic release files and
+a simulated Start menu. It checks clean installation, upgrades, corrupted
+downloads, incorrect asset digests and manifest mismatches.
+`tests/OptimizationTests.cs` covers EXE replacement and locking, filtering
+both logs, timeout and cancellation paths, and password and QR visibility.
+
 `tests/HardeningTests.cs` covers canceled and stale data approvals, unconfirmed
 password changes, changing credentials during a repair, invalid device IDs,
 native cache paths, address redaction and incomplete or oversized export inputs.

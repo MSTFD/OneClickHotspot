@@ -17,8 +17,8 @@ https://github.com/MSTFD/OneClickHotspot
 1. Check for .NET Framework 4.8 or newer. If the app is already running,
    ask me to exit it from the tray before updating.
 2. Use the PowerShell instructions in the README to download the latest
-   stable release. Verify the EXE, license and notices against SHA256SUMS.txt.
-   Stop if verification fails.
+   stable release. Check all four GitHub asset digests, then verify the EXE,
+   license and notices against SHA256SUMS.txt. Stop if verification fails.
 3. Put the verified files in %LOCALAPPDATA%\Programs\OneClickHotspot
    and create a Start menu shortcut. Tell me the version and install path.
 4. Open the app. Leave hotspot activation and startup settings to me.
@@ -33,7 +33,7 @@ or [download the portable EXE](https://github.com/MSTFD/OneClickHotspot/releases
 <summary>PowerShell instructions for the assistant or manual setup</summary>
 
 Run this block in a regular Windows PowerShell window. It downloads the release
-to a temporary folder and checks all three files before installing them.
+to a temporary folder and checks all four files before installing them.
 
 ```powershell
 & {
@@ -49,29 +49,49 @@ to a temporary folder and checks all three files before installing them.
     $repo = 'MSTFD/OneClickHotspot'
     $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -UseBasicParsing
     $tag = $release.tag_name
-    if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Unexpected release tag.' }
+    if ($tag -isnot [string] -or $tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Unexpected release tag.' }
     $url = "https://github.com/$repo/releases/download/$tag"
     $files = @('OneClickHotspot.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt')
-    $temp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
     $dest = Join-Path $env:LOCALAPPDATA 'Programs\OneClickHotspot'
+    $temp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+    $verified = @{}
     New-Item -ItemType Directory -Path $temp | Out-Null
     try {
         foreach ($file in $files + 'SHA256SUMS.txt') {
-            Invoke-WebRequest "$url/$file" -UseBasicParsing -OutFile (Join-Path $temp $file)
+            $asset = @($release.assets | Where-Object { $_.name -ceq $file })
+            if ($asset.Count -ne 1) { throw "Missing or duplicate release asset $file." }
+            $path = Join-Path $temp $file
+            Invoke-WebRequest "$url/$file" -UseBasicParsing -OutFile $path
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+            if ($asset[0].digest -isnot [string] -or $asset[0].digest -ne "sha256:$hash") {
+                throw "GitHub digest mismatch for $file."
+            }
+            $verified[$file] = $hash
         }
-        $sums = Get-Content -LiteralPath (Join-Path $temp 'SHA256SUMS.txt')
+        $sums = @(Get-Content -LiteralPath (Join-Path $temp 'SHA256SUMS.txt'))
+        if ($sums.Count -ne $files.Count) { throw 'Unexpected checksum manifest.' }
         foreach ($file in $files) {
-            $hash = (Get-FileHash -LiteralPath (Join-Path $temp $file) -Algorithm SHA256).Hash
+            $hash = $verified[$file]
             if ($sums -notcontains "$hash  $file") { throw "Checksum failed for $file." }
         }
         New-Item -ItemType Directory -Path $dest -Force | Out-Null
         foreach ($file in $files + 'SHA256SUMS.txt') {
-            Copy-Item -LiteralPath (Join-Path $temp $file) -Destination $dest -Force
+            $target = Join-Path $dest $file
+            $stage = Join-Path $dest ([guid]::NewGuid().ToString())
+            try {
+                [IO.File]::Copy((Join-Path $temp $file), $stage)
+                if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $verified[$file]) {
+                    throw "Copy verification failed for $file."
+                }
+                if ([IO.File]::Exists($target)) { [IO.File]::Replace($stage, $target, [NullString]::Value) }
+                else { [IO.File]::Move($stage, $target) }
+            } finally { [IO.File]::Delete($stage) }
         }
         $menu = [Environment]::GetFolderPath('Programs')
         $shell = New-Object -ComObject WScript.Shell
         $shortcut = $shell.CreateShortcut((Join-Path $menu 'One Click Hotspot.lnk'))
         $shortcut.TargetPath = Join-Path $dest 'OneClickHotspot.exe'
+        $shortcut.Arguments = ''
         $shortcut.WorkingDirectory = $dest
         $shortcut.Save()
         "Installed One Click Hotspot $tag in $dest"
@@ -92,7 +112,7 @@ Open **One Click Hotspot** from Start and choose **Turn on** when you're ready t
 
 1. Put `OneClickHotspot.exe` somewhere you want to keep it and open it.
 2. Click **Turn on**. Choose **Show** to read the password and join from your phone,
-   or scan the QR code.
+   or choose **Show QR code** and scan it.
 3. Left-click its tray icon to turn the hotspot on or off. Right-click for the window,
    Diagnose, startup setting or Exit. Closing the window leaves the tray icon running.
 
@@ -107,12 +127,13 @@ the QR code, sign-in options and connected devices have separate sections. Both
 windows resize and scroll, and the controls stack on narrow screens. The app
 follows Windows' light, dark and high-contrast settings.
 
-The password hides again when the window loses focus. Treat the QR code like a
+The password and QR code hide together after 30 seconds or when the window
+loses focus. Treat the QR code like a
 password. It lets anyone who scans it join the network. If Windows can't verify
 a settings change after stopping the hotspot, review the settings and turn it
 back on manually. This prevents an automatic restart with an old password.
 
-Version 1.3.0 uses an embedded Rust core for adapter/service queries, neighbor lookup,
+Version 1.3.1 uses an embedded Rust core for adapter/service queries, neighbor lookup,
 Wi-Fi band detection, DNS probes, network validation, source selection and QR pixels.
 The WinForms interface and Windows hotspot control remain in C#. Diagnostics,
 routine health reads and reads of the saved network and connections run on a worker;
@@ -204,7 +225,7 @@ GitHub release.
 
 ## Code signing policy
 
-Version 1.3.0 is unsigned. The workflow supports optional signing through
+Version 1.3.1 is unsigned. The workflow supports optional signing through
 [SignPath.io](https://about.signpath.io) and [SignPath Foundation](https://signpath.org)
 when the project has been approved and configured.
 

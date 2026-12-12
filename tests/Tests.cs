@@ -3233,6 +3233,11 @@ public class SupportTests : IDisposable
         });
         Support.Append(dir, "The hotspot shares HomeNet (Intel Wi-Fi 6 AX201).");
         Support.Append(dir, "MyHotspot password123 aa:bb:cc:00:11:22 192.168.137.23");
+        Support.Append(dir, "Status: On");
+        Support.Append(dir, "Diagnose: Problem: Wi-Fi; Warning: Wi-Fi band.");
+        Support.Append(dir, "Fix for Wi-Fi: done.");
+        Support.Append(dir, "Status: On with former-credential");
+        Support.Append(dir, "Diagnose: Problem: Wi-Fi; Warning: former-network.");
         var checks = await Diagnostics.Run(os, new HotspotController(os, new FakeClock()));
         string path = Path.Combine(dir, "bundle.zip");
         Support.WriteBundle(path, os, checks, new string[0]);
@@ -3249,8 +3254,12 @@ public class SupportTests : IDisposable
         Assert.Contains("Problem: Wi-Fi" + Environment.NewLine + "Wi-Fi is off." +
             Environment.NewLine + "Fix offered: Turn on Wi-Fi", files["diagnostics.txt"]);
         Assert.Contains("OK: Wi-Fi adapter", files["diagnostics.txt"]);
-        Assert.EndsWith("[network name] [password] [MAC address] [IPv4 address]" +
-            Environment.NewLine, files[Support.LogName]);
+        string log = files[Support.LogName];
+        Assert.Contains("Status: On" + Environment.NewLine, log);
+        Assert.Contains("Diagnose: Problem: Wi-Fi; Warning: Wi-Fi band.", log);
+        Assert.EndsWith("Fix for Wi-Fi: done." + Environment.NewLine, log);
+        Assert.DoesNotContain("former-", log);
+        Assert.DoesNotContain("The hotspot shares", log);
         // The hotspot's range, 192.168.137.x, is the same on every PC and stays.
         string all = string.Join(Environment.NewLine, files.Values);
         foreach (string secret in new[]
