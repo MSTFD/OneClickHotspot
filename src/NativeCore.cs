@@ -29,6 +29,7 @@ static class NativeCore
     static readonly ServiceFn service = Function<ServiceFn>("oh_service");
     static readonly NeighborsFn neighbors = Function<NeighborsFn>("oh_neighbors");
     static readonly DnsFn dns = Function<DnsFn>("oh_dns_probe");
+    static readonly DhcpFn dhcp = Function<DhcpFn>("oh_ics_dhcp");
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate uint AbiFn();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int ValidateFn(byte[] a, uint alen, byte[] b, uint blen);
@@ -46,6 +47,7 @@ static class NativeCore
     delegate int ServiceFn([MarshalAs(UnmanagedType.LPWStr)] string name, uint length, out ServiceData value);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NeighborsFn(byte[] gateway, uint length, [Out] NeighborData[] rows, uint capacity);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DnsFn(byte[] gateway, uint length, uint timeoutMs);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DhcpFn(uint gateway);
 
     [StructLayout(LayoutKind.Sequential)]
     struct ServiceData { public uint Exists, Running, ExitCode, StartMode, Delayed; }
@@ -264,6 +266,11 @@ static class NativeCore
             result[mac] = new IPAddress(BitConverter.GetBytes(rows[i].Address)).ToString();
         }
         return result;
+    }
+    public static bool IcsDhcp(string gateway)
+    {
+        var bytes = IPAddress.Parse(gateway).GetAddressBytes();
+        return bytes.Length == 4 && Checked(dhcp(BitConverter.ToUInt32(bytes, 0))) != 0;
     }
     public static bool DnsAnswers(string gateway)
     {

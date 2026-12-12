@@ -34,7 +34,9 @@ sealed class FakeWindows : IWindows
         }
     };
 
-    public IReadOnlyList<SourceInfo> Interfaces() => InterfaceList;
+    public IReadOnlyList<SourceInfo> Interfaces(string gateway) => InterfaceList;
+    public string DhcpBinding;
+    public bool IcsDhcp(string gateway) => gateway == DhcpBinding;
     public string InternetId = "{eth}";
     // What Windows says about its internet connection read on its own; when null, the
     // matching entry of SourceList. With neither, Windows can't read it.
@@ -2185,6 +2187,38 @@ public class DiagnosticsTests
     }
 
     [Fact]
+    public async Task RunningHotspotOffersAnOptionalVisibilityRepair()
+    {
+        os.TetherNow.State = TetherState.On;
+        os.SourceList.Add(new SourceInfo { IanaType = 71, Hardware = true });
+        os.Ap.Security = "Wpa3";
+        os.Ap.Securities = new[] { "Wpa2", "Wpa3" };
+        var check = await Find("Wi-Fi band");
+        Assert.False(check.Problem);
+        Assert.Equal("Use 2.4 GHz", check.FixLabel);
+        Assert.NotNull(check.Confirm);
+        os.Ap.Ssid = "Updated";
+        os.Ap.Passphrase = "fixture-before-fix";
+        Assert.Null(await check.Fix());
+        Assert.Equal(new[] { "stop", "write-ap Updated TwoPointFourGigahertz Wpa3", "start {eth}" }, os.Calls);
+        Assert.Equal("fixture-before-fix", os.Ap.Passphrase);
+        var after = await Find("Wi-Fi band");
+        Assert.Equal(Verdict.Pass, after.Verdict);
+        Assert.Null(after.Fix);
+    }
+
+    [Fact]
+    public async Task VisibilityRepairRechecksBandSupportBeforeDisconnecting()
+    {
+        os.TetherNow.State = TetherState.On;
+        var check = await Find("Wi-Fi band");
+        os.Ap.Bands = new[] { "Auto", "FiveGigahertz" };
+        Assert.NotNull(await check.Fix());
+        Assert.Empty(os.Calls);
+        Assert.Null((await Find("Wi-Fi band")).Fix);
+    }
+
+    [Fact]
     public async Task DeviceSupportFor5GhzIsNotGuessed()
     {
         os.Ap.Band = "FiveGigahertz";
@@ -2261,6 +2295,52 @@ public class DiagnosticsTests
         if (!clash) { Assert.Null(check.Fix); return; }
         await check.Fix();
         Assert.Equal("open ms-settings:network-status", Assert.Single(os.Calls));
+    }
+
+    [Theory]
+    [InlineData("192.168.137.1")]
+    [InlineData("10.7.8.1")]
+    public async Task RunningIcsGatewayWithAnOrdinaryWifiNameDoesNotClash(string gateway)
+    {
+        os.TetherNow.State = TetherState.On;
+        os.DhcpBinding = os.Gateway = gateway;
+        os.InterfaceList[0].Addresses = new[] { "192.168.4.20/22" };
+        os.InterfaceList.Add(new SourceInfo { Name = "Wi-Fi 2", LocalWifiGateway = true,
+            Description = "Wireless LAN adapter #2", Addresses = new[] { gateway + "/24" } });
+        var check = await Find("Address range");
+        Assert.Equal(Verdict.Pass, check.Verdict);
+        Assert.Null(check.Fix);
+        Assert.Contains("own gateway", check.Text);
+        os.InterfaceList.Add(new SourceInfo { Name = "VPN", Addresses = new[] { gateway + "/16" } });
+        var clash = await Find("Address range");
+        Assert.Equal(Verdict.Fail, clash.Verdict);
+        Assert.StartsWith("VPN", clash.Text);
+    }
+
+    [Theory]
+    [InlineData(false, true, "192.168.137.1", "192.168.137.1/24")]
+    [InlineData(true, false, "192.168.137.1", "192.168.137.1/24")]
+    [InlineData(true, true, "192.168.9.1", "192.168.137.1/24")]
+    [InlineData(true, true, null, "192.168.137.1/24")]
+    [InlineData(true, true, "192.168.137.1", "192.168.137.1/16")]
+    public async Task SameAddressAloneNeverProvesHotspotOwnership(bool on, bool local,
+        string dhcp, string address)
+    {
+        os.TetherNow.State = on ? TetherState.On : TetherState.Off;
+        os.DhcpBinding = dhcp;
+        os.InterfaceList.Add(new SourceInfo { Name = "Wi-Fi 2", LocalWifiGateway = local,
+            Addresses = new[] { address } });
+        Assert.Equal(Verdict.Fail, (await Find("Address range")).Verdict);
+    }
+
+    [Fact]
+    public async Task AnotherOverlappingBindingOnTheSameAdapterStillClashes()
+    {
+        os.TetherNow.State = TetherState.On;
+        os.DhcpBinding = os.Gateway;
+        os.InterfaceList.Add(new SourceInfo { Name = "Wi-Fi 2", LocalWifiGateway = true,
+            Addresses = new[] { os.Gateway + "/24", "192.168.137.10/24" } });
+        Assert.Equal(Verdict.Fail, (await Find("Address range")).Verdict);
     }
 
     // A virtual switch has no connection profile, but its addresses still clash.
@@ -2587,6 +2667,27 @@ public class DiagnoseFormTests
             os.ReadError = null;
             await form.Run(null);
             Assert.Equal("No problems found.", Summary(form));
+        }
+    }
+
+    [Fact]
+    public async Task PhoneVisibilityRepairRunsOnlyWhenSelectedAndConfirmed()
+    {
+        os.TetherNow.State = TetherState.On;
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            Assert.Contains(Rows(form), c => c.Text == "Use 2.4 GHz");
+            await form.Fix();
+            var check = (await Diagnostics.Run(os, hotspot)).Single(c => c.Mode == 8);
+            form.Confirm = (message, driver) => DialogResult.Cancel;
+            await form.Fix(check);
+            Assert.Empty(os.Calls);
+            form.Confirm = (message, driver) => DialogResult.OK;
+            await form.Fix(check);
+            Assert.Equal("TwoPointFourGigahertz", os.Ap.Band);
+            Assert.Equal(TetherState.On, os.TetherNow.State);
+            Assert.Contains(Rows(form), c => c.Text.Contains("Refresh Wi-Fi on your phone"));
         }
     }
 

@@ -13,13 +13,19 @@ licence key, paid tier, ads or telemetry. No installer or certificate setup is n
 3. Left-click its tray icon to turn the hotspot on or off. Right-click for the window,
    Diagnose, startup setting or Exit. Closing the window leaves the tray icon running.
 
+If Windows says **On** and your phone can't see the hotspot, open **Diagnose**,
+find **Wi-Fi band**, and choose **Use 2.4 GHz**. Confirm the brief restart, then
+refresh Wi-Fi on your phone. The app keeps your name, password and security mode.
+This option appears when the adapter supports 2.4 GHz and the hotspot is set to
+another band or Auto. You can also select 2.4 GHz in the main window and save.
+
 Both windows can be resized. Settings and the QR code stack on narrow windows;
 short windows scroll, and long messages wrap instead of being cut off. A tinted
 banner with a status icon shows whether the hotspot is on, and Diagnose marks each
 check with an icon. The app follows Windows' light or dark mode, accent color and
 high-contrast themes.
 
-Version 1.2.0 uses an embedded Rust core for adapter/service queries, neighbor lookup,
+Version 1.2.1 uses an embedded Rust core for adapter/service queries, neighbor lookup,
 Wi-Fi band detection, DNS probes, network validation, source selection and QR pixels.
 The WinForms interface and Windows hotspot control remain in C#. Diagnostics,
 routine health reads and reads of the saved network and connections run on a worker;
@@ -107,7 +113,7 @@ GitHub release.
 
 ## Code signing policy
 
-Version 1.2.0 is unsigned. The workflow supports optional signing through
+Version 1.2.1 is unsigned. The workflow supports optional signing through
 [SignPath.io](https://about.signpath.io) and [SignPath Foundation](https://signpath.org)
 when the project has been approved and configured.
 

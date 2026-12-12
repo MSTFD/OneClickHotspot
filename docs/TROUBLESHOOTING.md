@@ -122,6 +122,13 @@ last Settings page, use the individual buttons to revisit the others.
 
 ### Wi-Fi band
 
+- *Windows says On, but your phone can't find the hotspot:* scanning a QR code
+  supplies the credentials. Your phone still needs to see the Wi-Fi signal.
+  Choose **Use 2.4 GHz** in Diagnose when available, or set **Band** to **2.4 GHz**
+  in the main window and save. A running hotspot restarts briefly. Refresh the
+  phone's Wi-Fi list and reconnect. The band stays selected until changed. To
+  undo it, select **Any band** and save. **Fix all** skips this optional action.
+
 - *Set to a band this Wi-Fi adapter can't use:* **Use any band**, or choose another under
   Band in the main window.
 - *Set to 6 GHz with WPA2 or WPA3/WPA2 security:* 6 GHz needs WPA3, so the hotspot won't
@@ -131,8 +138,6 @@ last Settings page, use the individual buttons to revisit the others.
   band at a time. **Use any band**.
 - *Windows won't say which band (Can't check):* Windows hides it while location access is
   off. If the hotspot won't start, **Use any band**.
-- Whether your devices support 5 or 6 GHz can't be checked. If one can't see the hotspot,
-  choose 2.4 GHz.
 
 ### Network name and password
 
@@ -160,6 +165,11 @@ These buttons show where to check restrictions. Only their owners can change the
 - *Other restrictions:* **Open network settings** and try a different connection.
 
 ### Address range
+
+- *The hotspot's own gateway:* Windows can label the hotspot as another copy of
+  your Wi-Fi adapter. When sharing is on, the app checks whether Windows Internet
+  Connection Sharing serves DHCP on that gateway. This is normal. Leave the router
+  settings alone if no other connection overlaps it.
 
 - *Uses the same addresses as the hotspot:* the hotspot gives devices 192.168.137.x
   addresses unless changed, and a connection that's up on this PC uses them too. Every

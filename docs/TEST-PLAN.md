@@ -3,7 +3,7 @@
 ## Automated
 
 Run with `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test`.
-It builds the Rust core for x86, x64 and ARM64, runs eight Rust tests on x64, then
+It builds the Rust core for x86, x64 and ARM64, runs nine Rust tests on x64, then
 runs the xUnit suite (net48, including the gated hardware/measurement checks).
 `cargo fmt --check` and `cargo clippy --release --locked --target
 x86_64-pc-windows-msvc --all-targets -- -D warnings` also pass in `native/`.
@@ -47,9 +47,11 @@ Each test sets up the fault in `FakeWindows`, runs the check, and asserts four t
 | 6 | Power saving on; hotspot drops while wanted | Disable offered; restart after the drop; a drop after 5 minutes with no devices is put down to power saving |
 | 7 | Power management allows turn-off; setting can't be read; driver doesn't offer it; registry set but driver unconfirmed | Change and adapter restart through UAC; no fix for the last two |
 | 8 | 5 GHz chosen but unsupported; PC on 2.4 GHz Wi-Fi, shared or not, with 5 GHz chosen | Offer "Use any band" (Auto) |
+| 8 | Running hotspot on Auto, phone cannot see it | Offer 2.4 GHz separately from Fix all. Confirm, restart once, preserve credentials and security, verify on the phone |
 | 9 | SSID of 33 bytes; passwords of 7 and 64 characters; non-ASCII; WPA3 unsupported; 6 GHz without WPA3 | Rejected before applying; WPA2 fallback, with any band on 6 GHz; settings written only once the hotspot is off, then read back |
 | 10 | Policy, carrier, edition or hardware restriction | Relevant settings, policy unchanged |
 | 11 | Any interface that's up, VPNs and virtual switches included, on the hotspot's range or gateway address; custom ICS scope | Network selection |
+| 11 | Ordinary Wi-Fi adapter name, no HomeNet flags, running ICS owns DHCP on its manual gateway, no upstream gateway | Ignore only that binding. Still report any other overlapping address |
 | 12 | Missing IPv4 address or DNS failure; a device outside the hotspot's range; Windows counts more devices than it lists | Name the firewall, open firewall settings; can't check when the list is short |
 | 13 | 8/8 clients; count unknown | Limit shown, open Mobile hotspot to review devices; can't check |
 | 14 | Cost Variable, Fixed or unknown; WWAN profile; roaming; network changes on the same adapter | Confirmation required before start; remembered per network, asked again when roaming, over the limit or unidentified |

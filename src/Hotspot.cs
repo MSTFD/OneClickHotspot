@@ -1196,7 +1196,8 @@ sealed class DiagnoseForm : Form
         string text = check.Text;
         if (applied != null && !applied.NeedsRestart)
         {
-            string result = applied.Error ?? (applied.Target != null ?
+            string result = applied.Error ?? (applied.BandTarget == "TwoPointFourGigahertz" ?
+                "Saved. Refresh Wi-Fi on your phone to check visibility." : applied.Target != null ?
                 "Opened for review. Complete any changes there." :
                 check.Verdict == Verdict.Pass ? "Fixed." :
                 check.Problem ? "Still needs attention." : "Could not verify the change.");
@@ -2520,7 +2521,7 @@ sealed class HotspotController
         {
             // One write and one hotspot restart for the band and security.
             await ApplyFix(fix, fix.Mode == 8 || fix.Mode == 9 ?
-                () => NetworkFix(band != null, security != null) :
+                () => NetworkFix(band?.BandTarget, security != null) :
                 fix.Mode == 5 ? () => SwitchSource(null) :
                 fix.Mode == 6 ? () => PowerSavingFix(false) : fix.Fix);
         }
@@ -2630,17 +2631,23 @@ sealed class HotspotController
         driver.Error = "The driver or hotspot did not start. " + Diagnostics.RestartNeeded;
     }
 
-    public Task<string> FixNetwork(bool band, bool security) =>
+    public Task<string> FixNetwork(string band, bool security) =>
         Gated(() => NetworkFix(band, security));
 
-    Task<string> NetworkFix(bool band, bool security)
+    Task<string> NetworkFix(string band, bool security)
     {
         // Use the current credentials, even if they changed since Diagnose opened. WPA2
         // isn't allowed on 6 GHz, so it takes any band.
         var ap = os.ReadAccessPoint(null);
+        if (band == "TwoPointFourGigahertz" &&
+            (!ap.Bands.Contains(band) || ap.Security != null &&
+                ap.Securities.Length > 0 && !ap.Securities.Contains(ap.Security)))
+        {
+            return Task.FromResult("This adapter can't use 2.4 GHz with the current security settings.");
+        }
         return WriteNetwork(ap.Ssid, ap.Passphrase,
-            band || security && ap.Band == "SixGigahertz" ? "Auto" : null,
-            security ? "Wpa2" : null);
+            band ?? (security && ap.Band == "SixGigahertz" ? "Auto" : null),
+            security ? "Wpa2" : null, ap);
     }
 
     // A null band or security stays as it is. Returns what went wrong, or null.
@@ -2650,7 +2657,7 @@ sealed class HotspotController
     // Windows applies the settings at the next start, so a running hotspot stops first
     // and restarts after, unless the user turned it on or off meanwhile.
     async Task<string> WriteNetwork(string ssid, string passphrase, string band,
-        string security)
+        string security, AccessPoint current = null)
     {
         string problem = NetworkProblem(ssid, passphrase);
         if (problem != null)
@@ -2666,7 +2673,7 @@ sealed class HotspotController
         string error = null;
         try
         {
-            var ap = os.ReadAccessPoint(null);
+            var ap = current ?? os.ReadAccessPoint(null);
             band = band ?? ap.Band;
             security = security ?? ap.Security;
             // An adapter without WPA3 can't start a WPA3 hotspot; every adapter has WPA2.
@@ -3204,6 +3211,7 @@ sealed class Check
     public string Name = "", Text = "";
     public Verdict Verdict;
     public string FixLabel;
+    public string BandTarget;
     public string[] Operations;
     public bool FixNeedsAdmin => Operations != null;
     public bool Driver => Operations?.Contains(Admin.RestartNat) == true;
@@ -3323,10 +3331,10 @@ static class Diagnostics
                 "Turned on, the hotspot shares ", internet.Value, sources.Value));
             Add(6, "Hotspot power saving", c => PowerSaving(c, os, hotspot));
             Add(7, "Wi-Fi adapter power saving", c => AdapterPower(c, os, adapter.Value));
-            Add(8, "Wi-Fi band", c => Band(c, ap.Value, sources.Value, hotspot));
+            Add(8, "Wi-Fi band", c => Band(c, ap.Value, sources.Value, hotspot, tether.State));
             Add(9, "Network name and password", c => Network(c, ap.Value, hotspot));
             Add(10, "Sharing allowed", c => Policy(c, os, actual.Value ?? shared.Value));
-            Add(11, "Address range", c => Subnet(c, os));
+            Add(11, "Address range", c => Subnet(c, os, tether.State));
             Add(12, "Addresses and name lookups", c => Traffic(c, os, tether, clients.Value));
             Add(13, "Connected devices", c => Devices(c, tether));
             Add(14, "Data costs", c => Metered(c, actual.Value ?? shared.Value));
@@ -3642,9 +3650,10 @@ static class Diagnostics
     // PC is on, shared or not: many adapters can only use one band at a time. Whether the
     // devices joining support 5 or 6 GHz can't be checked from this PC.
     static void Band(Check c, AccessPoint ap, IReadOnlyList<SourceInfo> sources,
-        HotspotController hotspot)
+        HotspotController hotspot, TetherState state)
     {
-        // The hotspot's own adapter is virtual, so it isn't taken for a Wi-Fi network.
+        // Don't undo a working 2.4 GHz setting because the upstream band
+        // differs or is unavailable. Startup has already succeeded when On.
         var wifi = sources.FirstOrDefault(s => s.IanaType == 71 && s.Hardware);
         string band = BandName(ap.Band);
         if (ap.Bands.Length > 0 && !ap.Bands.Contains(ap.Band))
@@ -3658,14 +3667,15 @@ static class Diagnostics
             c.Text = "The hotspot is set to 6 GHz with " + SecurityName(ap.Security) +
                 " security, but 6 GHz needs WPA3, so the hotspot won't start.";
         }
-        else if (ap.Band != "Auto" && wifi?.WifiBand != null && wifi.WifiBand != band)
+        else if (state != TetherState.On && ap.Band != "Auto" &&
+            wifi?.WifiBand != null && wifi.WifiBand != band)
         {
             c.Verdict = Verdict.Warn;
             c.Text = "This PC is on a " + wifi.WifiBand + " Wi-Fi network and the " +
                 "hotspot is set to " + band + ". Many adapters can only use one band at a " +
                 "time, so the hotspot may not start.";
         }
-        else if (ap.Band != "Auto" && wifi != null && wifi.WifiBand == null)
+        else if (state != TetherState.On && ap.Band != "Auto" && wifi != null && wifi.WifiBand == null)
         {
             c.Verdict = Verdict.CantCheck;
             c.Text = "Windows won't say which band this PC's Wi-Fi network uses while " +
@@ -3674,14 +3684,25 @@ static class Diagnostics
         }
         else
         {
-            c.Text = "The hotspot uses " + band + "." + (band.StartsWith("2.4") ||
-                ap.Band == "Auto" ? "" : " Whether your devices support it can't be " +
-                "checked from here; if one can't see the hotspot, choose 2.4 GHz.");
+            c.Text = "The hotspot is set to " + band + ".";
+            if (ap.Band == "TwoPointFourGigahertz" || !ap.Bands.Contains("TwoPointFourGigahertz"))
+            {
+                return;
+            }
+            // Only the phone can confirm visibility. Keep this out of Fix all.
+            c.Text += " Visibility can't be checked from this PC. If your phone can't find " +
+                "the network, try 2.4 GHz, then refresh Wi-Fi on the phone.";
+            c.BandTarget = "TwoPointFourGigahertz";
+            c.FixLabel = "Use 2.4 GHz";
+            c.Confirm = "Keep your network name, password and security setting. " +
+                "If the hotspot is on, it will restart. " + Disconnect;
+            c.Fix = () => hotspot.FixNetwork(c.BandTarget, false);
             return;
         }
+        c.BandTarget = "Auto";
         c.FixLabel = "Use any band";
         c.Confirm = Disconnect;
-        c.Fix = () => hotspot.FixNetwork(true, false);
+        c.Fix = () => hotspot.FixNetwork(c.BandTarget, false);
     }
 
     // 9. A name or password Windows won't take, or a security type the adapter doesn't
@@ -3702,7 +3723,7 @@ static class Diagnostics
                 "this Wi-Fi adapter doesn't support.";
             c.FixLabel = "Use WPA2";
             c.Confirm = Disconnect;
-            c.Fix = () => hotspot.FixNetwork(false, true);
+            c.Fix = () => hotspot.FixNetwork(null, true);
         }
         else
         {
@@ -3766,20 +3787,30 @@ static class Diagnostics
 
     // 11. The hotspot gives devices addresses in the ICS range, 192.168.137.0/24 unless
     // changed. A network this PC is on that overlaps it breaks their internet.
-    static void Subnet(Check c, IWindows os)
+    static void Subnet(Check c, IWindows os, TetherState state)
     {
         string gateway = os.IcsGateway();
         string range = gateway.Substring(0, gateway.LastIndexOf('.') + 1) + "x";
-        var clash = os.Interfaces()
-            .FirstOrDefault(s => s.Addresses.Any(a => Overlaps(a, gateway)));
+        // Some drivers expose a second hardware Wi-Fi interface instead of a
+        // Wi-Fi Direct adapter, and HomeNet reports neither sharing role. Only
+        // exempt the exact gateway binding served by the running ICS service.
+        string binding = gateway + "/24";
+        var interfaces = os.Interfaces(gateway);
+        var hosts = interfaces.Where(s => s.Addresses.Contains(binding)).ToList();
+        var own = state == TetherState.On && hosts.Count == 1 && hosts[0].LocalWifiGateway &&
+            os.IcsDhcp(gateway) ? hosts[0] : null;
+        var clash = interfaces.FirstOrDefault(s => s.Addresses.Any(a =>
+            !(s == own && a == binding) && Overlaps(a, gateway)));
         if (clash == null)
         {
-            c.Text = "The hotspot's address range (" + range + ") is free.";
+            c.Text = own == null ? "The hotspot's address range (" + range + ") is free." :
+                own.Name + " is the hotspot's own gateway. No other network overlaps " +
+                range + ".";
             return;
         }
         c.Verdict = Verdict.Fail;
         c.Text = clash.Label + " uses the same addresses as the hotspot (" + range + "), " +
-            "so devices on the hotspot can't reach the internet. Change the address range " +
+            "which can prevent devices from reaching the internet. Change the address range " +
             "on that network's router, for example to 192.168.1.x, or connect this PC to " +
             "another network.";
         Link(c, "Choose another network", "ms-settings:network-status");
@@ -4020,6 +4051,7 @@ sealed class SourceInfo
     public bool Hardware, Internet, Roaming, OverDataLimit, Cellular;
     public string Cost = "Unknown", Capability = "Enabled";
     public string[] Addresses = new string[0];
+    public bool LocalWifiGateway;
     public string WifiBand;
 
     public string Label => Description.Length > 0 && Description != Name ?
@@ -4079,7 +4111,8 @@ interface IWindows
     string SharedConnectionId();
     // Every interface that's up, with its IPv4 addresses, whether Windows has a connection
     // for it or not; apart from the hotspot's own.
-    IReadOnlyList<SourceInfo> Interfaces();
+    IReadOnlyList<SourceInfo> Interfaces(string gateway);
+    bool IcsDhcp(string gateway);
     // The connection Windows uses for internet, read on its own; null when there's none.
     // Throws when its connectivity or cost can't be read.
     SourceInfo InternetSource();
@@ -4273,13 +4306,9 @@ sealed class WindowsPlatform : IWindows
         }
     }
 
-    static string[] Ipv4(NetworkInterface nic)
+    static string[] Ipv4(IPInterfaceProperties properties)
     {
-        if (nic == null)
-        {
-            return new string[0];
-        }
-        return nic.GetIPProperties().UnicastAddresses
+        return properties.UnicastAddresses
             .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
             .Select(a => a.Address + "/" + a.PrefixLength)
             .ToArray();
@@ -4923,9 +4952,11 @@ sealed class WindowsPlatform : IWindows
         return id == null || !id.Success ? null : Guid.Parse(id.Value).ToString("B");
     }
 
-    // The hotspot's own interface is the sharing's private side, which uses the gateway
-    // address; Wi-Fi Direct's virtual adapter is left out too, as the settings can lag.
-    public IReadOnlyList<SourceInfo> Interfaces()
+    public bool IcsDhcp(string gateway) => NativeCore.IcsDhcp(gateway);
+
+    // Exclude known private adapters first. Subnet also checks whether an
+    // otherwise ordinary Wi-Fi interface owns the active ICS DHCP binding.
+    public IReadOnlyList<SourceInfo> Interfaces(string gateway)
     {
         string own = null;
         try
@@ -4943,9 +4974,17 @@ sealed class WindowsPlatform : IWindows
                 (own == null || !SameAdapter(n.Id, Guid.Parse(own))) &&
                 n.Description.IndexOf("Wi-Fi Direct Virtual Adapter",
                     StringComparison.OrdinalIgnoreCase) < 0)
-            .Select(n => new SourceInfo
+            .Select(n =>
             {
-                Id = n.Id, Name = n.Name, Description = n.Description, Addresses = Ipv4(n)
+                var ip = n.GetIPProperties();
+                return new SourceInfo
+                {
+                    Id = n.Id, Name = n.Name, Description = n.Description, Addresses = Ipv4(ip),
+                    LocalWifiGateway = n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 &&
+                        !ip.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork) &&
+                        ip.UnicastAddresses.Any(a => a.Address.ToString() == gateway &&
+                            a.PrefixLength == 24 && a.PrefixOrigin == PrefixOrigin.Manual)
+                };
             })
             .ToList();
     }

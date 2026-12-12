@@ -112,6 +112,40 @@ impl Drop for ServiceHandle {
     }
 }
 
+fn service_status(
+    name: &[u16],
+    access: u32,
+) -> Result<(ServiceHandle, SERVICE_STATUS_PROCESS), i32> {
+    if name.last() != Some(&0) {
+        return Err(INVALID);
+    }
+    let manager = ServiceHandle(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) });
+    if manager.0.is_null() {
+        return Err(last_error());
+    }
+    let service = ServiceHandle(unsafe {
+        OpenServiceW(manager.0, name.as_ptr(), SERVICE_QUERY_STATUS | access)
+    });
+    if service.0.is_null() {
+        return Err(last_error());
+    }
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0;
+    if unsafe {
+        QueryServiceStatusEx(
+            service.0,
+            SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+            size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    Ok((service, status))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oh_service(name: *const u16, length: u32, output: *mut Service) -> i32 {
     guarded(|| {
@@ -126,39 +160,12 @@ pub unsafe extern "C" fn oh_service(name: *const u16, length: u32, output: *mut 
         unsafe {
             output.write(Service::default());
         }
-        let manager = ServiceHandle(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) });
-        if manager.0.is_null() {
-            return last_error();
-        }
-        let service = ServiceHandle(unsafe {
-            OpenServiceW(
-                manager.0,
-                name.as_ptr(),
-                SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
-            )
-        });
-        if service.0.is_null() {
-            let error = unsafe { GetLastError() };
-            return if error == ERROR_SERVICE_DOES_NOT_EXIST {
-                0
-            } else {
-                -(error as i32)
-            };
-        }
-        let mut status = SERVICE_STATUS_PROCESS::default();
+        let (service, status) = match service_status(&name, SERVICE_QUERY_CONFIG) {
+            Ok(info) => info,
+            Err(e) if e == -(ERROR_SERVICE_DOES_NOT_EXIST as i32) => return 0,
+            Err(e) => return e,
+        };
         let mut needed = 0;
-        if unsafe {
-            QueryServiceStatusEx(
-                service.0,
-                SC_STATUS_PROCESS_INFO,
-                (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
-                size_of::<SERVICE_STATUS_PROCESS>() as u32,
-                &mut needed,
-            )
-        } == 0
-        {
-            return last_error();
-        }
         unsafe {
             QueryServiceConfigW(service.0, null_mut(), 0, &mut needed);
         }
@@ -477,7 +484,7 @@ pub unsafe extern "C" fn oh_wifi_adapter(output: *mut Adapter) -> i32 {
     })
 }
 
-// Both older IP Helper tables have a count followed by typed rows. A u64 allocation
+// IP Helper tables have a count followed by typed rows. A u64 allocation
 // gives them proper alignment; retry if the table grows between size and read calls.
 fn ip_table(mut read: impl FnMut(*mut std::ffi::c_void, *mut u32) -> u32) -> Result<Vec<u64>, i32> {
     let mut size = 0;
@@ -499,6 +506,69 @@ fn ip_table(mut read: impl FnMut(*mut std::ffi::c_void, *mut u32) -> u32) -> Res
         }
     }
     Err(-122)
+}
+
+// Mobile Hotspot can leave both HomeNet sharing flags unset. Check that the
+// SharedAccess process actually serves DHCP on this exact IPv4 address.
+fn serves_dhcp(row: &MIB_UDPROW_OWNER_PID, pid: u32, gateway: u32) -> bool {
+    pid != 0
+        && row.dwOwningPid == pid
+        && gateway != 0
+        && row.dwLocalAddr == gateway
+        && u16::from_be(row.dwLocalPort as u16) == 67
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn oh_ics_dhcp(gateway: u32) -> i32 {
+    guarded(|| {
+        let (_service, status) = match service_status(&wide("SharedAccess"), 0) {
+            Ok(info) => info,
+            Err(e) => return e,
+        };
+        if status.dwCurrentState != SERVICE_RUNNING {
+            return 0;
+        }
+        let data = match ip_table(|p, n| unsafe {
+            GetExtendedUdpTable(
+                p,
+                n,
+                0,
+                windows_sys::Win32::Networking::WinSock::AF_INET.into(),
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        }) {
+            Ok(data) => data,
+            Err(e) => return e,
+        };
+        let table = data.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>();
+        let count = unsafe { (*table).dwNumEntries as usize };
+        let offset = offset_of!(MIB_UDPTABLE_OWNER_PID, table);
+        if count > (data.len() * 8 - offset) / size_of::<MIB_UDPROW_OWNER_PID>() {
+            return -13;
+        }
+        let rows = unsafe { slice::from_raw_parts(data.as_ptr().byte_add(offset).cast(), count) };
+        rows.iter()
+            .any(|row| serves_dhcp(row, status.dwProcessId, gateway)) as i32
+    })
+}
+
+#[test]
+fn dhcp_must_match_the_service_address_and_port() {
+    let addr = u32::from_ne_bytes([192, 168, 137, 1]);
+    let mut row = MIB_UDPROW_OWNER_PID {
+        dwLocalAddr: addr,
+        dwLocalPort: 67u16.to_be().into(),
+        dwOwningPid: 123,
+    };
+    assert!(serves_dhcp(&row, 123, addr));
+    assert!(!serves_dhcp(&row, 456, addr));
+    assert!(!serves_dhcp(&row, 123, addr + 1));
+    row.dwLocalPort = 68u16.to_be().into();
+    assert!(!serves_dhcp(&row, 123, addr));
+    row.dwLocalPort = 67u16.to_be().into();
+    row.dwLocalAddr = 0;
+    assert!(!serves_dhcp(&row, 123, addr));
 }
 #[repr(C)]
 #[derive(Clone, Copy)]

@@ -1,5 +1,21 @@
 # Freeware implementation notes
 
+## Version 1.2.1 phone visibility and address diagnostics
+
+On a Realtek 8851BE, Windows reported an active hotspot on Auto while the phone
+could not see it. Starting on 2.4 GHz over Ethernet with the same credentials
+and WPA2 restored visibility, association and internet access on the phone.
+The actual channel selected by Auto was unavailable. The app offers this band
+change explicitly because it cannot measure visibility from the phone.
+
+HomeNet reported neither sharing role and the private interface appeared as a
+second hardware Wi-Fi adapter. The original check flagged the hotspot's own
+address. The fallback checks the running SharedAccess process's exact DHCP
+binding, a unique manual /24 gateway on Wi-Fi with no upstream IPv4 gateway,
+and an active hotspot. Tests cover overlapping VPN and secondary addresses.
+The live check passed with one connected device and a successful DNS response.
+No router, driver, firewall or location permission changes were needed.
+
 ## Version 1.2.0 release checks
 
 The release review covered credential handling, diagnostic exports, native library
