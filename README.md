@@ -5,6 +5,89 @@
 A free, portable Windows mobile-hotspot app. All features are free, with no account,
 licence key, paid tier, ads or telemetry. No installer or certificate setup is needed.
 
+## Install with an AI assistant
+
+On Windows 10 or 11, copy the whole prompt below into an AI assistant that can
+run PowerShell on your PC. The repository link is included.
+
+```text
+Install One Click Hotspot for my Windows account from
+https://github.com/MSTFD/OneClickHotspot
+
+1. Check for .NET Framework 4.8 or newer. If the app is already running,
+   ask me to exit it from the tray before updating.
+2. Use the PowerShell instructions in the README to download the latest
+   stable release. Verify the EXE, license and notices against SHA256SUMS.txt.
+   Stop if verification fails.
+3. Put the verified files in %LOCALAPPDATA%\Programs\OneClickHotspot
+   and create a Start menu shortcut. Tell me the version and install path.
+4. Open the app. Leave hotspot activation and startup settings to me.
+   Don't request admin access, disable security checks or bypass warnings.
+```
+
+The EXE is **unsigned**. Windows may show a warning. The checksums confirm the
+files match the release. If your assistant can only chat, use the commands below
+or [download the portable EXE](https://github.com/MSTFD/OneClickHotspot/releases/latest).
+
+<details>
+<summary>PowerShell instructions for the assistant or manual setup</summary>
+
+Run this block in a regular Windows PowerShell window. It downloads the release
+to a temporary folder and checks all three files before installing them.
+
+```powershell
+& {
+    $ErrorActionPreference = 'Stop'
+    $framework = 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full'
+    if ((Get-ItemProperty -LiteralPath $framework).Release -lt 528040) {
+        throw 'Install .NET Framework 4.8 or newer first.'
+    }
+    if (Get-Process OneClickHotspot -ErrorAction SilentlyContinue) {
+        throw 'Choose Exit from the One Click Hotspot tray menu, then run this block again.'
+    }
+
+    $repo = 'MSTFD/OneClickHotspot'
+    $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -UseBasicParsing
+    $tag = $release.tag_name
+    if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Unexpected release tag.' }
+    $url = "https://github.com/$repo/releases/download/$tag"
+    $files = @('OneClickHotspot.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt')
+    $temp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+    $dest = Join-Path $env:LOCALAPPDATA 'Programs\OneClickHotspot'
+    New-Item -ItemType Directory -Path $temp | Out-Null
+    try {
+        foreach ($file in $files + 'SHA256SUMS.txt') {
+            Invoke-WebRequest "$url/$file" -UseBasicParsing -OutFile (Join-Path $temp $file)
+        }
+        $sums = Get-Content -LiteralPath (Join-Path $temp 'SHA256SUMS.txt')
+        foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $temp $file) -Algorithm SHA256).Hash
+            if ($sums -notcontains "$hash  $file") { throw "Checksum failed for $file." }
+        }
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        foreach ($file in $files + 'SHA256SUMS.txt') {
+            Copy-Item -LiteralPath (Join-Path $temp $file) -Destination $dest -Force
+        }
+        $menu = [Environment]::GetFolderPath('Programs')
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut((Join-Path $menu 'One Click Hotspot.lnk'))
+        $shortcut.TargetPath = Join-Path $dest 'OneClickHotspot.exe'
+        $shortcut.WorkingDirectory = $dest
+        $shortcut.Save()
+        "Installed One Click Hotspot $tag in $dest"
+    } finally {
+        foreach ($file in $files + 'SHA256SUMS.txt') {
+            Remove-Item -LiteralPath (Join-Path $temp $file) -ErrorAction SilentlyContinue
+        }
+        [IO.Directory]::Delete($temp)
+    }
+}
+```
+
+</details>
+
+Open **One Click Hotspot** from Start and choose **Turn on** when you're ready to share.
+
 ## Use it
 
 1. Put `OneClickHotspot.exe` somewhere you want to keep it and open it.
@@ -88,7 +171,9 @@ configuration. Windows' connectivity host is queried through the hotspot gateway
 when checking DNS.
 
 To remove the app, turn off **Start at sign-in**, choose **Exit** in the tray menu and
-delete the EXE. You can also remove the above app settings and log folder. Hotspot,
+delete the EXE. If you used the PowerShell setup, remove the
+`%LOCALAPPDATA%\Programs\OneClickHotspot` folder and the **One Click Hotspot**
+shortcut in your Start menu. You can also remove the above app settings and log folder. Hotspot,
 service and adapter settings you changed remain in Windows; there is no background
 uninstaller or scheduled cleanup task.
 
