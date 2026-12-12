@@ -5,8 +5,19 @@ use std::ptr::{null, null_mut};
 fn credentials_measure_utf8_bytes_and_printable_ascii() {
     for (ssid, pass, expected) in [
         ("", "password", 1),
+        ("   ", "password", 1),
+        ("My\0hotspot", "password", 1),
+        ("My\nhotspot", "password", 1),
+        ("My\rhotspot", "password", 1),
+        ("My\thotspot", "password", 1),
+        ("My\x7fhotspot", "password", 1),
+        ("My\u{0085}hotspot", "password", 1),
+        ("My\u{2028}hotspot", "password", 1),
+        ("My\u{202e}hotspot", "password", 1),
+        ("My\u{feff}hotspot", "password", 1),
         ("My hotspot", "password", 0),
         ("\u{65e5}\u{672c}", "password", 0),
+        ("\u{1f4f6} Wifi", "password", 0),
         ("wifi", "short", 2),
         ("wifi", "caf\u{e9}12345", 2),
         ("wifi", "password\n", 2),
@@ -111,6 +122,37 @@ fn invalid_buffers_are_rejected_before_dereferencing() {
     let mut output = [91; 4];
     assert_eq!(
         unsafe { oh_qr_render(b"x".as_ptr(), 1, 200, output.as_mut_ptr(), 4) },
+        -122
+    );
+    assert_eq!(output, [91; 4]);
+    assert_eq!(
+        unsafe {
+            oh_wifi_qr_render(
+                null(),
+                4,
+                b"password".as_ptr(),
+                8,
+                0,
+                200,
+                output.as_mut_ptr(),
+                4,
+            )
+        },
+        INVALID
+    );
+    assert_eq!(
+        unsafe {
+            oh_wifi_qr_render(
+                b"wifi".as_ptr(),
+                4,
+                b"password".as_ptr(),
+                8,
+                0,
+                200,
+                output.as_mut_ptr(),
+                4,
+            )
+        },
         -122
     );
     assert_eq!(output, [91; 4]);
@@ -225,4 +267,54 @@ fn wifi_adapters_are_judged_by_their_driver_and_working_ones_come_first() {
     assert!(rank(0, false) > rank(22, true));
     assert!(rank(0, true) > rank(0, false));
     assert!(rank(10, true) > rank(22, false));
+}
+
+#[test]
+fn direct_wifi_qr_render_matches_two_step_and_scrubs_bytes() {
+    let ssid = "Caf\u{e9};,";
+    let pass = "a:b\\c\"d123";
+    for sae in [0u32, 1u32] {
+        let mut payload = [0u8; 256];
+        let payload_len = unsafe {
+            oh_wifi_payload(
+                ssid.as_ptr(),
+                ssid.len() as u32,
+                pass.as_ptr(),
+                pass.len() as u32,
+                sae,
+                payload.as_mut_ptr(),
+                payload.len() as u32,
+            )
+        };
+        assert!(payload_len > 0);
+        let mut expected = vec![42u8; 200 * 200 * 4 + 16];
+        let expected_side = unsafe {
+            oh_qr_render(
+                payload.as_ptr(),
+                payload_len as u32,
+                200,
+                expected.as_mut_ptr(),
+                200 * 200 * 4,
+            )
+        };
+        let mut direct = vec![42u8; 200 * 200 * 4 + 16];
+        let direct_side = unsafe {
+            oh_wifi_qr_render(
+                ssid.as_ptr(),
+                ssid.len() as u32,
+                pass.as_ptr(),
+                pass.len() as u32,
+                sae,
+                200,
+                direct.as_mut_ptr(),
+                200 * 200 * 4,
+            )
+        };
+        assert_eq!(direct_side, expected_side);
+        assert_eq!(direct, expected);
+    }
+
+    let mut sensitive = b"super-secret-passphrase".to_vec();
+    scrub(&mut sensitive);
+    assert!(sensitive.iter().all(|b| *b == 0));
 }

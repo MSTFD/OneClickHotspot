@@ -32,7 +32,29 @@ unsafe fn input<'a>(data: *const u8, len: u32, limit: u32) -> Result<&'a [u8], i
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oh_abi_version() -> u32 {
-    2
+    3
+}
+
+fn is_disallowed_ssid_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+fn is_valid_ssid(ssid: &str) -> bool {
+    !ssid.is_empty()
+        && ssid.len() <= 32
+        && !ssid.trim().is_empty()
+        && !ssid.chars().any(is_disallowed_ssid_char)
 }
 
 /// # Safety
@@ -51,7 +73,10 @@ pub unsafe extern "C" fn oh_validate(
         let Ok(ssid) = (unsafe { input(ssid, ssid_len, 32) }) else {
             return INVALID;
         };
-        if ssid.is_empty() || ssid.len() > 32 || std::str::from_utf8(ssid).is_err() {
+        let Ok(ssid) = std::str::from_utf8(ssid) else {
+            return 1;
+        };
+        if !is_valid_ssid(ssid) {
             return 1;
         }
         if !(8..=63).contains(&pass_len) {
@@ -67,13 +92,47 @@ pub unsafe extern "C" fn oh_validate(
     })
 }
 
-fn escape_wifi(value: &str, output: &mut String) {
+fn scrub(bytes: &mut [u8]) {
+    for byte in bytes {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+struct SecretBytes(Vec<u8>);
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        scrub(&mut self.0);
+    }
+}
+
+fn push_escaped_wifi(value: &str, output: &mut Vec<u8>) {
     for c in value.chars() {
         if matches!(c, '\\' | ';' | ',' | ':' | '"') {
-            output.push('\\');
+            output.push(b'\\');
         }
-        output.push(c);
+        let mut buf = [0u8; 4];
+        output.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
     }
+}
+
+fn build_wifi_payload(ssid: &str, pass: &str, sae: bool) -> SecretBytes {
+    // A WPA3-only network is SAE; WPA covers WPA2 and WPA3 transition mode.
+    let prefix: &[u8] = if sae {
+        b"WIFI:T:SAE;S:"
+    } else {
+        b"WIFI:T:WPA;S:"
+    };
+    let mut payload = SecretBytes(Vec::with_capacity(
+        prefix.len() + ssid.len() * 2 + 3 + pass.len() * 2 + 2,
+    ));
+    payload.0.extend_from_slice(prefix);
+    push_escaped_wifi(ssid, &mut payload.0);
+    payload.0.extend_from_slice(b";P:");
+    push_escaped_wifi(pass, &mut payload.0);
+    payload.0.extend_from_slice(b";;");
+    payload
 }
 
 /// # Safety
@@ -98,23 +157,14 @@ pub unsafe extern "C" fn oh_wifi_payload(
         let (Ok(ssid), Ok(pass)) = (std::str::from_utf8(ssid), std::str::from_utf8(pass)) else {
             return INVALID;
         };
-        // A WPA3-only network is SAE; WPA covers WPA2 and WPA3 transition mode.
-        let mut payload = String::from(if sae != 0 {
-            "WIFI:T:SAE;S:"
-        } else {
-            "WIFI:T:WPA;S:"
-        });
-        escape_wifi(ssid, &mut payload);
-        payload.push_str(";P:");
-        escape_wifi(pass, &mut payload);
-        payload.push_str(";;");
-        if output.is_null() || capacity < payload.len() as u32 {
+        let payload = build_wifi_payload(ssid, pass, sae != 0);
+        if output.is_null() || capacity < payload.0.len() as u32 {
             return -122;
         }
         unsafe {
-            std::ptr::copy_nonoverlapping(payload.as_ptr(), output, payload.len());
+            std::ptr::copy_nonoverlapping(payload.0.as_ptr(), output, payload.0.len());
         }
-        payload.len() as i32
+        payload.0.len() as i32
     })
 }
 
@@ -135,6 +185,39 @@ fn qr(payload: &[u8]) -> Result<QrCode, i32> {
     .map_err(|_| INVALID)
 }
 
+fn render_qr_bytes(payload: &[u8], pixels: u32, output: *mut u8, capacity: u32) -> i32 {
+    if payload.len() > 1024 || pixels == 0 || pixels > 4096 || output.is_null() {
+        return INVALID;
+    }
+    let Ok(code) = qr(payload) else {
+        return INVALID;
+    };
+    let modules = code.size() as usize + 8;
+    let scale = (pixels as usize / modules).max(1);
+    let side = modules * scale;
+    let length = side * side * 4;
+    if (capacity as usize) < length {
+        return -122;
+    }
+    let data = unsafe { slice::from_raw_parts_mut(output, length) };
+    data.fill(255);
+    // BGRA, integer-sized modules and a four-module quiet zone; no interpolation.
+    for y in 0..code.size() {
+        for x in 0..code.size() {
+            if code.get_module(x, y) {
+                for dy in 0..scale {
+                    let offset =
+                        (((y as usize + 4) * scale + dy) * side + (x as usize + 4) * scale) * 4;
+                    for pixel in data[offset..offset + scale * 4].as_chunks_mut::<4>().0 {
+                        pixel[..3].fill(0);
+                    }
+                }
+            }
+        }
+    }
+    side as i32
+}
+
 /// # Safety
 /// Payload must be readable for `len` bytes. Output must be writable for
 /// `capacity` bytes and must not overlap the payload.
@@ -150,36 +233,35 @@ pub unsafe extern "C" fn oh_qr_render(
         let Ok(payload) = (unsafe { input(payload, len, 1024) }) else {
             return INVALID;
         };
-        if pixels == 0 || pixels > 4096 || output.is_null() {
-            return INVALID;
-        }
-        let Ok(code) = qr(payload) else {
+        render_qr_bytes(payload, pixels, output, capacity)
+    })
+}
+
+/// # Safety
+/// Inputs must be readable for their byte lengths. Output must be writable for
+/// `capacity` bytes and must not overlap either input.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oh_wifi_qr_render(
+    ssid: *const u8,
+    ssid_len: u32,
+    pass: *const u8,
+    pass_len: u32,
+    sae: u32,
+    pixels: u32,
+    output: *mut u8,
+    capacity: u32,
+) -> i32 {
+    guarded(|| {
+        let (Ok(ssid), Ok(pass)) = (unsafe { input(ssid, ssid_len, 1024) }, unsafe {
+            input(pass, pass_len, 1024)
+        }) else {
             return INVALID;
         };
-        let modules = code.size() as usize + 8;
-        let scale = (pixels as usize / modules).max(1);
-        let side = modules * scale;
-        let length = side * side * 4;
-        if (capacity as usize) < length {
-            return -122;
-        }
-        let data = unsafe { slice::from_raw_parts_mut(output, length) };
-        data.fill(255);
-        // BGRA, integer-sized modules and a four-module quiet zone; no interpolation.
-        for y in 0..code.size() {
-            for x in 0..code.size() {
-                if code.get_module(x, y) {
-                    for dy in 0..scale {
-                        let offset =
-                            (((y as usize + 4) * scale + dy) * side + (x as usize + 4) * scale) * 4;
-                        for pixel in data[offset..offset + scale * 4].as_chunks_mut::<4>().0 {
-                            pixel[..3].fill(0);
-                        }
-                    }
-                }
-            }
-        }
-        side as i32
+        let (Ok(ssid), Ok(pass)) = (std::str::from_utf8(ssid), std::str::from_utf8(pass)) else {
+            return INVALID;
+        };
+        let payload = build_wifi_payload(ssid, pass, sae != 0);
+        render_qr_bytes(&payload.0, pixels, output, capacity)
     })
 }
 

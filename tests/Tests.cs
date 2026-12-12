@@ -98,10 +98,13 @@ sealed class FakeWindows : IWindows
         return result;
     }
 
+    public int SourcesReads, InternetIdReads;
+
     // Null: Windows can't list them, as while a driver resets. Copies, as each read of
     // Windows gives new objects.
     public IReadOnlyList<SourceInfo> Sources()
     {
+        SourcesReads++;
         return SourceList?.Select(Copy).ToList() ??
             throw new InvalidOperationException("The query timed out.");
     }
@@ -111,6 +114,7 @@ sealed class FakeWindows : IWindows
 
     public string InternetSourceId()
     {
+        InternetIdReads++;
         return InternetId;
     }
 
@@ -3406,7 +3410,7 @@ public class HardwareTests
             Assert.Null(run?.GetValue("OneClickHotspot"));
             Assert.Null(approved?.GetValue("OneClickHotspot"));
         }
-        var os = new WindowsPlatform();
+        var os = WindowsPlatform.ForApp();
         try
         {
             os.SetStartup(true);

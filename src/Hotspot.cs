@@ -342,15 +342,17 @@ sealed class HotspotForm : Form
                 // and after saves; otherwise read it at most every 30 seconds, when visible.
                 // The connections are read again as soon as Windows says they changed.
                 // Started in the tray, both wait until the window is shown.
+                bool readConnections = false;
                 if (hotspot.NetworkChanges != connectionChanges && !saving && Watched)
                 {
+                    readConnections = true;
                     await ReadConnections();
                 }
                 if (Watched && (++configurationTicks >= 10 || networkReads == 0))
                 {
                     configurationTicks = 0;
                     await ReadNetwork();
-                    await ReadConnections();
+                    if (!readConnections) { await ReadConnections(); }
                 }
             }
             finally { refreshing = false; }
@@ -555,7 +557,7 @@ sealed class HotspotForm : Form
         HideQr(redrawing: true);
         try
         {
-            qr.Image = WifiQr.Render(WifiQr.Payload(saved.Ssid, saved.Passphrase, saved.Security),
+            qr.Image = WifiQr.Render(saved.Ssid, saved.Passphrase, saved.Security,
                 Math.Min(qr.ClientSize.Width, qr.ClientSize.Height));
         }
         catch (Win32Exception)
@@ -702,7 +704,10 @@ sealed class HotspotForm : Form
     {
         int read = ++sourceReads;
         Func<(IReadOnlyList<SourceInfo> List, string Internet)> query = () =>
-            (os.Sources(), os.InternetSourceId());
+        {
+            var list = os.Sources();
+            return (list, list.Count(s => s.Internet) > 1 ? os.InternetSourceId() : null);
+        };
         (IReadOnlyList<SourceInfo> List, string Internet) sources;
         try
         {
@@ -1217,7 +1222,7 @@ sealed class DiagnoseForm : Form
         content.SetColumnSpan(list, 2);
         CancelButton = close;
         close.Click += (s, e) => Close();
-        export.Click += (s, e) => Export();
+        export.Click += async (s, e) => await Export();
         viewLog.Click += (s, e) => ViewLog();
         fixAll.Click += async (s, e) => await Fix();
         again.Click += async (s, e) => await Run(null);
@@ -1529,8 +1534,9 @@ sealed class DiagnoseForm : Form
         return dialog;
     }
 
-    void Export()
+    async Task Export()
     {
+        string path;
         using (var dialog = new SaveFileDialog
         {
             FileName = "One Click Hotspot support " + DateTime.Now.ToString("yyyy-MM-dd HHmm"),
@@ -1543,15 +1549,45 @@ sealed class DiagnoseForm : Form
             {
                 return;
             }
-            try
+            path = dialog.FileName;
+        }
+        await ExportTo(path);
+    }
+
+    internal async Task ExportTo(string path)
+    {
+        var checks = shown.ToList();
+        var names = shownNames.ToList();
+        bool canFix = fixAll.Enabled;
+        list.Enabled = again.Enabled = export.Enabled = fixAll.Enabled = false;
+        summary.Text = "Saving the support bundle...";
+        try
+        {
+            await os.ReadAsync(() =>
             {
-                Support.WriteBundle(dialog.FileName, os, shown, shownNames);
+                Support.WriteBundle(path, os, checks, names);
+                return true;
+            });
+            if (!IsDisposed)
+            {
                 summary.Text = "Saved the support bundle. It leaves out your network name, " +
                     "password, and device and IP addresses.";
             }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+            ex is System.TimeoutException)
+        {
+            if (!IsDisposed)
             {
                 summary.Text = "The support bundle wasn't saved: " + ex.Message;
+            }
+        }
+        finally
+        {
+            if (!IsDisposed)
+            {
+                list.Enabled = again.Enabled = export.Enabled = true;
+                fixAll.Enabled = canFix;
             }
         }
     }
@@ -2147,8 +2183,19 @@ static class Support
     // A zip of the app and Windows versions, the checks and the log. Seen are the network
     // names read with the checks, which may since have changed.
     public static void WriteBundle(string path, IWindows os, IEnumerable<Check> checks,
-        IEnumerable<string> seen)
+        IEnumerable<string> seen) => WriteBundle(path, os, checks, seen, null);
+
+    internal static void WriteBundle(string path, IWindows os, IEnumerable<Check> checks,
+        IEnumerable<string> seen, Action<ZipArchive> beforeCommit)
     {
+        string fullPath = Path.GetFullPath(path);
+        string folder = Path.GetDirectoryName(fullPath);
+        if (string.IsNullOrEmpty(folder)) { throw new IOException("Invalid destination path."); }
+        if (Directory.Exists(fullPath)) { throw new UnauthorizedAccessException("The destination path is a folder."); }
+        if (File.Exists(fullPath) && IsLink(fullPath))
+        {
+            throw new IOException("The destination file is redirected.");
+        }
         var report = checks.ToList();
         AccessPoint ap;
         try
@@ -2189,23 +2236,59 @@ static class Support
             string log = complete ? ReadLog(os.LogFolder(), name) : null;
             if (log != null) { files[name] = ExportEvents(log, report); }
         }
-        using (var zip = new ZipArchive(File.Create(path), ZipArchiveMode.Create))
+        // Write to a sibling temporary file so a failure never leaves a partial ZIP
+        // or overwrites an existing good file.
+        string temp = Path.Combine(folder, ".OneClickHotspot-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
         {
-            using (var resource = typeof(Support).Assembly.GetManifestResourceStream("THIRD-PARTY-NOTICES.txt.gz"))
-            using (var unzip = new GZipStream(resource, CompressionMode.Decompress))
-            using (var entry = zip.CreateEntry("THIRD-PARTY-NOTICES.txt", CompressionLevel.Optimal).Open())
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var zip = new ZipArchive(stream, ZipArchiveMode.Create))
             {
-                unzip.CopyTo(entry);
-            }
-            foreach (var file in files)
-            {
-                using (var writer = new StreamWriter(zip.CreateEntry(file.Key).Open()))
+                using (var resource = typeof(Support).Assembly.GetManifestResourceStream("THIRD-PARTY-NOTICES.txt.gz"))
+                using (var unzip = new GZipStream(resource, CompressionMode.Decompress))
+                using (var entry = zip.CreateEntry("THIRD-PARTY-NOTICES.txt", CompressionLevel.Optimal).Open())
                 {
-                    writer.Write(Redact(file.Value, names, ap?.Passphrase));
+                    unzip.CopyTo(entry);
                 }
+                foreach (var file in files)
+                {
+                    using (var writer = new StreamWriter(zip.CreateEntry(file.Key).Open()))
+                    {
+                        writer.Write(Redact(file.Value, names, ap?.Passphrase));
+                    }
+                }
+                beforeCommit?.Invoke(zip);
+            }
+            ReplaceFile(temp, fullPath);
+            temp = null;
+        }
+        finally
+        {
+            if (temp != null)
+            {
+                try { File.Delete(temp); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
             }
         }
     }
+
+    static void ReplaceFile(string source, string destination)
+    {
+        if (File.Exists(destination) && IsLink(destination))
+        {
+            throw new IOException("The destination file is redirected.");
+        }
+        // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
+        if (!MoveFileEx(source, destination, 0x1 | 0x8))
+        {
+            int error = Marshal.GetLastWin32Error();
+            if (error == 5) { throw new UnauthorizedAccessException(new Win32Exception(error).Message); }
+            throw new IOException(new Win32Exception(error).Message, Marshal.GetHRForLastWin32Error());
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool MoveFileEx(string existingFileName, string newFileName, uint flags);
 }
 
 enum HotspotStatus
@@ -2431,11 +2514,12 @@ sealed class HotspotController
                 var current = os.Tether(null);
                 var clients = current.State == TetherState.On && list ? os.Clients(null) :
                     new ClientInfo[0];
-                string internet = follow || retry ? os.InternetSourceId() : null;
+                bool readInternet = retry || follow && current.State == TetherState.On;
+                string internet = readInternet ? os.InternetSourceId() : null;
                 var sources = retry || follow && current.State == TetherState.On &&
                     (due || internet != followed) ? Sources() : null;
                 string health = current.State == TetherState.On && checkHealth ?
-                    Unhealthy() : null;
+                    Unhealthy(readInternet, internet) : null;
                 // It turned itself off: whether it can come back before the PC restarts.
                 bool wedged = wanted && current.State == TetherState.Off && NatWedged();
                 return (current, clients, internet, sources, health, wedged);
@@ -2614,7 +2698,7 @@ sealed class HotspotController
     }
 
     // Runs on a worker: a failed DNS lookup must not block buttons or tray clicks.
-    string Unhealthy()
+    string Unhealthy(bool hasInternet = false, string internet = null)
     {
         try
         {
@@ -2623,7 +2707,8 @@ sealed class HotspotController
                 return Diagnostics.NatWedged;
             }
             // Without internet on this PC, lookups fail for a reason the user can see.
-            return os.DnsAnswers(os.IcsGateway()) || os.InternetSourceId() == null ? null :
+            return os.DnsAnswers(os.IcsGateway()) ||
+                (hasInternet ? internet : os.InternetSourceId()) == null ? null :
                 "Devices on the hotspot can't look up websites, because this PC isn't " +
                 "answering their requests (DNS). Diagnose shows what may be blocking it.";
         }
@@ -2652,15 +2737,16 @@ sealed class HotspotController
         }
     }
 
-    // Windows takes an SSID of 1-32 bytes and a passphrase of 8-63 printable ASCII
-    // characters. Anything else is refused here, before Windows sees it.
+    // Windows takes an SSID of 1-32 printable UTF-8 bytes and a passphrase of 8-63
+    // printable ASCII characters. Anything else is refused here, before Windows sees it.
     internal static string NetworkProblem(string ssid, string passphrase)
     {
         int problem = NativeCore.Validate(ssid, passphrase);
         if (problem == 1)
         {
-            return "The network name must be 1 to 32 bytes long. Accented letters, " +
-                "other alphabets and emoji take 2 to 4 bytes each.";
+            return "The network name must be 1 to 32 bytes long, with visible text and " +
+                "no control characters. Accented letters, other alphabets and emoji " +
+                "take 2 to 4 bytes each.";
         }
         if (problem == 2)
         {
@@ -2890,7 +2976,7 @@ sealed class HotspotController
                     "skipped, because the hotspot was turned on or off during the repair.";
                 return;
             }
-            var source = Pick(Sources(), os.InternetSourceId(), ChosenSource);
+            var source = PickSource(Sources());
             if (source == null)
             {
                 driver.Error = "The driver is running. Connect to the internet to test startup.";
@@ -3244,7 +3330,7 @@ sealed class HotspotController
         while (true)
         {
             var sources = Sources();
-            var source = Pick(sources, os.InternetSourceId(), ChosenSource);
+            var source = PickSource(sources);
             if (source != null || !Wanted || clock.Ms >= end)
             {
                 WaitSeconds = 0;
@@ -3263,6 +3349,16 @@ sealed class HotspotController
             Update();
             await clock.Delay(2000);
         }
+    }
+
+    // Windows' default internet connection only breaks ties between two or more online
+    // connections when the user's own choice isn't already online.
+    SourceInfo PickSource(IReadOnlyList<SourceInfo> sources)
+    {
+        string internetId = sources.Count(s => s.Internet) > 1 &&
+            (ChosenSource == null || !sources.Any(s => s.Internet && s.Id == ChosenSource)) ?
+            os.InternetSourceId() : null;
+        return Pick(sources, internetId, ChosenSource);
     }
 
     // Listing the connections fails while a driver is resetting; then the one Windows uses
@@ -3314,7 +3410,7 @@ sealed class HotspotController
         }
         // The prompt may have stayed open across a network switch. Don't
         // persist consent for a stale connection, even if it later returns.
-        var live = Pick(Sources(), os.InternetSourceId(), ChosenSource);
+        var live = PickSource(Sources());
         if (live == null || !SameCost(live, source))
         {
             Wanted = false;
@@ -3615,14 +3711,12 @@ static class Diagnostics
         // the fact says so.
         var adapter = new Lazy<AdapterInfo>(os.WifiAdapter);
         var sources = new Lazy<IReadOnlyList<SourceInfo>>(os.Sources);
+        var internetId = new Lazy<string>(os.InternetSourceId);
         var internet = new Lazy<SourceInfo>(() =>
-        {
-            string id = os.InternetSourceId();
-            return sources.Value.FirstOrDefault(s => s.Id == id);
-        });
+            sources.Value.FirstOrDefault(s => s.Id == internetId.Value));
         // What turning the hotspot on would share.
         var shared = new Lazy<SourceInfo>(() => HotspotController.Pick(sources.Value,
-            os.InternetSourceId(), hotspot.ChosenSource));
+            internetId.Value, hotspot.ChosenSource));
         var ap = new Lazy<AccessPoint>(() => os.ReadAccessPoint(null));
         var radio = os.WifiRadio();
         try
@@ -4582,7 +4676,7 @@ sealed class WindowsPlatform : IWindows
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
             ex is Win32Exception || ex is System.Security.SecurityException)
         {
-            // Normal sharing still works. A missing baseline disables elevation.
+            // Normal sharing still works. A missing baseline disables elevation and startup registration.
         }
         return platform;
     }
@@ -4729,11 +4823,23 @@ sealed class WindowsPlatform : IWindows
             null;
         if (profile?.NetworkAdapter == null)
         {
-            profile = NetworkInformation.GetConnectionProfiles()
-                .Where(p => p.NetworkAdapter != null && (sourceId == null ||
-                    p.NetworkAdapter.NetworkAdapterId.ToString("B") == sourceId))
-                .OrderBy(p => p.GetNetworkConnectivityLevel() == NetworkConnectivityLevel.None)
-                .FirstOrDefault();
+            ConnectionProfile fallback = null;
+            foreach (var candidate in NetworkInformation.GetConnectionProfiles())
+            {
+                var adapter = candidate.NetworkAdapter;
+                if (adapter == null || sourceId != null &&
+                    adapter.NetworkAdapterId.ToString("B") != sourceId)
+                {
+                    continue;
+                }
+                if (candidate.GetNetworkConnectivityLevel() != NetworkConnectivityLevel.None)
+                {
+                    profile = candidate;
+                    break;
+                }
+                if (fallback == null) { fallback = candidate; }
+            }
+            if (profile?.NetworkAdapter == null) { profile = fallback; }
         }
         if (profile == null)
         {
@@ -5219,9 +5325,14 @@ sealed class WindowsPlatform : IWindows
         @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     const string RunName = "OneClickHotspot";
 
-    // Not Application.ExecutablePath, which turns %20 in a folder name into a space.
-    static string RunCommand =>
-        "\"" + Process.GetCurrentProcess().MainModule.FileName + "\" --tray";
+    // Keep literal percent sequences in portable paths (including "%20").
+    static string RunCommand(string path) => "\"" + path + "\" --tray";
+
+    string CurrentPath()
+    {
+        if (executable != null) { return executable.FileName; }
+        using (var process = Process.GetCurrentProcess()) { return process.MainModule.FileName; }
+    }
 
     // Off when the entry starts another copy, such as one moved since.
     public bool StartsAtSignIn()
@@ -5229,28 +5340,43 @@ sealed class WindowsPlatform : IWindows
         using (var run = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey))
         using (var approved = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(ApprovedKey))
         {
-            return string.Equals(run?.GetValue(RunName) as string, RunCommand,
+            return string.Equals(run?.GetValue(RunName, null,
+                Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames) as string,
+                RunCommand(CurrentPath()),
                 StringComparison.OrdinalIgnoreCase) &&
                 !(approved?.GetValue(RunName) is byte[] state && state.Length > 0 &&
                     (state[0] & 1) != 0);
         }
     }
 
-    // Turning it on also undoes turning it off in Task Manager.
+    internal static void ChangeStartup(VerifiedExecutable app, bool on,
+        Action<string> update, Action clearApproval)
+    {
+        if (!on)
+        {
+            update(null);
+            clearApproval();
+            return;
+        }
+        if (app == null) { throw new IOException("Reopen a verified copy before enabling startup."); }
+        using (app.OpenVerified())
+        {
+            // Never re-enable a disabled older entry if writing the new one fails.
+            update(RunCommand(app.FileName));
+            clearApproval();
+        }
+    }
+
     public void SetStartup(bool on)
     {
         using (var run = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RunKey))
         using (var approved = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(ApprovedKey, true))
         {
-            approved?.DeleteValue(RunName, false);
-            if (on)
+            ChangeStartup(executable, on, command =>
             {
-                run.SetValue(RunName, RunCommand);
-            }
-            else
-            {
-                run.DeleteValue(RunName, false);
-            }
+                if (command == null) { run.DeleteValue(RunName, false); }
+                else { run.SetValue(RunName, command, Microsoft.Win32.RegistryValueKind.String); }
+            }, () => approved?.DeleteValue(RunName, false));
         }
     }
 
@@ -5465,4 +5591,6 @@ static class WifiQr
     public static string Payload(string ssid, string pass, string security) =>
         NativeCore.WifiPayload(ssid, pass, security == "Wpa3");
     public static Bitmap Render(string payload, int pixels) => NativeCore.RenderQr(payload, pixels);
+    public static Bitmap Render(string ssid, string pass, string security, int pixels) =>
+        NativeCore.RenderWifiQr(ssid, pass, security == "Wpa3", pixels);
 }

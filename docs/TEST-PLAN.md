@@ -5,8 +5,10 @@
 The test build runs the README setup offline with synthetic release files and
 a simulated Start menu. It checks clean installation, upgrades, corrupted
 downloads, incorrect asset digests and manifest mismatches.
-`tests/OptimizationTests.cs` covers EXE replacement and locking, filtering
-both logs, timeout and cancellation paths, and password and QR visibility.
+`tests/OptimizationTests.cs` covers EXE replacement and locking, startup
+verification, malformed SSID rejection, direct QR rendering, atomic and async
+support ZIP exports, duplicate connection query avoidance, filtering both logs,
+timeout and cancellation paths, and password and QR visibility.
 
 `tests/HardeningTests.cs` covers canceled and stale data approvals, unconfirmed
 password changes, changing credentials during a repair, invalid device IDs,
@@ -15,7 +17,7 @@ The UI tests also verify password hiding on focus loss and the safe default
 button for the driver-repair confirmation.
 
 Run with `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test`.
-It builds the Rust core for x86, x64 and ARM64, runs nine Rust tests on x64, then
+It builds the Rust core for x86, x64 and ARM64, runs ten Rust tests on x64, then
 runs the xUnit suite (net48, including the gated hardware/measurement checks).
 `cargo fmt --check` and `cargo clippy --release --locked --target
 x86_64-pc-windows-msvc --all-targets -- -D warnings` also pass in `native/`.

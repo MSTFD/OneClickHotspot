@@ -1,5 +1,26 @@
 # Freeware implementation notes
 
+## Version 1.3.2 review
+
+- Enabling **Start at sign-in** verifies the EXE against its launch-time SHA-256
+  digest before writing `HKCU\...\Run` as `REG_SZ`, preserves literal percent
+  sequences (`DoNotExpandEnvironmentNames`), and clears `StartupApproved` only
+  after a successful write. Disabling startup remains available even without a
+  verified baseline.
+- Network name validation rejects whitespace-only names, control characters,
+  line/paragraph separators, BOM, Unicode bidirectional formatting controls and
+  unpaired UTF-16 surrogates before Windows or Diagnostics accepts them.
+- The UI renders QR codes directly through `oh_wifi_qr_render` (native ABI 3)
+  without creating an intermediate managed `WIFI:` payload string. Rust scrubs
+  its temporary payload bytes on drop, and the managed host clears temporary
+  UTF-8 and pixel buffers in `finally` blocks.
+- Support bundle exports run asynchronously off the UI thread, write to a
+  sibling temporary file, refuse redirected symlink targets, commit atomically
+  via `MoveFileEx`, and remove the temp file on failure so an existing good file
+  is never truncated or overwritten.
+- Duplicate Windows connection queries are avoided across Diagnostics, routine
+  polls, single-connection source selection, timer refreshes and profile lookup.
+
 ## Version 1.3.1 review
 
 - The QR code contains a reusable password. The app draws it on request, limits

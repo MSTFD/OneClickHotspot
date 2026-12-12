@@ -591,4 +591,412 @@ public class OptimizationTests
             }
         });
     }
+
+    // --- 6. Verify EXE before enabling startup ---
+
+    [Fact]
+    public void ChangeStartupVerifiesExecutableAndPreservesPercentSequences()
+    {
+        string dir = Path.Combine(TempDir(), "folder%20name");
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string exe = Path.Combine(dir, "OneClickHotspot.exe");
+            File.WriteAllBytes(exe, Encoding.UTF8.GetBytes("verified-startup-binary"));
+            var verified = new VerifiedExecutable(exe);
+
+            var events = new List<string>();
+            string written = null;
+            WindowsPlatform.ChangeStartup(verified, true,
+                cmd => { written = cmd; events.Add("update"); },
+                () => events.Add("clear-approval"));
+
+            Assert.Equal("\"" + Path.GetFullPath(exe) + "\" --tray", written);
+            Assert.Equal(new[] { "update", "clear-approval" }, events);
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(dir), true); }
+    }
+
+    [Fact]
+    public void ChangeStartupRejectsMissingOrModifiedExecutableWithoutTouchingRegistry()
+    {
+        string dir = TempDir();
+        try
+        {
+            string exe = Path.Combine(dir, "OneClickHotspot.exe");
+            File.WriteAllBytes(exe, Encoding.UTF8.GetBytes("original-binary"));
+            var verified = new VerifiedExecutable(exe);
+
+            // Tamper with the file after launch.
+            File.WriteAllBytes(exe, Encoding.UTF8.GetBytes("tampered-binary"));
+            bool touched = false;
+            Assert.Throws<IOException>(() => WindowsPlatform.ChangeStartup(verified, true,
+                _ => touched = true, () => touched = true));
+            Assert.False(touched);
+
+            // Missing verification baseline.
+            Assert.Throws<IOException>(() => WindowsPlatform.ChangeStartup(null, true,
+                _ => touched = true, () => touched = true));
+            Assert.False(touched);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void ChangeStartupDoesNotClearApprovalWhenWriteFails()
+    {
+        string dir = TempDir();
+        try
+        {
+            string exe = Path.Combine(dir, "OneClickHotspot.exe");
+            File.WriteAllBytes(exe, Encoding.UTF8.GetBytes("verified-startup-binary"));
+            var verified = new VerifiedExecutable(exe);
+
+            bool cleared = false;
+            Assert.Throws<UnauthorizedAccessException>(() => WindowsPlatform.ChangeStartup(verified, true,
+                _ => throw new UnauthorizedAccessException("Registry is read-only."),
+                () => cleared = true));
+            Assert.False(cleared);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void ChangeStartupAllowsDisablingWithoutVerifiedExecutable()
+    {
+        var events = new List<string>();
+        string written = "initial";
+        WindowsPlatform.ChangeStartup(null, false,
+            cmd => { written = cmd; events.Add("update"); },
+            () => events.Add("clear-approval"));
+
+        Assert.Null(written);
+        Assert.Equal(new[] { "update", "clear-approval" }, events);
+    }
+
+    // --- 7. Reject malformed network names ---
+
+    [Theory]
+    [InlineData("   ")]
+    [InlineData("Hot\0spot")]
+    [InlineData("Hot\r\nspot")]
+    [InlineData("Hot\tspot")]
+    [InlineData("Hot\x7fspot")]
+    [InlineData("Hot\u0085spot")]
+    [InlineData("Hot\u2028spot")]
+    [InlineData("Hot\u202Espot")]
+    [InlineData("Hot\uFEFFspot")]
+    public async Task MalformedNetworkNamesAreRejectedBeforeWindowsSeesThem(string badSsid)
+    {
+        var os = SyntheticWindows();
+        var hotspot = new HotspotController(os, new FakeClock());
+
+        string error = await hotspot.SaveNetwork(badSsid, "valid-pass-123");
+
+        Assert.NotNull(error);
+        Assert.Contains("must be", error);
+        Assert.DoesNotContain(os.Calls, c => c.StartsWith("write-ap"));
+    }
+
+    [Fact]
+    public async Task UnpairedSurrogateNetworkNameIsRejectedBeforeWindowsSeesIt()
+    {
+        var os = SyntheticWindows();
+        var hotspot = new HotspotController(os, new FakeClock());
+        string badSsid = "Hot" + '\uD800' + "spot";
+
+        string error = await hotspot.SaveNetwork(badSsid, "valid-pass-123");
+
+        Assert.NotNull(error);
+        Assert.Contains("must be", error);
+        Assert.DoesNotContain(os.Calls, c => c.StartsWith("write-ap"));
+    }
+
+    [Fact]
+    public async Task DiagnosticsFlagsMalformedNetworkName()
+    {
+        var os = SyntheticWindows();
+        os.Ap.Ssid = "Bad\nName";
+        var hotspot = new HotspotController(os, new FakeClock());
+
+        var checks = await Diagnostics.Run(os, hotspot);
+        var check = Assert.Single(checks, c => c.Name == "Network name and password");
+
+        Assert.Equal(Verdict.Fail, check.Verdict);
+        Assert.Contains("control characters", check.Text);
+    }
+
+    // --- 8. Direct Wi-Fi QR rendering ---
+
+    [Theory]
+    [InlineData("My Hotspot", "password123", "Wpa2")]
+    [InlineData("Caf\u00E9;,", "a:b\\c\"d123", "Wpa3")]
+    [InlineData("\u65E5\u672C\u8A9E", "pass-with-space 99", "Wpa3TransitionMode")]
+    public void DirectWifiQrRenderMatchesTwoStepRenderPixelForPixel(string ssid, string pass,
+        string security)
+    {
+        string payload = WifiQr.Payload(ssid, pass, security);
+        using (var expected = WifiQr.Render(payload, 200))
+        using (var actual = WifiQr.Render(ssid, pass, security, 200))
+        {
+            Assert.Equal(expected.Width, actual.Width);
+            Assert.Equal(expected.Height, actual.Height);
+            for (int y = 0; y < expected.Height; y++)
+            {
+                for (int x = 0; x < expected.Width; x++)
+                {
+                    Assert.Equal(expected.GetPixel(x, y), actual.GetPixel(x, y));
+                }
+            }
+        }
+    }
+
+    // --- 9. Atomic support ZIP write and non-blocking async DiagnoseForm export ---
+
+    [Fact]
+    public void WriteBundlePreservesExistingFileAndCleansTempOnWriteFailure()
+    {
+        string dir = TempDir();
+        try
+        {
+            string logDir = Path.Combine(dir, "logs");
+            var os = SyntheticWindows(logDir);
+            string zipPath = Path.Combine(dir, "support.zip");
+            byte[] original = Encoding.UTF8.GetBytes("existing-good-archive-bytes");
+            File.WriteAllBytes(zipPath, original);
+
+            Assert.Throws<IOException>(() => Support.WriteBundle(zipPath, os,
+                new[] { new Check { Name = "Wi-Fi", Verdict = Verdict.Pass, Text = "OK." } },
+                Array.Empty<string>(),
+                _ => throw new IOException("Simulated disk full.")));
+
+            Assert.Equal(original, File.ReadAllBytes(zipPath));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void WriteBundleLeavesNoPartialZipWhenNewFileFails()
+    {
+        string dir = TempDir();
+        try
+        {
+            var os = SyntheticWindows(Path.Combine(dir, "logs"));
+            string zipPath = Path.Combine(dir, "new-support.zip");
+
+            Assert.Throws<IOException>(() => Support.WriteBundle(zipPath, os,
+                new[] { new Check { Name = "Wi-Fi", Verdict = Verdict.Pass, Text = "OK." } },
+                Array.Empty<string>(),
+                _ => throw new IOException("Simulated write interruption.")));
+
+            Assert.False(File.Exists(zipPath));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void WriteBundleReplacesExistingFileAtomicallyOnSuccess()
+    {
+        string dir = TempDir();
+        try
+        {
+            var os = SyntheticWindows(Path.Combine(dir, "logs"));
+            string zipPath = Path.Combine(dir, "support.zip");
+            File.WriteAllBytes(zipPath, Encoding.UTF8.GetBytes("old-content"));
+
+            Support.WriteBundle(zipPath, os,
+                new[] { new Check { Name = "Wi-Fi", Verdict = Verdict.Pass, Text = "OK." } },
+                Array.Empty<string>());
+
+            using (var zip = ZipFile.OpenRead(zipPath))
+            {
+                Assert.NotNull(zip.GetEntry("about.txt"));
+                Assert.NotNull(zip.GetEntry("diagnostics.txt"));
+                Assert.NotNull(zip.GetEntry("THIRD-PARTY-NOTICES.txt"));
+            }
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void WriteBundlePreservesLockedTargetAndCleansTemp()
+    {
+        string dir = TempDir();
+        try
+        {
+            var os = SyntheticWindows(Path.Combine(dir, "logs"));
+            string zipPath = Path.Combine(dir, "locked.zip");
+            byte[] original = Encoding.UTF8.GetBytes("locked-good-archive");
+            File.WriteAllBytes(zipPath, original);
+
+            using (new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Assert.ThrowsAny<Exception>(() => Support.WriteBundle(zipPath, os,
+                    new[] { new Check { Name = "Wi-Fi", Verdict = Verdict.Pass, Text = "OK." } },
+                    Array.Empty<string>()));
+            }
+
+            Assert.Equal(original, File.ReadAllBytes(zipPath));
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void DiagnoseFormExportRunsAsyncWithoutBlockingAndRestoresControls()
+    {
+        string dir = TempDir();
+        try
+        {
+            OnUiThread(() =>
+            {
+                var os = SyntheticWindows(Path.Combine(dir, "logs"));
+                var hotspot = new HotspotController(os, new FakeClock());
+                using (var form = new DiagnoseForm(os, hotspot))
+                {
+                    Pump(form.Run(null));
+                    var export = Field<Button>(form, "export");
+                    var again = Field<Button>(form, "again");
+                    var summary = Field<Label>(form, "summary");
+                    var gate = new TaskCompletionSource<bool>();
+                    os.ReadGate = gate;
+
+                    string zipPath = Path.Combine(dir, "async-support.zip");
+                    var task = form.ExportTo(zipPath);
+
+                    Assert.False(task.IsCompleted);
+                    Assert.False(export.Enabled);
+                    Assert.False(again.Enabled);
+                    Assert.Contains("Saving", summary.Text);
+
+                    gate.SetResult(true);
+                    Pump(task);
+
+                    Assert.True(export.Enabled);
+                    Assert.True(again.Enabled);
+                    Assert.Contains("Saved the support bundle", summary.Text);
+                    Assert.True(File.Exists(zipPath));
+                }
+            });
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void DiagnoseFormExportHandlesDisposalAndTimeoutsGracefully()
+    {
+        string dir = TempDir();
+        try
+        {
+            OnUiThread(() =>
+            {
+                var os = SyntheticWindows(Path.Combine(dir, "logs"));
+                var hotspot = new HotspotController(os, new FakeClock());
+                using (var form = new DiagnoseForm(os, hotspot))
+                {
+                    Pump(form.Run(null));
+                    os.ReadError = new TimeoutException("Reading from Windows timed out.");
+                    Pump(form.ExportTo(Path.Combine(dir, "timeout.zip")));
+                    Assert.Contains("wasn't saved", Field<Label>(form, "summary").Text);
+                    Assert.True(Field<Button>(form, "export").Enabled);
+                }
+
+                os.ReadError = null;
+                var gate = new TaskCompletionSource<bool>();
+                os.ReadGate = gate;
+                Task inFlight;
+                using (var form = new DiagnoseForm(os, hotspot))
+                {
+                    inFlight = form.ExportTo(Path.Combine(dir, "disposed.zip"));
+                    Assert.False(inFlight.IsCompleted);
+                }
+                gate.SetResult(true);
+                Pump(inFlight);
+            });
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    // --- 10. Remove duplicate Windows connection queries ---
+
+    [Fact]
+    public async Task DiagnosticsRunQueriesInternetSourceIdOnlyOnce()
+    {
+        var os = SyntheticWindows();
+        var hotspot = new HotspotController(os, new FakeClock());
+        os.InternetIdReads = 0;
+
+        await Diagnostics.Run(os, hotspot);
+
+        Assert.Equal(1, os.InternetIdReads);
+    }
+
+    [Fact]
+    public async Task PollReusesInternetSourceIdForHealthCheckAndSkipsWhenOff()
+    {
+        var os = SyntheticWindows();
+        var clock = new FakeClock();
+        var hotspot = new HotspotController(os, clock);
+        await hotspot.TurnOn();
+
+        // While On and due for health check with failing DNS, Poll should query
+        // InternetSourceId only once and reuse it in Unhealthy().
+        os.Dns = false;
+        os.TetherNow.State = TetherState.On;
+        clock.Ms += 61_000;
+        os.InternetIdReads = 0;
+
+        await hotspot.Poll();
+
+        Assert.Equal(1, os.InternetIdReads);
+        Assert.Contains("DNS", hotspot.Message);
+
+        // When hotspot turns Off (follow is true, retry is false), Poll should not query
+        // InternetSourceId at all.
+        os.TetherNow.State = TetherState.Off;
+        os.StartStatus = "UnknownError";
+        os.InternetIdReads = 0;
+        await hotspot.Poll();
+        // Poll snapshot itself did 0 reads (and Start's single-source PickSource also does 0).
+        Assert.Equal(0, os.InternetIdReads);
+    }
+
+    [Fact]
+    public async Task TurnOnSkipsRedundantInternetSourceIdWhenSingleConnectionIsOnline()
+    {
+        var os = SyntheticWindows();
+        var hotspot = new HotspotController(os, new FakeClock());
+        Assert.Single(os.SourceList);
+        os.InternetIdReads = 0;
+
+        await hotspot.TurnOn();
+
+        // Only read once after Start succeeds (to record followedInternet), not during Source().
+        Assert.Equal(1, os.InternetIdReads);
+    }
+
+    [Fact]
+    public void HotspotFormReadSourcesSkipsInternetSourceIdWithSingleOnlineConnection()
+    {
+        OnUiThread(() =>
+        {
+            var os = SyntheticWindows();
+            Assert.Single(os.SourceList);
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                os.InternetIdReads = 0;
+                Pump((Task)Call(form, "ReadSources", false));
+                Assert.Equal(0, os.InternetIdReads);
+
+                // With two online connections, InternetSourceId is queried to break ties.
+                os.SourceList.Add(new SourceInfo { Id = "{wifi}", Name = "Home", Internet = true, Hardware = true });
+                os.InternetIdReads = 0;
+                Pump((Task)Call(form, "ReadSources", false));
+                Assert.Equal(1, os.InternetIdReads);
+            }
+        });
+    }
 }

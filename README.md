@@ -133,7 +133,7 @@ password. It lets anyone who scans it join the network. If Windows can't verify
 a settings change after stopping the hotspot, review the settings and turn it
 back on manually. This prevents an automatic restart with an old password.
 
-Version 1.3.1 uses an embedded Rust core for adapter/service queries, neighbor lookup,
+Version 1.3.2 uses an embedded Rust core for adapter/service queries, neighbor lookup,
 Wi-Fi band detection, DNS probes, network validation, source selection and QR pixels.
 The WinForms interface and Windows hotspot control remain in C#. Diagnostics,
 routine health reads and reads of the saved network and connections run on a worker;
@@ -225,7 +225,7 @@ GitHub release.
 
 ## Code signing policy
 
-Version 1.3.1 is unsigned. The workflow supports optional signing through
+Version 1.3.2 is unsigned. The workflow supports optional signing through
 [SignPath.io](https://about.signpath.io) and [SignPath Foundation](https://signpath.org)
 when the project has been approved and configured.
 

@@ -20,6 +20,7 @@ static class NativeCore
     static readonly ValidateFn validate = Function<ValidateFn>("oh_validate");
     static readonly PayloadFn payload = Function<PayloadFn>("oh_wifi_payload");
     static readonly QrFn render = Function<QrFn>("oh_qr_render");
+    static readonly WifiQrFn renderWifiQr = Function<WifiQrFn>("oh_wifi_qr_render");
     static readonly PairFn overlaps = Function<PairFn>("oh_overlaps");
     static readonly PickFn pick = Function<PickFn>("oh_pick_source");
     static readonly BandFn band = Function<BandFn>("oh_band_of");
@@ -37,6 +38,9 @@ static class NativeCore
     delegate int PayloadFn(byte[] a, uint alen, byte[] b, uint blen, uint sae, [Out] byte[] output,
         uint capacity);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int QrFn(byte[] text, uint length, uint pixels, [Out] byte[] output, uint capacity);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int WifiQrFn(byte[] a, uint alen, byte[] b, uint blen, uint sae, uint pixels,
+        [Out] byte[] output, uint capacity);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int PairFn(byte[] a, uint alen, byte[] b, uint blen);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int PickFn(uint[] flags, uint count);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int BandFn(uint kilohertz);
@@ -158,7 +162,7 @@ static class NativeCore
                     }
                     var abi = GetProcAddress(loaded, "oh_abi_version");
                     if (abi == IntPtr.Zero || ((AbiFn)Marshal.GetDelegateForFunctionPointer(abi,
-                        typeof(AbiFn)))() != 2)
+                        typeof(AbiFn)))() != 3)
                     {
                         throw new InvalidDataException("The Rust core ABI is incompatible.");
                     }
@@ -184,28 +188,50 @@ static class NativeCore
         if (result < 0) { throw new Win32Exception(-result); }
         return result;
     }
+    static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
     static byte[] Utf8(string value) => Encoding.UTF8.GetBytes(value ?? "");
+    static void Clear(byte[] buffer)
+    {
+        if (buffer != null) { Array.Clear(buffer, 0, buffer.Length); }
+    }
 
     public static int Validate(string ssid, string passphrase)
     {
-        var a = Utf8(ssid); var b = Utf8(passphrase);
-        return Checked(validate(a, (uint)a.Length, b, (uint)b.Length));
+        byte[] a = null, b = null;
+        try
+        {
+            try { a = StrictUtf8.GetBytes(ssid ?? ""); }
+            catch (EncoderFallbackException) { return 1; }
+            try { b = StrictUtf8.GetBytes(passphrase ?? ""); }
+            catch (EncoderFallbackException) { return 2; }
+            return Checked(validate(a, (uint)a.Length, b, (uint)b.Length));
+        }
+        finally
+        {
+            Clear(a);
+            Clear(b);
+        }
     }
     public static string WifiPayload(string ssid, string passphrase, bool sae)
     {
-        var a = Utf8(ssid); var b = Utf8(passphrase);
-        var output = new byte[4096 + 32];
-        int count = Checked(payload(a, (uint)a.Length, b, (uint)b.Length, sae ? 1u : 0u, output,
-            (uint)output.Length));
-        return Encoding.UTF8.GetString(output, 0, count);
+        byte[] a = null, b = null, output = null;
+        try
+        {
+            a = Utf8(ssid); b = Utf8(passphrase);
+            output = new byte[4096 + 32];
+            int count = Checked(payload(a, (uint)a.Length, b, (uint)b.Length, sae ? 1u : 0u, output,
+                (uint)output.Length));
+            return Encoding.UTF8.GetString(output, 0, count);
+        }
+        finally
+        {
+            Clear(a);
+            Clear(b);
+            Clear(output);
+        }
     }
-    public static Bitmap RenderQr(string text, int pixels)
+    static Bitmap BitmapFromBgra(byte[] data, int side)
     {
-        if (pixels < 1 || pixels > 4096) { throw new ArgumentOutOfRangeException(nameof(pixels)); }
-        var input = Utf8(text);
-        int maximumSide = Math.Max(61, pixels);
-        var data = new byte[checked(maximumSide * maximumSide * 4)];
-        int side = Checked(render(input, (uint)input.Length, (uint)pixels, data, (uint)data.Length));
         var image = new Bitmap(side, side, PixelFormat.Format32bppArgb);
         try
         {
@@ -216,6 +242,45 @@ static class NativeCore
             return image;
         }
         catch { image.Dispose(); throw; }
+    }
+    public static Bitmap RenderQr(string text, int pixels)
+    {
+        if (pixels < 1 || pixels > 4096) { throw new ArgumentOutOfRangeException(nameof(pixels)); }
+        byte[] input = null, data = null;
+        try
+        {
+            input = Utf8(text);
+            int maximumSide = Math.Max(61, pixels);
+            data = new byte[checked(maximumSide * maximumSide * 4)];
+            int side = Checked(render(input, (uint)input.Length, (uint)pixels, data, (uint)data.Length));
+            return BitmapFromBgra(data, side);
+        }
+        finally
+        {
+            Clear(input);
+            Clear(data);
+        }
+    }
+    public static Bitmap RenderWifiQr(string ssid, string passphrase, bool sae, int pixels)
+    {
+        if (pixels < 1 || pixels > 4096) { throw new ArgumentOutOfRangeException(nameof(pixels)); }
+        byte[] a = null, b = null, data = null;
+        try
+        {
+            a = Utf8(ssid);
+            b = Utf8(passphrase);
+            int maximumSide = Math.Max(61, pixels);
+            data = new byte[checked(maximumSide * maximumSide * 4)];
+            int side = Checked(renderWifiQr(a, (uint)a.Length, b, (uint)b.Length, sae ? 1u : 0u,
+                (uint)pixels, data, (uint)data.Length));
+            return BitmapFromBgra(data, side);
+        }
+        finally
+        {
+            Clear(a);
+            Clear(b);
+            Clear(data);
+        }
     }
     public static bool Overlaps(string cidr, string gateway)
     {
