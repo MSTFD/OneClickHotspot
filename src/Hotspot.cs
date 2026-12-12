@@ -27,11 +27,14 @@ using NetworkInformation = Windows.Networking.Connectivity.NetworkInformation;
 
 sealed class HotspotForm : Form
 {
-    readonly Label status = new Label(), message = new Label(), count = new Label();
-    readonly Label startupNote = new Label(), scan = new Label();
-    readonly Button toggle = new Button(), save = new Button(), diagnose = new Button();
+    readonly Label status = new Label(), message = new Label();
+    readonly Label count = UiLayout.Heading("Connected devices", Artwork.Devices);
+    readonly Label startupNote = new Label(), keepNote = new Label(), scan = new Label();
+    readonly Button toggle = new ActionButton(Artwork.Power, true);
+    readonly Button save = new ActionButton(Artwork.Save), diagnose = new ActionButton(Artwork.Diagnose);
+    readonly Button reveal = new ActionButton();
     readonly TextBox ssid = new TextBox(), password = new TextBox();
-    readonly ComboBox band = new ComboBox(), security = new ComboBox(), source = new ComboBox();
+    readonly ComboBox band = new ChoiceBox(), security = new ChoiceBox(), source = new ChoiceBox();
     readonly CheckBox keep = new CheckBox(), startup = new CheckBox();
     readonly PictureBox qr = new PictureBox();
     readonly DeviceList clients = new DeviceList();
@@ -43,8 +46,12 @@ sealed class HotspotForm : Form
     readonly Icon red = StateIcon(Color.Firebrick);
     readonly IWindows os;
     readonly TableLayoutPanel content = UiLayout.Column();
-    readonly TableLayoutPanel header = UiLayout.Column(), network = UiLayout.Column();
-    readonly TableLayoutPanel fields = UiLayout.Column(), join = UiLayout.Column();
+    readonly TableLayoutPanel header = UiLayout.Column(true), network = UiLayout.Column();
+    readonly TableLayoutPanel fields = UiLayout.Column(true), join = UiLayout.Column(true);
+    readonly TableLayoutPanel options = UiLayout.Column(true), devices = UiLayout.Column(true);
+    readonly TableLayoutPanel actions = UiLayout.Column(), heading = UiLayout.Column();
+    readonly TableLayoutPanel signIn = UiLayout.Column();
+    readonly PictureBox beacon = new PictureBox();
     readonly ToolTip tips = new ToolTip();
     readonly HotspotController hotspot;
     static readonly uint showMessage = RegisterWindowMessage("OneClickHotspot.Show.1");
@@ -76,124 +83,166 @@ sealed class HotspotForm : Form
         // Laid out at 96 DPI, then scaled to the display's.
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(744, 728);
+        ClientSize = new Size(808, 736);
         MinimumSize = new Size(460, 380);
         AutoScroll = true;
         DoubleBuffered = true;
         StartPosition = FormStartPosition.CenterScreen;
-        content.Padding = new Padding(20, 16, 20, 16);
+        content.Padding = new Padding(18, 16, 18, 16);
         Controls.Add(content);
 
-        // A banner in the state's color with its mark, the state and the main action.
         header.ColumnCount = 2;
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        header.Margin = Padding.Empty;
-        header.Padding = new Padding(18, 12, 16, 12);
-        status.Font = UiLayout.Subtitle;
+        header.Padding = new Padding(16, 12, 16, 12);
+        header.Margin = new Padding(0, 0, 0, 12);
+        heading.ColumnCount = 2;
+        heading.ColumnStyles[0].SizeType = SizeType.AutoSize;
+        heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        heading.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        beacon.Size = new Size(56, 56);
+        beacon.Margin = new Padding(0, 0, 12, 0);
+        beacon.Anchor = AnchorStyles.Left;
+        beacon.Paint += (s, e) => Theme.HotspotMark(e.Graphics, shown, beacon);
+        status.Font = UiLayout.Title;
         UiLayout.Text(status, "Checking hotspot...");
-        status.TextAlign = ContentAlignment.MiddleLeft;
-        status.Margin = new Padding(0, 0, 16, 0);
-        // Room for the mark, which Paint draws.
-        status.Padding = new Padding(40, 0, 0, 0);
-        status.Paint += (s, e) => Theme.HotspotMark(e.Graphics, shown, status);
-        UiLayout.Button(toggle, "&Turn on", 128);
-        toggle.Anchor = AnchorStyles.Right;
-        header.Controls.Add(status, 0, 0);
-        header.Controls.Add(toggle, 1, 0);
+        status.TextAlign = ContentAlignment.BottomLeft;
+        UiLayout.Text(message, "Reading your Wi-Fi settings.");
+        message.TextAlign = ContentAlignment.TopLeft;
+        // Messages may name a page such as Network & internet.
+        message.UseMnemonic = false;
+        message.LiveSetting = AutomationLiveSetting.Polite;
+        heading.Controls.Add(beacon, 0, 0);
+        heading.SetRowSpan(beacon, 2);
+        heading.Controls.Add(status, 1, 0);
+        heading.Controls.Add(message, 1, 1);
+        UiLayout.Button(toggle, "&Turn on", 140);
+        UiLayout.Button(diagnose, "&Diagnose...", 128);
+        toggle.Font = UiLayout.Strong;
+        toggle.MinimumSize = new Size(140, 40);
+        diagnose.MinimumSize = new Size(128, 40);
+        diagnose.Margin = new Padding(0, 0, 10, 0);
+        // Tab to the primary action first, then to Diagnose.
+        actions.ColumnCount = 2;
+        actions.ColumnStyles[0].SizeType = SizeType.AutoSize;
+        actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        actions.Anchor = AnchorStyles.Right;
+        actions.Controls.Add(toggle, 1, 0);
+        actions.Controls.Add(diagnose, 0, 0);
+        header.Controls.Add(heading, 0, 0);
+        header.Controls.Add(actions, 1, 0);
         content.Controls.Add(header);
 
+        fields.Padding = new Padding(16, 12, 16, 14);
+        fields.Controls.Add(UiLayout.Heading("Network settings", Artwork.Settings));
         foreach (var box in new[] { band, security, source })
         {
-            // Otherwise each layout measures its text again for its height.
             box.FormattingEnabled = true;
             box.DropDownStyle = ComboBoxStyle.DropDownList;
             box.SelectedIndexChanged += (s, e) => Buttons();
+            box.SelectedIndexChanged += (s, e) => tips.SetToolTip(box, box.Text);
+            box.DropDown += (s, e) =>
+            {
+                if (box == source) { _ = ReadSources(true); }
+                int width = box.Items.Cast<Choice>().Select(c =>
+                    TextRenderer.MeasureText(c.Text, box.Font).Width).DefaultIfEmpty(0).Max();
+                box.DropDownWidth = Math.Min(Screen.FromControl(this).WorkingArea.Width,
+                    Math.Max(box.Width, width + SystemInformation.VerticalScrollBarWidth + 16));
+            };
         }
         fields.Controls.Add(UiLayout.Field("&Network name (SSID)", ssid));
-        var passwordRow = UiLayout.Column();
-        passwordRow.ColumnCount = 2;
-        passwordRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var passwordField = UiLayout.Field("&Password", password);
+        passwordField.ColumnCount = 2;
+        passwordField.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        passwordField.SetColumnSpan(passwordField.Controls[0], 2);
         password.UseSystemPasswordChar = true;
-        password.AccessibleName = "Password";
-        password.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-        password.Margin = new Padding(0, 0, 8, 0);
-        var reveal = new Button();
-        UiLayout.Button(reveal, "Show", 64);
+        UiLayout.Button(reveal, "Show", 72);
         reveal.AccessibleName = "Show password";
-        void SetPasswordVisible(bool show)
-        {
-            password.UseSystemPasswordChar = !show;
-            reveal.Text = show ? "Hide" : "Show";
-            reveal.AccessibleName = reveal.Text + " password";
-        }
+        reveal.Margin = new Padding(8, 0, 0, 6);
+        reveal.Dock = DockStyle.Fill;
         reveal.Click += (s, e) => SetPasswordVisible(password.UseSystemPasswordChar);
         VisibleChanged += (s, e) => { if (!Visible) { SetPasswordVisible(false); } };
-        passwordRow.Controls.Add(password, 0, 0);
-        passwordRow.Controls.Add(reveal, 1, 0);
-        fields.Controls.Add(UiLayout.Field("&Password", passwordRow));
+        Deactivate += (s, e) => SetPasswordVisible(false);
+        passwordField.Controls.Add(reveal, 1, 1);
+        fields.Controls.Add(passwordField);
         var radioOptions = UiLayout.Column();
         radioOptions.ColumnCount = 2;
         radioOptions.ColumnStyles[0].Width = 50;
         radioOptions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         var bandField = UiLayout.Field("&Band", band);
-        bandField.Margin = new Padding(0, 0, 8, 0);
+        bandField.Margin = new Padding(0, 0, 6, 0);
         var securityField = UiLayout.Field("Se&curity", security);
-        securityField.Margin = new Padding(8, 0, 0, 0);
+        securityField.Margin = new Padding(6, 0, 0, 0);
         radioOptions.Controls.Add(bandField, 0, 0);
         radioOptions.Controls.Add(securityField, 1, 0);
         fields.Controls.Add(radioOptions);
         fields.Controls.Add(UiLayout.Field("Connection to s&hare", source));
-        UiLayout.Button(save, "&Save settings", 138);
+        UiLayout.Button(save, "&Save settings", 150);
+        save.Margin = new Padding(0, 4, 0, 0);
         fields.Controls.Add(save);
 
-        qr.Size = new Size(200, 200);
-        qr.Anchor = AnchorStyles.Top;
-        qr.Margin = Padding.Empty;
+        join.Padding = new Padding(16, 12, 16, 14);
+        join.Dock = DockStyle.Fill;
+        join.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        join.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        join.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var title = new Label { Font = UiLayout.Subtitle, TextAlign = ContentAlignment.MiddleCenter };
+        UiLayout.Text(title, "Scan to join");
+        join.Controls.Add(title);
+        qr.Size = new Size(204, 204);
+        qr.Anchor = AnchorStyles.None;
+        qr.Margin = new Padding(0, 10, 0, 10);
         qr.SizeMode = PictureBoxSizeMode.CenterImage;
         // A light tile in either theme, as phones need to scan it.
         qr.BackColor = Color.White;
         qr.AccessibleName = "Scan to join the saved Wi-Fi network";
         qr.SizeChanged += (s, e) => RenderQr();
-        UiLayout.Text(scan, "Scan to join");
-        scan.Font = UiLayout.Strong;
+        UiLayout.Text(scan, "Waiting for network settings.");
         scan.TextAlign = ContentAlignment.MiddleCenter;
-        scan.Margin = new Padding(0, 0, 0, 8);
-        join.Controls.Add(scan);
+        scan.Font = UiLayout.Caption;
         join.Controls.Add(qr);
+        join.Controls.Add(scan);
         network.Controls.Add(fields, 0, 0);
         network.Controls.Add(join, 0, 1);
-        network.Margin = new Padding(0, 0, 0, 16);
-        network.Padding = new Padding(16, 12, 16, 12);
-        network.SizeChanged += (s, e) => ArrangeNetwork();
+        network.Margin = new Padding(0, 0, 0, 12);
         content.Controls.Add(network);
 
+        options.Padding = new Padding(16, 10, 16, 10);
+        options.Margin = new Padding(0, 0, 0, 12);
+        var idle = UiLayout.Column();
         keep.Text = "&Keep hotspot on with no devices";
         startup.Text = "Start at sign-&in and turn the hotspot on";
         foreach (var option in new[] { keep, startup })
         {
+            option.Font = UiLayout.Strong;
             option.AutoSize = true;
             option.Dock = DockStyle.Fill;
-            option.Margin = new Padding(0, 0, 0, 4);
-            content.Controls.Add(option);
+            option.Margin = new Padding(0, 0, 0, 2);
         }
+        UiLayout.Text(keepNote, "Prevent Windows from turning it off when idle.");
         UiLayout.Text(startupNote, "Requires signing in to Windows.");
-        startupNote.Margin = new Padding(20, 0, 0, 16);
-        content.Controls.Add(startupNote);
-        count.Font = UiLayout.Strong;
-        UiLayout.Text(count, "Connected devices");
-        count.Margin = new Padding(0, 0, 0, 8);
-        content.Controls.Add(count);
+        startupNote.Font = keepNote.Font = UiLayout.Caption;
+        startupNote.Margin = keepNote.Margin = new Padding(20, 0, 0, 0);
+        idle.Controls.Add(keep);
+        idle.Controls.Add(keepNote);
+        signIn.Controls.Add(startup);
+        signIn.Controls.Add(startupNote);
+        options.Controls.Add(idle, 0, 0);
+        options.Controls.Add(signIn, 0, 1);
+        content.Controls.Add(options);
+
+        devices.Padding = new Padding(16, 12, 16, 14);
+        devices.Controls.Add(count);
         clients.View = View.Details;
         clients.FullRowSelect = true;
         clients.AccessibleName = "Connected devices";
         clients.Columns.Add("Host name");
         clients.Columns.Add("IP address");
         clients.Columns.Add("MAC address");
-        clients.Dock = DockStyle.Top;
-        clients.Height = 104;
+        clients.Dock = DockStyle.Fill;
+        clients.MinimumSize = new Size(0, 84);
+        clients.Height = 84;
         clients.Margin = Padding.Empty;
-        // Also as its scroll bar comes and goes, once it has settled: sized while the list
-        // adds a scroll bar, it keeps one it no longer needs.
+        // Size columns after the list's vertical scrollbar has settled.
         clients.ClientSizeChanged += (s, e) =>
         {
             if (clients.IsHandleCreated)
@@ -205,34 +254,16 @@ sealed class HotspotForm : Form
                 SizeColumns();
             }
         };
-        content.Controls.Add(clients);
-
-        var footer = UiLayout.Column();
-        footer.ColumnCount = 2;
-        footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        footer.Margin = new Padding(0, 12, 0, 0);
-        UiLayout.Text(message, "");
-        // A one-line message lines up with the button's text.
-        message.TextAlign = ContentAlignment.MiddleLeft;
-        message.Margin = new Padding(0, 0, 16, 0);
-        // Messages name Settings pages such as "Network & internet".
-        message.UseMnemonic = false;
-        // Read out when it changes; status changes are announced in Render.
-        message.LiveSetting = AutomationLiveSetting.Polite;
-        UiLayout.Button(diagnose, "&Diagnose...", 124);
-        footer.Controls.Add(message, 0, 0);
-        footer.Controls.Add(diagnose, 1, 0);
-        content.Controls.Add(footer);
-        // The connections may have changed since the list was filled.
-        source.DropDown += (s, e) =>
-        {
-            _ = ReadSources(true);
-            int width = source.Items.Cast<Choice>().Select(c =>
-                TextRenderer.MeasureText(c.Text, source.Font).Width).DefaultIfEmpty(0).Max();
-            source.DropDownWidth = Math.Min(Screen.FromControl(this).WorkingArea.Width,
-                Math.Max(source.Width, width + SystemInformation.VerticalScrollBarWidth + 16));
-        };
-        source.SelectedIndexChanged += (s, e) => tips.SetToolTip(source, source.Text);
+        devices.Controls.Add(clients);
+        devices.Dock = DockStyle.Fill;
+        devices.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        devices.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        content.Controls.Add(devices);
+        // Only extra height goes to devices. At the minimum height the page scrolls.
+        for (int i = 0; i < 3; i++) { content.RowStyles.Add(new RowStyle(SizeType.AutoSize)); }
+        content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        network.SizeChanged += (s, e) => ArrangeNetwork();
+        ArrangeNetwork();
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Show", null, (s, e) => ShowWindow());
@@ -353,14 +384,15 @@ sealed class HotspotForm : Form
     {
         Theme.Apply(this);
         Theme.Apply(tray.ContextMenuStrip);
-        Theme.Primary(toggle);
-        network.BackColor = Theme.Surface;
+        content.BackColor = Theme.Page;
+        fields.BackColor = join.BackColor = devices.BackColor = options.BackColor = Theme.Surface;
         clients.BorderStyle = Theme.HighContrast ? BorderStyle.FixedSingle : BorderStyle.None;
         header.BackColor = Theme.Tint(shown);
-        foreach (var note in new[] { scan, startupNote, message })
+        foreach (var note in new[] { message, scan, startupNote, keepNote })
         {
             note.ForeColor = Theme.Secondary;
         }
+        beacon.Invalidate();
     }
 
     // An error nothing else caught. The app keeps running, as .NET's own error dialog
@@ -385,6 +417,17 @@ sealed class HotspotForm : Form
         UiLayout.FitToScreen(this);
     }
 
+    protected override void OnLayout(LayoutEventArgs e)
+    {
+        // Calculate from the final client height, including after WinForms scales
+        // child minimum sizes during startup.
+        if (content != null && content.MinimumSize.Height != ClientSize.Height)
+        {
+            content.MinimumSize = new Size(0, ClientSize.Height);
+        }
+        base.OnLayout(e);
+    }
+
     // As it's shown, each panel lays out the whole window again; held, it's laid out once.
     protected override void SetVisibleCore(bool value)
     {
@@ -395,37 +438,58 @@ sealed class HotspotForm : Form
 
     void ArrangeNetwork()
     {
-        bool narrow = network.ClientSize.Width < qr.Width + Font.Height * 22 +
-            LogicalToDeviceUnits(20);
-        if (stacked == narrow)
+        int gap = Math.Max(8, Font.Height * 2 / 3);
+        int tile = qr.Width + join.Padding.Horizontal + gap;
+        bool narrow = network.ClientSize.Width < tile + Font.Height * 20;
+        if (stacked == narrow && (narrow || network.ColumnStyles[1].Width == tile))
         {
             return;
         }
         stacked = narrow;
-        network.SuspendLayout();
-        // Move the QR row before removing a column, and add the column before using it.
-        network.ColumnCount = narrow ? 1 : 2;
-        network.RowCount = narrow ? 2 : 1;
-        network.ColumnStyles.Clear();
-        network.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        if (!narrow)
+        // Move each pair together, so a narrow window keeps the main action,
+        // the whole QR code and both checkbox labels in reach.
+        void Pair(TableLayoutPanel panel, Control second, ColumnStyle style)
         {
-            network.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            panel.SuspendLayout();
+            panel.ColumnCount = narrow ? 1 : 2;
+            panel.RowCount = narrow ? 2 : 1;
+            panel.ColumnStyles.Clear();
+            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,
+                !narrow && style.SizeType == SizeType.Percent ? 50 : 100));
+            if (!narrow) { panel.ColumnStyles.Add(style); }
+            panel.SetCellPosition(second, new TableLayoutPanelCellPosition(narrow ? 0 : 1,
+                narrow ? 1 : 0));
+            second.Margin = narrow ? new Padding(0, gap, 0, 0) : new Padding(gap, 0, 0, 0);
+            panel.ResumeLayout(true);
         }
-        network.SetCellPosition(join, new TableLayoutPanelCellPosition(narrow ? 0 : 1,
+        Pair(network, join, new ColumnStyle(SizeType.Absolute, tile));
+        Pair(options, signIn, new ColumnStyle(SizeType.Percent, 50));
+        header.SuspendLayout();
+        header.SetCellPosition(actions, new TableLayoutPanelCellPosition(narrow ? 0 : 1,
             narrow ? 1 : 0));
-        join.Margin = narrow ? new Padding(0, LogicalToDeviceUnits(16), 0, 0) :
-            new Padding(LogicalToDeviceUnits(20), 0, 0, 0);
-        network.ResumeLayout(true);
+        header.SetColumnSpan(heading, narrow ? 2 : 1);
+        header.SetColumnSpan(actions, narrow ? 2 : 1);
+        actions.Margin = narrow ? new Padding(0, gap, 0, 0) : new Padding(gap, 0, 0, 0);
+        actions.Anchor = narrow ? AnchorStyles.None : AnchorStyles.Right;
+        header.ResumeLayout(true);
     }
 
     void SizeColumns()
     {
+        if (clients.IsDisposed || clients.Columns.Count != 3) { return; }
         // Exactly the list's width, so the headings show no empty column after them.
         int width = Math.Max(3, clients.ClientSize.Width);
         clients.Columns[0].Width = width / 3;
         clients.Columns[1].Width = width / 3;
         clients.Columns[2].Width = width - 2 * (width / 3);
+    }
+
+    void SetPasswordVisible(bool show)
+    {
+        if (password.UseSystemPasswordChar == !show) { return; }
+        password.UseSystemPasswordChar = !show;
+        reveal.Text = show ? "Hide" : "Show";
+        reveal.AccessibleName = reveal.Text + " password";
     }
 
     void RenderQr()
@@ -435,9 +499,22 @@ sealed class HotspotForm : Form
             return;
         }
         var old = qr.Image;
+        // A failed redraw must never leave an old network's credentials on display.
+        qr.Image = null;
+        old?.Dispose();
+        scan.Text = "QR code unavailable.";
         qr.Image = WifiQr.Render(WifiQr.Payload(saved.Ssid, saved.Passphrase, saved.Security),
             Math.Min(qr.ClientSize.Width, qr.ClientSize.Height));
-        old?.Dispose();
+        ScanNote();
+    }
+
+    void ScanNote()
+    {
+        if (qr.Image != null)
+        {
+            scan.Text = NetworkEdited() ? "The code still uses your saved settings." :
+                "Point your phone’s camera at the code to join this network.";
+        }
     }
 
     // On screen: not in the tray or minimized.
@@ -464,7 +541,7 @@ sealed class HotspotForm : Form
             startup.Checked = trayStartup.Checked = os.StartsAtSignIn();
             startup.Enabled = trayStartup.Enabled = true;
             startupNote.Text = startup.Checked ? "Starts in the tray after you sign in." :
-                "Turn this on to share automatically after sign-in.";
+                "Share automatically after signing in to Windows.";
         }
         catch (Exception)
         {
@@ -545,6 +622,7 @@ sealed class HotspotForm : Form
         saved = ap;
         if (!editing)
         {
+            SetPasswordVisible(false);
             ssid.Text = ap.Ssid;
             password.Text = ap.Passphrase;
             Fill(band, BandChoices(ap), ap.Band);
@@ -622,9 +700,11 @@ sealed class HotspotForm : Form
     void Buttons()
     {
         ssid.Enabled = password.Enabled = band.Enabled = saved != null && !saving;
+        reveal.Enabled = password.Enabled;
         security.Enabled = ssid.Enabled && security.Items.Count > 1;
         source.Enabled = !saving && source.Items.Count > 1;
         save.Enabled = !saving && (NetworkEdited() || SourceEdited());
+        ScanNote();
     }
 
     static void Fill(ComboBox box, List<Choice> choices, string selected)
@@ -712,7 +792,7 @@ sealed class HotspotForm : Form
         {
             shown = verdict;
             header.BackColor = Theme.Tint(shown);
-            status.Invalidate();
+            beacon.Invalidate();
         }
         int devices = hotspot.DeviceCount;
         tray.Text = status.Text + (now != HotspotStatus.On ? "" :
@@ -729,14 +809,26 @@ sealed class HotspotForm : Form
         if (hotspot.Message != shownMessage)
         {
             shownMessage = hotspot.Message;
-            message.Text = shownMessage.Length == 0 ? "" :
-                DateTime.Now.ToShortTimeString() + "   " + shownMessage;
+            if (shownMessage.Length > 0)
+            {
+                message.Text = DateTime.Now.ToShortTimeString() + "   " + shownMessage;
+            }
             // Only when the message changes, so a repeated problem doesn't nag.
             if (!Visible && !exiting && shownMessage.Length > 0)
             {
                 tray.ShowBalloonTip(5000, Text, shownMessage,
                     now == HotspotStatus.Error ? ToolTipIcon.Warning : ToolTipIcon.Info);
             }
+        }
+        if (shownMessage.Length == 0)
+        {
+            message.Text = now == HotspotStatus.On ? "Nearby devices can join over Wi-Fi." :
+                hotspot.WaitSeconds > 0 ? "Sharing will start when a connection is available." :
+                now == HotspotStatus.Error ? "Choose Diagnose to check for a fix." :
+                now == HotspotStatus.Checking ? "Reading your Wi-Fi settings." :
+                now == HotspotStatus.Starting ? "Starting Wi-Fi sharing." :
+                now == HotspotStatus.Stopping ? "Disconnecting nearby devices." :
+                "Share this PC’s internet connection over Wi-Fi.";
         }
         SetRows();
     }
@@ -847,11 +939,8 @@ sealed class HotspotForm : Form
     {
         using (var bitmap = new Bitmap(32, 32))
         using (var graphics = Graphics.FromImage(bitmap))
-        using (var brush = new SolidBrush(color))
         {
-            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            graphics.FillEllipse(brush, 2, 2, 28, 28);
-            graphics.DrawEllipse(Pens.White, 3, 3, 26, 26);
+            Artwork.Beacon(graphics, new Rectangle(0, 0, 32, 32), color, Color.White);
             var handle = bitmap.GetHicon();
             try
             {
@@ -966,10 +1055,11 @@ sealed class DiagnoseForm : Form
     };
     readonly IWindows os;
     readonly HotspotController hotspot;
-    readonly Label summary = new Label();
+    readonly Label summary = new BannerLabel();
     readonly ResultList list = new ResultList();
-    readonly Button export = new Button(), viewLog = new Button();
-    readonly Button fixAll = new Button(), again = new Button(), close = new Button();
+    readonly Button export = new ActionButton(), viewLog = new ActionButton();
+    readonly Button fixAll = new Button(), close = new ActionButton();
+    readonly Button again = new ActionButton(Artwork.Refresh, true);
     internal Func<string, bool, DialogResult> Confirm;
     Font bold;
     // The checks listed now, for the support bundle.
@@ -987,7 +1077,7 @@ sealed class DiagnoseForm : Form
         Font = UiLayout.Body;
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(700, 600);
+        ClientSize = new Size(760, 640);
         MinimumSize = new Size(460, 360);
         StartPosition = FormStartPosition.CenterScreen;
         var content = UiLayout.Column();
@@ -1001,20 +1091,30 @@ sealed class DiagnoseForm : Form
         content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         Controls.Add(content);
         UiLayout.Text(summary, "Checking...");
-        summary.Font = UiLayout.Strong;
-        summary.Padding = new Padding(12, 10, 12, 10);
+        summary.Font = UiLayout.Subtitle;
+        summary.Padding = new Padding(48, 14, 16, 14);
+        summary.Paint += (s, e) => Theme.Mark(e.Graphics, summaryState, summary.Font,
+            0, summary.Height, summary.Padding.Left / 3);
         summary.UseMnemonic = false;
         summary.LiveSetting = AutomationLiveSetting.Polite;
-        summary.Margin = Padding.Empty;
-        list.Padding = new Padding(10, 0, 8, 12);
+        summary.Margin = new Padding(0, 0, 0, 10);
+        list.Padding = Padding.Empty;
         list.Dock = DockStyle.Fill;
         list.Margin = Padding.Empty;
         list.FlowDirection = FlowDirection.TopDown;
         list.WrapContents = false;
         list.AutoScroll = true;
         list.AccessibleName = "Results";
-        list.GotFocus += (s, e) => Invalidate();
-        list.LostFocus += (s, e) => Invalidate();
+        list.GotFocus += (s, e) => content.Invalidate();
+        list.LostFocus += (s, e) => content.Invalidate();
+        content.Paint += (s, e) =>
+        {
+            if (list.Focused && ShowFocusCues)
+            {
+                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(list.Bounds, 3, 3),
+                    ForeColor, content.BackColor);
+            }
+        };
         // Close at the right edge; the other actions at the left, wrapping when narrow.
         // In a column of their own: nested in a table, they'd be measured fully wrapped.
         content.ColumnCount = 2;
@@ -1029,7 +1129,7 @@ sealed class DiagnoseForm : Form
         };
         UiLayout.Button(export, "&Export support bundle...", 190);
         UiLayout.Button(viewLog, "View &log", 90);
-        UiLayout.Button(fixAll, "&Fix all", 90);
+        UiLayout.Button(fixAll, "&Fix all", 100);
         fixAll.Enabled = false;
         UiLayout.Button(again, "&Check again", 120);
         UiLayout.Button(close, "Close", 90);
@@ -1081,23 +1181,14 @@ sealed class DiagnoseForm : Form
     public void Restyle()
     {
         Theme.Apply(this);
-        list.BackColor = Theme.Surface;
+        list.Parent.BackColor = list.BackColor = Theme.Page;
         summary.BackColor = Theme.Tint(summaryState);
-        foreach (var text in list.Controls.OfType<Label>().Where(c => c.Font != bold))
+        foreach (var text in list.Controls.OfType<Label>())
         {
-            text.ForeColor = Theme.Secondary;
+            text.BackColor = Theme.Surface;
+            text.ForeColor = text.Font == bold ? Color.Empty : Theme.Secondary;
         }
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        // Around the results, where scrolling them can't smear it.
-        if (list.Focused && ShowFocusCues)
-        {
-            ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(list.Bounds, 3, 3),
-                ForeColor, BackColor);
-        }
+        list.Invalidate();
     }
 
     // Runs every check and lists the results. A note, such as what a fix reported,
@@ -1158,7 +1249,9 @@ sealed class DiagnoseForm : Form
         {
             Add(check, fixes?.FirstOrDefault(c => c.Name == check.Name));
         }
+        list.AutoScrollPosition = Point.Empty;
         list.ResumeLayout();
+        list.Invalidate();
         // The new fix buttons.
         Theme.Apply(list);
         int problems = checks.Count(c => c.Verdict == Verdict.Fail);
@@ -1181,12 +1274,14 @@ sealed class DiagnoseForm : Form
     void Add(Check check, Check applied)
     {
         int indent = Font.Height * 3 / 2;
+        int side = list.Inset;
         var heading = new Label
         {
             AutoSize = true,
             UseMnemonic = false,
             Font = bold,
-            Margin = new Padding(3, LogicalToDeviceUnits(16), 3, 0),
+            BackColor = Theme.Surface,
+            Margin = new Padding(side, side, side, 0),
             Padding = new Padding(indent, 0, 0, 0),
             Text = Words[check.Verdict] + ": " + check.Name
         };
@@ -1208,12 +1303,21 @@ sealed class DiagnoseForm : Form
             AutoSize = true,
             UseMnemonic = false,
             ForeColor = Theme.Secondary,
-            Margin = new Padding(3 + indent, LogicalToDeviceUnits(2), 3, 0),
+            BackColor = Theme.Surface,
+            Margin = new Padding(side + indent, Font.Height / 5, side,
+                check.Fix != null ? 0 : side + list.Gap),
             Text = text
         });
         if (check.Fix != null)
         {
-            var fix = RepairButton(check.FixLabel, check, indent);
+            // The native button draws the system UAC shield when needed.
+            Button fix = check.FixNeedsAdmin ? new Button() : new ActionButton();
+            UiLayout.Button(fix, check.FixLabel, 110);
+            fix.MinimumSize = new Size(0, Font.Height * 7 / 4);
+            fix.Margin = new Padding(side + indent, list.Gap, side, side + list.Gap);
+            fix.Padding = Padding.Empty;
+            fix.UseMnemonic = false;
+            fix.AccessibleDescription = check.Name + ": " + check.Text;
             if (check.FixNeedsAdmin)
             {
                 fix.Padding = new Padding(LogicalToDeviceUnits(26), 0, 0, 0);
@@ -1231,16 +1335,6 @@ sealed class DiagnoseForm : Form
         int left = show ? LogicalToDeviceUnits(8) : 1;
         SendMessage(button.Handle, 0x1604, IntPtr.Zero, new[] { left, 1, 1, 1 });
     }
-
-    Button RepairButton(string label, Check check, int indent) => new Button
-    {
-        AutoSize = true,
-        FlatStyle = FlatStyle.System,
-        UseMnemonic = false,
-        Margin = new Padding(3 + indent, LogicalToDeviceUnits(8), 3, 0),
-        Text = label,
-        AccessibleDescription = check.Name + ": " + check.Text
-    };
 
     internal async Task Fix(Check check = null)
     {
@@ -1326,21 +1420,28 @@ sealed class DiagnoseForm : Form
         {
             Text = "Confirm repairs", Font = Font, ShowIcon = false,
             StartPosition = FormStartPosition.CenterParent,
-            ClientSize = new Size(520, 360), MinimumSize = new Size(460, 300),
+            ClientSize = new Size(540, 332), MinimumSize = new Size(460, 300),
             AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi
         };
         var panel = UiLayout.Column();
         panel.AutoSize = false;
         panel.Dock = DockStyle.Fill;
         panel.Padding = new Padding(20, 16, 20, 16);
+        panel.BackColor = Theme.Page;
+        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var title = UiLayout.Heading("Review repairs", Artwork.Diagnose);
+        var detailBox = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Field,
+            Padding = new Padding(12, 10, 8, 10), Margin = Padding.Empty };
         var details = new TextBox
         {
             Text = message, ReadOnly = true, Multiline = true, Dock = DockStyle.Fill,
+            BorderStyle = BorderStyle.None, TabIndex = 0,
             ScrollBars = ScrollBars.Vertical, AccessibleName = "Repairs"
         };
+        detailBox.Controls.Add(details);
         restart = new CheckBox
         {
             AutoSize = true, Margin = new Padding(0, 12, 0, 12),
@@ -1350,17 +1451,18 @@ sealed class DiagnoseForm : Form
         {
             AutoSize = true, Anchor = AnchorStyles.Right, Margin = Padding.Empty
         };
-        var apply = new Button { DialogResult = DialogResult.OK };
-        var cancel = new Button { DialogResult = DialogResult.Cancel };
+        var apply = new ActionButton(Artwork.Diagnose, true) { DialogResult = DialogResult.OK };
+        var cancel = new ActionButton { DialogResult = DialogResult.Cancel };
         UiLayout.Button(apply, "&Apply");
         UiLayout.Button(cancel, "Cancel");
         apply.Margin = new Padding(0, 0, 8, 0);
         actions.Controls.AddRange(new Control[] { apply, cancel });
-        panel.Controls.AddRange(new Control[] { details, restart, actions });
+        panel.Controls.AddRange(new Control[] { title, detailBox, restart, actions });
         dialog.Controls.Add(panel);
-        dialog.AcceptButton = apply;
+        // A stray Enter must not start a disruptive repair.
+        dialog.AcceptButton = cancel;
         dialog.CancelButton = cancel;
-        dialog.ActiveControl = apply;
+        dialog.ActiveControl = cancel;
         dialog.Load += (s, e) => { Theme.Apply(dialog); UiLayout.FitToScreen(dialog); };
         return dialog;
     }
@@ -1425,12 +1527,35 @@ sealed class DiagnoseForm : Form
 sealed class ResultList : FlowLayoutPanel
 {
     bool reflowing;
+    internal int Inset => Font.Height * 3 / 4;
+    internal int Gap => Font.Height / 2;
 
     public ResultList()
     {
         SetStyle(ControlStyles.Selectable, true);
         TabStop = true;
         DoubleBuffered = true;
+        ResizeRedraw = true;
+    }
+
+    // The controls remain in reading and tab order. Paint each background from
+    // the heading through the last control, including any wrapped description.
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        if (Theme.HighContrast) { return; }
+        int top = 0;
+        foreach (Control row in Controls)
+        {
+            if (row is Label && row.Padding.Left > 0) { top = row.Top - Inset; }
+            if (row.Margin.Bottom == 0) { continue; }
+            var bounds = Rectangle.FromLTRB(0, top, ClientSize.Width, row.Bottom + Inset);
+            if (bounds.IntersectsWith(e.ClipRectangle))
+            {
+                Artwork.Box(e.Graphics, bounds, Theme.Surface,
+                    Theme.Blend(ForeColor, Theme.Surface, .11f), Gap);
+            }
+        }
     }
 
     protected override void OnClientSizeChanged(EventArgs e)
@@ -1470,33 +1595,72 @@ sealed class ResultList : FlowLayoutPanel
 
     void Fit(Control row)
     {
+        int reserve = VerticalScroll.Visible ? 0 : SystemInformation.VerticalScrollBarWidth;
         row.MaximumSize = new Size(Math.Max(1, ClientSize.Width - Padding.Horizontal -
-            SystemInformation.VerticalScrollBarWidth - row.Margin.Horizontal), 0);
+            reserve - row.Margin.Horizontal), 0);
     }
 
     protected override bool IsInputKey(Keys key) =>
-        key == Keys.Up || key == Keys.Down || base.IsInputKey(key);
+        key == Keys.Up || key == Keys.Down || key == Keys.PageUp || key == Keys.PageDown ||
+        key == Keys.Home || key == Keys.End || base.IsInputKey(key);
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
-        int line = FontHeight * 2, page = ClientSize.Height - line;
+        int line = FontHeight * 2, page = Math.Max(line, ClientSize.Height - line);
         int step = e.KeyCode == Keys.Up ? -line : e.KeyCode == Keys.Down ? line :
             e.KeyCode == Keys.PageUp ? -page : e.KeyCode == Keys.PageDown ? page : 0;
-        AutoScrollPosition = new Point(0, step - AutoScrollPosition.Y);
+        if (step != 0 || e.KeyCode == Keys.Home || e.KeyCode == Keys.End)
+        {
+            int target = e.KeyCode == Keys.Home ? 0 : e.KeyCode == Keys.End ?
+                VerticalScroll.Maximum : step - AutoScrollPosition.Y;
+            AutoScrollPosition = new Point(0, Math.Max(0, target));
+            e.Handled = true;
+        }
         base.OnKeyDown(e);
     }
 }
 
-// The device list: double-buffered against flicker as it refreshes, with a note when
-// it's empty. Dark mode draws its column headings black on black, so they get the list's
-// text color.
+// Keep the native Details view for selection, keyboard navigation and scrolling.
 sealed class DeviceList : ListView
 {
     const string Note = "No devices are connected.";
+    readonly ImageList spacing = new ImageList();
 
     public DeviceList()
     {
         DoubleBuffered = true;
+        HeaderStyle = ColumnHeaderStyle.Nonclickable;
+        SmallImageList = spacing;
+        OwnerDraw = true;
+        DrawItem += (s, e) => e.DrawDefault = true;
+        DrawSubItem += (s, e) => e.DrawDefault = true;
+        DrawColumnHeader += (s, e) =>
+        {
+            if (Theme.HighContrast) { e.DrawDefault = true; return; }
+            using (var fill = new SolidBrush(Theme.Field))
+            {
+                e.Graphics.FillRectangle(fill, e.Bounds);
+            }
+            var area = Rectangle.Inflate(e.Bounds, -Font.Height / 4, 0);
+            TextRenderer.DrawText(e.Graphics, e.Header.Text, Font, area, Theme.Secondary,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+                TextFormatFlags.SingleLine);
+        };
+    }
+
+    protected override void OnFontChanged(EventArgs e)
+    {
+        base.OnFontChanged(e);
+        if (spacing != null)
+        {
+            spacing.ImageSize = new Size(1, Math.Min(256, Font.Height * 3 / 2));
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing) { spacing.Dispose(); }
     }
 
     // LVM_GETHEADER
@@ -1504,46 +1668,31 @@ sealed class DeviceList : ListView
 
     protected override void WndProc(ref Message m)
     {
-        // The reflected LVN_GETEMPTYMARKUP: the text to center in an empty list.
+        // LVN_GETEMPTYMARKUP also supplies the empty message to Windows.
         if (m.Msg == 0x204E && Marshal.ReadInt32(m.LParam, 2 * IntPtr.Size) == -187)
         {
-            // After the NMHDR: EMF_CENTERED, then the text and its terminating 0.
             var text = (Note + "\0").ToCharArray();
             Marshal.WriteInt32(m.LParam, 3 * IntPtr.Size, 1);
             Marshal.Copy(text, 0, m.LParam + 3 * IntPtr.Size + 4, text.Length);
             m.Result = new IntPtr(1);
             return;
         }
-        // WM_NOTIFY with NM_CUSTOMDRAW from the headings: ask to draw each one, then set
-        // its color.
-        if (m.Msg == 0x4E && Theme.Dark && Marshal.ReadIntPtr(m.LParam) == Header &&
-            Marshal.ReadInt32(m.LParam, 2 * IntPtr.Size) == -12)
-        {
-            int stage = Marshal.ReadInt32(m.LParam, 3 * IntPtr.Size);
-            if (stage == 0x10001)
-            {
-                SetTextColor(Marshal.ReadIntPtr(m.LParam, 4 * IntPtr.Size),
-                    ColorTranslator.ToWin32(ForeColor));
-            }
-            m.Result = new IntPtr(stage == 1 ? 0x20 : 0);
-            return;
-        }
         base.WndProc(ref m);
-        // WM_PAINT: dark mode draws the note in a gray too dark to read, so it's drawn
-        // again over it, in the italic message font Windows uses.
-        if (m.Msg == 0xF && Theme.Dark && Items.Count == 0)
+        // WM_PAINT and WM_PRINTCLIENT. The system's empty message is hard to
+        // read in dark mode and uses a smaller font than the table.
+        if ((m.Msg == 0xF || m.Msg == 0x318 || m.Msg == 0x317) && Items.Count == 0)
         {
             var headings = new int[4];
             GetClientRect(Header, headings);
             var area = new Rectangle(0, headings[3], ClientSize.Width,
                 ClientSize.Height - headings[3]);
-            using (var graphics = CreateGraphics())
+            using (var graphics = m.WParam == IntPtr.Zero ? CreateGraphics() :
+                Graphics.FromHdc(m.WParam))
             using (var back = new SolidBrush(BackColor))
-            using (var system = SystemFonts.MessageBoxFont)
-            using (var italic = new Font(system, FontStyle.Italic))
             {
                 graphics.FillRectangle(back, area);
-                TextRenderer.DrawText(graphics, Note, italic, area, Theme.Secondary,
+                TextRenderer.DrawText(graphics, Note, Font, area,
+                    Theme.HighContrast ? ForeColor : Theme.Secondary,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
         }
@@ -1553,8 +1702,6 @@ sealed class DeviceList : ListView
     static extern IntPtr SendMessage(IntPtr window, int message, IntPtr w, IntPtr l);
     [DllImport("user32.dll")]
     static extern bool GetClientRect(IntPtr window, int[] rect);
-    [DllImport("gdi32.dll")]
-    static extern int SetTextColor(IntPtr dc, int color);
 }
 
 // Light or dark, following the app mode in Settings, in Windows 11's colors; high
@@ -1564,9 +1711,18 @@ sealed class DeviceList : ListView
 static class Theme
 {
     static readonly Color Back = Color.FromArgb(32, 32, 32);
-    static readonly Color Field = Color.FromArgb(49, 51, 56);
+    public static Color Page => HighContrast ? SystemColors.Control :
+        Dark ? Color.FromArgb(22, 26, 33) : Color.FromArgb(241, 245, 250);
     public static Color Surface => HighContrast ? SystemColors.Control :
-        Dark ? Color.FromArgb(39, 41, 46) : Color.White;
+        Dark ? Color.FromArgb(33, 39, 49) : Color.White;
+    public static Color Field => HighContrast ? SystemColors.Window :
+        Dark ? Color.FromArgb(44, 51, 63) : Color.FromArgb(250, 252, 255);
+    public static Color Border => HighContrast ? SystemColors.WindowText :
+        Dark ? Color.FromArgb(84, 94, 111) : Color.FromArgb(186, 198, 211);
+    public static Color Ink => HighContrast ? SystemColors.ControlText :
+        Dark ? Color.FromArgb(129, 202, 255) : Color.FromArgb(16, 92, 170);
+    public static Color Disabled => HighContrast ? SystemColors.GrayText :
+        Dark ? Color.FromArgb(174, 185, 200) : Color.FromArgb(94, 108, 126);
     // The icon font for marks, at the size last drawn.
     static Font marks;
 
@@ -1581,7 +1737,7 @@ static class Theme
 
     // Text that explains rather than states.
     public static Color Secondary => HighContrast ? SystemColors.ControlText :
-        Dark ? Color.FromArgb(207, 207, 207) : Color.FromArgb(94, 94, 94);
+        Dark ? Color.FromArgb(192, 203, 219) : Color.FromArgb(73, 91, 113);
 
     // Reads the mode, high contrast and the accent color; true if any of them changed.
     public static bool Read()
@@ -1604,41 +1760,19 @@ static class Theme
     // Windows 11's success, caution, critical and neutral colors. High contrast has one
     // color; the marks' shapes and the words tell the states apart.
     public static Color Signal(Verdict v) => HighContrast ? SystemColors.ControlText :
-        Dark ? Pick(v, 0x6CCB5F, 0xFCE100, 0xFF99A4, 0x9D9D9D) :
-        Pick(v, 0x0F7B0F, 0x9D5D00, 0xC42B1C, 0x8A8A8A);
+        Dark ? Pick(v, 0x59E0BC, 0xFFCC78, 0xFF9A9F, 0xB9C9DE) :
+        Pick(v, 0x08775F, 0x995300, 0xBB283B, 0x52647C);
 
     // The background of a message in that state, or the window's in high contrast.
     public static Color Tint(Verdict v) => HighContrast ? Color.Empty :
-        Dark ? Pick(v, 0x123D34, 0x433519, 0x442726, 0x243448) :
-        Pick(v, 0xD6F4E8, 0xFFF4CE, 0xFDE7E9, 0xDEEBFC);
+        Dark ? Pick(v, 0x153B36, 0x46371E, 0x472B33, 0x203650) :
+        Pick(v, 0xD9F6EC, 0xFFF1D1, 0xFFE8EC, 0xDFEDFF);
 
-    public static void HotspotMark(Graphics graphics, Verdict verdict, Label label)
+    public static void HotspotMark(Graphics graphics, Verdict verdict, PictureBox box)
     {
-        if (verdict == Verdict.Fail || verdict == Verdict.Warn)
-        {
-            Mark(graphics, verdict, label.Font, 0, label.Height);
-            return;
-        }
-        var state = graphics.Save();
-        float unit = label.Padding.Left / 40f;
-        graphics.TranslateTransform(14 * unit, label.Height / 2f + 8 * unit);
-        graphics.ScaleTransform(unit, unit);
-        graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        var color = HighContrast ? SystemColors.ControlText :
-            verdict == Verdict.Pass ? (Dark ? Color.Aquamarine : Color.Teal) : Accent;
-        using (var pen = new Pen(color, 2.5f))
-        {
-            pen.StartCap = pen.EndCap = System.Drawing.Drawing2D.LineCap.Round;
-            for (int radius = 7; radius <= 19; radius += 6)
-            {
-                graphics.DrawArc(pen, -radius, -radius, 2 * radius, 2 * radius, 226, 88);
-            }
-            using (var dot = new SolidBrush(color))
-            {
-                graphics.FillEllipse(dot, -2.5f, -2.5f, 5, 5);
-            }
-        }
-        graphics.Restore(state);
+        Color fill = verdict == Verdict.Skipped ? Ink : Signal(verdict);
+        Color ink = HighContrast ? SystemColors.Control : Dark ? Back : Color.White;
+        Artwork.Beacon(graphics, box.ClientRectangle, fill, ink);
     }
 
     static Color Pick(Verdict v, int pass, int warn, int fail, int other) =>
@@ -1647,7 +1781,7 @@ static class Theme
 
     // Windows 11's status icon at the left of a line of text: a circle, or a triangle
     // for a warning, in the state's color, with a check, !, x, - or ? on it.
-    public static void Mark(Graphics g, Verdict v, Font body, int top, int line)
+    public static void Mark(Graphics g, Verdict v, Font body, int top, int line, int left = 0)
     {
         float size = body.Size * 8 / 7;
         if (marks == null || marks.Size != size)
@@ -1656,7 +1790,7 @@ static class Theme
             // Windows 10 and 11 have these glyphs.
             marks = new Font("Segoe MDL2 Assets", size);
         }
-        var at = new Point(0, top + (line - marks.Height) / 2);
+        var at = new Point(left, top + (line - marks.Height) / 2);
         char shape = (char)(v == Verdict.Warn ? 0xF139 : 0xF136);
         char sign = (char)(v == Verdict.Pass ? 0xF13E : v == Verdict.Warn ? 0xF13B :
             v == Verdict.Fail ? 0xF13D : v == Verdict.Skipped ? 0xF141 : 0xF142);
@@ -1679,19 +1813,31 @@ static class Theme
         button.FlatAppearance.MouseDownBackColor = Blend(Accent, page, 0.8f);
     }
 
-    static Color Blend(Color a, Color b, float t) => Color.FromArgb(
+    public static Color Blend(Color a, Color b, float t) => Color.FromArgb(
         (int)(a.R * t + b.R * (1 - t)), (int)(a.G * t + b.G * (1 - t)),
         (int)(a.B * t + b.B * (1 - t)));
 
     // Colors the control and the controls in it, and styles those Windows has created.
     public static void Apply(Control control)
     {
-        if (control is Form || control is ToolStrip || control is TextBoxBase ||
-            control is ComboBox || control is ListView)
+        if (control is Form || control is ToolStrip)
         {
             control.BackColor = !Dark ? Color.Empty : control is Form ? Back : Field;
-            control.ForeColor = Dark ? Color.White : Color.Empty;
+            control.ForeColor = HighContrast ? Color.Empty : Dark ? Color.White :
+                Color.FromArgb(24, 39, 58);
         }
+        else if (control is TextBoxBase || control is ComboBox || control is ListView)
+        {
+            control.BackColor = HighContrast ? Color.Empty : control is ListView ? Surface : Field;
+            control.ForeColor = HighContrast ? Color.Empty : Dark ? Color.White :
+                Color.FromArgb(24, 39, 58);
+        }
+        else if (control is ActionButton action)
+        {
+            if (action.Primary) { Primary(action); }
+            else { action.FlatStyle = HighContrast ? FlatStyle.System : FlatStyle.Flat; }
+        }
+        if (control is ChoiceBox choice) { choice.Restyle(); }
         if (control is Form && control.IsHandleCreated)
         {
             // DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -1779,6 +1925,7 @@ static class Support
         {
             Directory.CreateDirectory(folder);
             string path = Path.Combine(folder, LogName);
+            if (IsLink(folder) || File.Exists(path) && IsLink(path)) { return; }
             if (File.Exists(path) && new FileInfo(path).Length >= LogLimit)
             {
                 string old = Path.Combine(folder, OldLogName);
@@ -1819,6 +1966,7 @@ static class Support
                 "[network name]");
         }
         text = Regex.Replace(text, @"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b|" +
+            @"\b(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}\b|" +
             @"(?<!-)\b[0-9A-Fa-f]{12}\b", "[MAC address]");
         const string octet = @"(?:25[0-5]|2[0-4]\d|1?\d?\d)";
         text = Regex.Replace(text, @"(?<!version )\b(?:" + octet + @"\.){3}" + octet + @"\b",
@@ -1832,6 +1980,29 @@ static class Support
     // Windows names Wi-Fi and cellular connections after their networks.
     internal static bool Named(SourceInfo s) =>
         s.IanaType == 71 || s.IanaType == 243 || s.IanaType == 244;
+
+    static bool IsLink(string path) =>
+        (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+
+    // Only read ordinary local log files. The app rotates at LogLimit plus
+    // the final line. Keep an oversized, locked or redirected log out of a ZIP.
+    static string ReadLog(string folder, string name)
+    {
+        try
+        {
+            string path = Path.Combine(folder, name);
+            if (!File.Exists(path) || IsLink(folder) || IsLink(path)) { return null; }
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                if (file.Length > LogLimit + 8192) { return null; }
+                using (var reader = new StreamReader(file)) { return reader.ReadToEnd(); }
+            }
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
 
     // A zip of the app and Windows versions, the checks and the log. Seen are the network
     // names read with the checks, which may since have changed.
@@ -1849,6 +2020,7 @@ static class Support
             ap = null;
         }
         // The log and checks name the connection shared.
+        bool complete = !string.IsNullOrEmpty(ap?.Ssid) && !string.IsNullOrEmpty(ap.Passphrase);
         var names = new List<string>(seen) { ap?.Ssid };
         try
         {
@@ -1865,18 +2037,16 @@ static class Support
             {
                 "diagnostics.txt", string.Join(gap, checks.Select(c =>
                     DiagnoseForm.Words[c.Verdict] + ": " + c.Name + Environment.NewLine +
-                    (c.Verdict == Verdict.CantCheck ? "Check unavailable." : c.Text) +
-                    (c.Fix == null ? "" : Environment.NewLine + "Fix offered: " +
+                    (!complete ? "Details omitted because credentials could not be checked." :
+                        c.Verdict == Verdict.CantCheck ? "Check unavailable." : c.Text) +
+                    (!complete || c.Fix == null ? "" : Environment.NewLine + "Fix offered: " +
                     c.FixLabel)))
             }
         };
         foreach (string name in new[] { OldLogName, LogName })
         {
-            string log = Path.Combine(os.LogFolder(), name);
-            if (ap != null && File.Exists(log))
-            {
-                files[name] = File.ReadAllText(log);
-            }
+            string log = complete ? ReadLog(os.LogFolder(), name) : null;
+            if (log != null) { files[name] = log; }
         }
         using (var zip = new ZipArchive(File.Create(path), ZipArchiveMode.Create))
         {
@@ -2639,6 +2809,10 @@ sealed class HotspotController
         // Use the current credentials, even if they changed since Diagnose opened. WPA2
         // isn't allowed on 6 GHz, so it takes any band.
         var ap = os.ReadAccessPoint(null);
+        if (band == "TwoPointFourGigahertz" && ap.Band == band && !security)
+        {
+            return Task.FromResult<string>(null);
+        }
         if (band == "TwoPointFourGigahertz" &&
             (!ap.Bands.Contains(band) || ap.Security != null &&
                 ap.Securities.Length > 0 && !ap.Securities.Contains(ap.Security)))
@@ -2666,7 +2840,15 @@ sealed class HotspotController
             Update();
             return problem;
         }
-        bool restart = os.Tether(null).State == TetherState.On;
+        var before = os.Tether(null).State;
+        if (before != TetherState.On && before != TetherState.Off)
+        {
+            Message = "Wait until Windows reports the hotspot is on or off, then save again.";
+            Update();
+            return Message;
+        }
+        bool restart = before == TetherState.On;
+        bool stopped = false;
         // Shown as turning on or off until the hotspot is back.
         switching = restart;
         Update();
@@ -2695,6 +2877,22 @@ sealed class HotspotController
                     "turn off to apply them. Try again in a moment.";
                 return Message;
             }
+            stopped = restart;
+            if (os.Tether(null).State != TetherState.Off)
+            {
+                return CancelSave("Windows couldn't confirm the hotspot was off. Check its settings before retrying.");
+            }
+            // An optional band or security repair must never restore credentials
+            // replaced through Windows Settings while the radio was stopping.
+            if (restart && current != null)
+            {
+                var latest = os.ReadAccessPoint(null);
+                if (latest.Ssid != current.Ssid || latest.Passphrase != current.Passphrase ||
+                    latest.Security != current.Security || latest.Band != current.Band)
+                {
+                    return CancelSave("The hotspot settings changed during the repair. Review them before turning it back on.");
+                }
+            }
             ap.Ssid = ssid;
             ap.Passphrase = passphrase;
             ap.Band = band;
@@ -2708,12 +2906,17 @@ sealed class HotspotController
                 "Saved the hotspot settings with WPA2 security, because this Wi-Fi adapter " +
                 "doesn't support " + Diagnostics.SecurityName(unsupported) + ".");
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            error = "The hotspot settings weren't changed: " + ex.Message;
+            // A Windows error can contain user input. Never echo it here.
+            error = "Windows couldn't confirm the hotspot settings. Review them and try again.";
             Message = error;
         }
         switching = false;
+        if (error != null && (stopped || !restart && queued && Wanted))
+        {
+            return CancelSave(error + " The hotspot stayed off. Review the settings before turning it back on.");
+        }
         if (!restart || Overruled)
         {
             return error;
@@ -2722,6 +2925,14 @@ sealed class HotspotController
         Wanted = true;
         await Switch();
         return failed ? Message : error;
+
+        string CancelSave(string reason)
+        {
+            // A queued restart must not bring back an old or partially saved password.
+            switching = queued = Wanted = armed = false;
+            Fail(reason);
+            return reason;
+        }
     }
 
     // Returns what went wrong, or null.
@@ -2855,16 +3066,6 @@ sealed class HotspotController
             {
                 return;
             }
-            if (Diagnostics.DataCost(source) != null)
-            {
-                var latest = Pick(Sources(), os.InternetSourceId(), ChosenSource);
-                if (latest == null || !SameCost(latest, source))
-                {
-                    Wanted = false;
-                    Fail("The connection changed while confirming data costs. Turn on again to review it.");
-                    return;
-                }
-            }
             result = await os.Start(source.Id);
             if (result.Status == "Timeout")
             {
@@ -2953,34 +3154,52 @@ sealed class HotspotController
     async Task<bool> Consent(SourceInfo source)
     {
         string cost = Diagnostics.DataCost(source);
-        bool remember = source.NetworkId.Length > 0 && !source.Roaming &&
+        if (cost == null) { return true; }
+        bool identified = Identified(source);
+        bool remember = identified && !source.Roaming &&
             !source.OverDataLimit;
         string key = "metered-ok " + source.NetworkId;
-        if (cost == null || remember && os.ReadSetting(key) != null)
-        {
-            return true;
-        }
-        if (repairConsent != null && repairConsent.NetworkId.Length > 0 &&
-            SameCost(repairConsent, source))
-        {
-            return true;
-        }
-        if (repairing || Ask == null || !await Ask(cost + " Turn on the hotspot anyway?"))
+        bool approved = remember && os.ReadSetting(key) == "yes" ||
+            repairConsent != null && identified && SameCost(repairConsent, source);
+        long requested = intent;
+        bool allowed = approved || !repairing && Ask != null &&
+            await Ask(cost + " Turn on the hotspot anyway?");
+        if (intent != requested || !Wanted) { return false; }
+        if (!allowed)
         {
             Wanted = false;
             Message = "The hotspot stayed off, so it won't use " + source.Label + "'s data.";
             return false;
         }
-        if (remember)
+        // The prompt may have stayed open across a network switch. Don't
+        // persist consent for a stale connection, even if it later returns.
+        var live = Pick(Sources(), os.InternetSourceId(), ChosenSource);
+        if (live == null || !SameCost(live, source))
         {
-            os.WriteSetting(key, "yes");
+            Wanted = false;
+            Fail("The connection changed while confirming data costs. Turn on again to review it.");
+            return false;
+        }
+        if (remember && !approved)
+        {
+            // Consent is still valid for this start when a read-only profile
+            // cannot remember it. Ask again next time.
+            try { os.WriteSetting(key, "yes"); }
+            catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException ||
+                ex is System.Security.SecurityException) { }
         }
         return true;
     }
 
-    // The same connection to the same network, costing the same.
+    static bool Identified(SourceInfo source) =>
+        !string.IsNullOrWhiteSpace(source.NetworkId) &&
+        !(Guid.TryParse(source.NetworkId, out var id) && id == Guid.Empty);
+
+    // A different profile name disproves identity even when Windows couldn't
+    // provide a network GUID. A matching name never grants remembered consent.
     static bool SameCost(SourceInfo a, SourceInfo b) => a.Id == b.Id &&
-        a.NetworkId == b.NetworkId && a.Cost == b.Cost && a.Cellular == b.Cellular &&
+        a.NetworkId == b.NetworkId && (Identified(a) || a.Name == b.Name) &&
+        a.Cost == b.Cost && a.Cellular == b.Cellular &&
         a.Roaming == b.Roaming && a.OverDataLimit == b.OverDataLimit;
 
     // Returns whether the hotspot is off.
@@ -3150,7 +3369,8 @@ static class Admin
         return op.Length == 2 && (op[0] == "driver-restart" ? op[1] == "ipnat" :
             op[0] == "service" ? DefaultStart.ContainsKey(op[1]) :
             new[] { "adapter-power", "device-restart", "device-enable" }.Contains(op[0]) &&
-            op[1].Length > 0 && op[1] == os.WifiAdapter().InstanceId);
+            op[1].Length > 0 && op[1].Length < 512 && !op[1].EndsWith("\\", StringComparison.Ordinal) &&
+            !op[1].Any(ch => ch == '"' || char.IsControl(ch)) && op[1] == os.WifiAdapter().InstanceId);
     }
 
     static void Apply(IWindows os, string[] op)
@@ -4788,7 +5008,8 @@ sealed class WindowsPlatform : IWindows
     {
         using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(SettingsKey))
         {
-            return key?.GetValue(name) as string;
+            return key?.GetValue(name, null, Microsoft.Win32.RegistryValueOptions.DoNotExpandEnvironmentNames)
+                as string;
         }
     }
 

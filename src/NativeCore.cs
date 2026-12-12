@@ -63,6 +63,20 @@ static class NativeCore
         public uint Problem;
     }
 
+    // Do not resolve a drive-relative path against a launcher's working directory.
+    // The OS supplies a full local path for both caches.
+    internal static bool LocalRoot(string root) => root != null && root.Length >= 3 &&
+        (root[0] >= 'A' && root[0] <= 'Z' || root[0] >= 'a' && root[0] <= 'z') &&
+        root[1] == ':' && root[2] == '\\';
+
+    static void CheckCacheEntry(string path)
+    {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new IOException("The native cache contains a redirected file or folder.");
+        }
+    }
+
     static IntPtr Load()
     {
         string architecture = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
@@ -85,12 +99,17 @@ static class NativeCore
         var baseFolder = new WindowsPlatform().IsAdmin() ? Environment.SpecialFolder.ProgramFiles :
             Environment.SpecialFolder.LocalApplicationData;
         string root = Environment.GetFolderPath(baseFolder);
-        if (string.IsNullOrWhiteSpace(root) || !Path.IsPathRooted(root))
+        if (!LocalRoot(root))
         {
             throw new IOException("Windows could not locate the native library cache.");
         }
-        string folder = Path.Combine(root, "OneClickHotspot", "native", digest);
-        Directory.CreateDirectory(folder);
+        string folder = root;
+        foreach (string part in new[] { "OneClickHotspot", "native", digest })
+        {
+            folder = Path.Combine(folder, part);
+            Directory.CreateDirectory(folder);
+            CheckCacheEntry(folder);
+        }
         string path = Path.Combine(folder, "hotspot_core.dll");
         // A damaged or replaced copy is written again, once.
         for (int attempt = 1; ; attempt++)
@@ -113,6 +132,7 @@ static class NativeCore
                 }
                 finally { if (File.Exists(temporary)) { File.Delete(temporary); } }
             }
+            CheckCacheEntry(path);
             // Hold a read lock while checking and loading so the bytes cannot change in between.
             using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (var sha = new SHA256Cng())

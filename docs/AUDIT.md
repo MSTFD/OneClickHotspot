@@ -1,5 +1,25 @@
 # Freeware implementation notes
 
+## Version 1.3.0 review
+
+Tests with synthetic credentials reproduced several ways an old or canceled
+decision could affect a later operation. A metered connection now requires an
+explicit saved approval and an identified network. Canceling a prompt or changing
+profiles during it discards the pending approval. A failed settings verification
+after shutdown leaves the hotspot off. A band repair also checks for changes
+made in Windows during the stop.
+
+Support exports omit logs and detailed results when the current credentials
+cannot be read. The log reader skips oversized and redirected files. Redaction
+also covers dotted MAC addresses. The repair helper rejects control characters
+and quotes in device identifiers. The loader checks the local cache root and
+rejects redirected cache entries before loading a hash-verified DLL.
+
+Release actions are pinned to the commits used for the 1.2.1 build. Signing
+remains optional and the release is unsigned. Testing does not certify that all
+security defects are absent. No live adapter reset, elevated repair or PC restart
+was needed for this review.
+
 ## Version 1.2.1 phone visibility and address diagnostics
 
 On a Realtek 8851BE, Windows reported an active hotspot on Auto while the phone

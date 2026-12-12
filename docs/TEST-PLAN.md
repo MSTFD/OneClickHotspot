@@ -2,6 +2,12 @@
 
 ## Automated
 
+`tests/HardeningTests.cs` covers canceled and stale data approvals, unconfirmed
+password changes, changing credentials during a repair, invalid device IDs,
+native cache paths, address redaction and incomplete or oversized export inputs.
+The UI tests also verify password hiding on focus loss and the safe default
+button for the driver-repair confirmation.
+
 Run with `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test`.
 It builds the Rust core for x86, x64 and ARM64, runs nine Rust tests on x64, then
 runs the xUnit suite (net48, including the gated hardware/measurement checks).

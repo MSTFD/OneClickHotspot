@@ -74,6 +74,8 @@ public class LayoutTests
             var handle = control.Handle;
         }
         Theme.Apply(form);
+        // Let deferred native list column sizing finish before capturing the result.
+        Application.DoEvents();
         using (var bitmap = new Bitmap(form.ClientSize.Width, form.ClientSize.Height))
         {
             using (var graphics = Graphics.FromImage(bitmap))
@@ -97,8 +99,9 @@ public class LayoutTests
                 for (int j = i + 1; j < children.Length; j++)
                 {
                     Assert.False(children[i].Bounds.IntersectsWith(children[j].Bounds),
-                        "Overlapping " + children[i].GetType().Name + " / " +
-                        children[j].GetType().Name + " in " + parent.GetType().Name);
+                        "Overlapping " + children[i].GetType().Name + children[i].Bounds +
+                        " / " + children[j].GetType().Name + children[j].Bounds +
+                        " in " + parent.GetType().Name);
                 }
             }
         }
@@ -120,7 +123,16 @@ public class LayoutTests
             graphics.IntersectClip(bounds);
             if (control.Controls.Count > 0)
             {
-                using (var brush = new SolidBrush(control.BackColor))
+                if (control is Card || control is EditFrame || control is ResultList)
+                {
+                    // Include the parent's own painted borders and row backgrounds.
+                    using (var image = new Bitmap(control.Width, control.Height))
+                    {
+                        control.DrawToBitmap(image, new Rectangle(Point.Empty, image.Size));
+                        graphics.DrawImageUnscaled(image, position);
+                    }
+                }
+                else using (var brush = new SolidBrush(control.BackColor))
                 {
                     graphics.FillRectangle(brush, bounds);
                 }
@@ -186,6 +198,11 @@ public class LayoutTests
                 button.PerformClick();
                 Assert.False(box.UseSystemPasswordChar);
                 Assert.Equal("Hide", button.Text);
+                typeof(Form).GetMethod("OnDeactivate", BindingFlags.NonPublic |
+                    BindingFlags.Instance).Invoke(form, new object[] { EventArgs.Empty });
+                Assert.True(box.UseSystemPasswordChar);
+                Assert.Equal("Show password", button.AccessibleName);
+                button.PerformClick();
                 button.PerformClick();
                 Assert.True(box.UseSystemPasswordChar);
                 button.PerformClick();
@@ -451,9 +468,21 @@ public class LayoutTests
             {
                 Scale(form, scale);
                 Call(form, "Restyle");
-                typeof(HotspotForm).GetMethod("ReadNetwork", BindingFlags.NonPublic |
-                    BindingFlags.Instance).Invoke(form, null);
+                Pump((Task)Call(form, "ReadNetwork"));
+                Pump((Task)Call(form, "ReadConnections"));
+                Call(form, "ReadStartup");
+                Pump(Field<HotspotController>(form, "hotspot").Poll());
                 Verify(form, "main-default-" + (int)(scale * 100));
+                if (scale == 1)
+                {
+                    try
+                    {
+                        SetTheme(false, false);
+                        Call(form, "Restyle");
+                        Verify(form, "main-light-100");
+                    }
+                    finally { Theme.Read(); Call(form, "Restyle"); }
+                }
                 // Windows shrinks a window taller than the screen, as on 1024x768 CI runners.
                 if (form.Height < Screen.PrimaryScreen.WorkingArea.Height)
                 {
@@ -528,6 +557,8 @@ public class LayoutTests
                     Scale(dialog, scale);
                     Verify(dialog, "diagnose-confirm-" + (int)(scale * 100));
                     Assert.False(restart.Checked);
+                    Assert.Same(dialog.CancelButton, dialog.AcceptButton);
+                    Assert.Same(dialog.CancelButton, dialog.ActiveControl);
                     Assert.True(restart.Parent.ClientRectangle.Contains(restart.Bounds));
                     Assert.True(All(dialog).OfType<TextBox>().Single().Height > 0);
                 }

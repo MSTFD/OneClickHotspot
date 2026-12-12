@@ -19,13 +19,17 @@ refresh Wi-Fi on your phone. The app keeps your name, password and security mode
 This option appears when the adapter supports 2.4 GHz and the hotspot is set to
 another band or Auto. You can also select 2.4 GHz in the main window and save.
 
-Both windows can be resized. Settings and the QR code stack on narrow windows;
-short windows scroll, and long messages wrap instead of being cut off. A tinted
-banner with a status icon shows whether the hotspot is on, and Diagnose marks each
-check with an icon. The app follows Windows' light or dark mode, accent color and
-high-contrast themes.
+The status bar keeps **Diagnose** and the power button together. Network settings,
+the QR code, sign-in options and connected devices have separate sections. Both
+windows resize and scroll, and the controls stack on narrow screens. The app
+follows Windows' light, dark and high-contrast settings.
 
-Version 1.2.1 uses an embedded Rust core for adapter/service queries, neighbor lookup,
+The password hides again when the window loses focus. Treat the QR code like a
+password. It lets anyone who scans it join the network. If Windows can't verify
+a settings change after stopping the hotspot, review the settings and turn it
+back on manually. This prevents an automatic restart with an old password.
+
+Version 1.3.0 uses an embedded Rust core for adapter/service queries, neighbor lookup,
 Wi-Fi band detection, DNS probes, network validation, source selection and QR pixels.
 The WinForms interface and Windows hotspot control remain in C#. Diagnostics,
 routine health reads and reads of the saved network and connections run on a worker;
@@ -43,7 +47,8 @@ timeout.
 
 One change runs at a time. While the hotspot turns on or off, saves settings or
 repairs, other changes ask you to wait; Turn on and Turn off still count, and the last
-one decides. While the hotspot is on, the app checks which connection to share when
+one decides unless a settings change cannot be verified. While the hotspot is on,
+the app checks which connection to share when
 the network changes and every 30 seconds, and restarts the hotspot on a new one. Out
 of sight, in the tray or minimized, a hotspot with nothing changing is read every 15
 seconds instead of every 3; a network change, a drop, a start or a wake brings back
@@ -63,8 +68,9 @@ sharing driver stays stuck, you can choose to restart the PC. See
 
 Requires Windows 10/11 with .NET Framework 4.8 and a compatible Wi-Fi adapter. The
 EXE carries x86, x64 and ARM64 builds of its native core; the ARM64 build is compiled
-but untested on real ARM64 hardware. The release is the unsigned EXE plus
-`THIRD-PARTY-NOTICES.txt`; Windows may display its usual downloaded-app warning.
+but untested on real ARM64 hardware. Each release includes the unsigned EXE,
+`LICENSE`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS.txt`. Windows may display
+its usual downloaded-app warning.
 Updates are manual: exit the app and replace the EXE at the same path.
 
 ## Local data and removal
@@ -113,7 +119,7 @@ GitHub release.
 
 ## Code signing policy
 
-Version 1.2.1 is unsigned. The workflow supports optional signing through
+Version 1.3.0 is unsigned. The workflow supports optional signing through
 [SignPath.io](https://about.signpath.io) and [SignPath Foundation](https://signpath.org)
 when the project has been approved and configured.
 

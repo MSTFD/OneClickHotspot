@@ -10,7 +10,9 @@ static class UiLayout
     // opened again don't each make fonts.
     public static readonly Font Body = Typeface(10.5f, false);
     public static readonly Font Strong = Typeface(10.5f, true);
-    public static readonly Font Subtitle = Typeface(15, true);
+    public static readonly Font Title = Typeface(17, true);
+    public static readonly Font Subtitle = Typeface(12, true);
+    public static readonly Font Caption = Typeface(9.75f, false);
 
     // Segoe UI Variable, or Segoe UI on Windows 10, which hasn't got it.
     public static Font Typeface(float size, bool semibold)
@@ -24,19 +26,27 @@ static class UiLayout
         return new Font(semibold ? "Segoe UI Semibold" : "Segoe UI", size);
     }
 
-    public static TableLayoutPanel Column()
+    public static TableLayoutPanel Column(bool card = false)
     {
-        var table = new TableLayoutPanel
-        {
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Dock = DockStyle.Top,
-            ColumnCount = 1,
-            Margin = Padding.Empty,
-            GrowStyle = TableLayoutPanelGrowStyle.AddRows
-        };
+        TableLayoutPanel table = card ? new Card() : new TableLayoutPanel();
+        table.AutoSize = true;
+        table.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        table.Dock = DockStyle.Top;
+        table.ColumnCount = 1;
+        table.Margin = Padding.Empty;
+        table.GrowStyle = TableLayoutPanelGrowStyle.AddRows;
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         return table;
+    }
+
+    public static Label Heading(string text, string icon)
+    {
+        var label = new Label { Font = Subtitle, Padding = new Padding(28, 0, 0, 0) };
+        Text(label, text);
+        label.Margin = new Padding(0, 0, 0, 10);
+        label.Paint += (s, e) => Artwork.Glyph(e.Graphics, icon, Theme.Ink,
+            new Rectangle(0, 0, label.Padding.Left * 3 / 4, label.Height));
+        return label;
     }
 
     public static void Text(Label label, string text)
@@ -53,12 +63,22 @@ static class UiLayout
         var label = new Label();
         Text(label, caption);
         label.Font = Strong;
-        label.Margin = new Padding(0, 0, 0, 4);
-        input.Dock = DockStyle.Top;
-        // Sized as Windows draws it: a combo box is taller than its default size.
-        input.AutoSize = true;
-        input.Margin = new Padding(0, 0, 0, 8);
+        label.Margin = new Padding(0, 0, 0, 3);
         input.AccessibleName = caption.Replace("&", "");
+        input.Margin = Padding.Empty;
+        input.AutoSize = true;
+        if (input is TextBox edit)
+        {
+            // Keep the native edit (including its caret, IME, selection and password
+            // support). The surrounding panel provides the inset and focus outline.
+            edit.BorderStyle = BorderStyle.None;
+            edit.Dock = DockStyle.Top;
+            var frame = new EditFrame();
+            frame.Controls.Add(edit);
+            input = frame;
+        }
+        input.Dock = DockStyle.Top;
+        input.Margin = new Padding(0, 0, 0, 6);
         field.Controls.Add(label);
         field.Controls.Add(input);
         return field;
@@ -70,10 +90,10 @@ static class UiLayout
         button.AutoSize = true;
         button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         button.MinimumSize = new Size(width, 32);
-        button.Padding = new Padding(12, 4, 12, 4);
+        button.Padding = new Padding(10, 1, 10, 1);
         button.Margin = Padding.Empty;
         button.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-        button.FlatStyle = FlatStyle.System;
+        button.FlatStyle = button is ActionButton ? FlatStyle.Flat : FlatStyle.System;
     }
 
     public static void FitToScreen(Form form)
