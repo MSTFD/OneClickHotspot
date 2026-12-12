@@ -426,9 +426,18 @@ public class LayoutTests
         {
             var os = new FakeWindows { PowerSavingOn = true };
             // A fix that asks for permission, with the UAC shield.
-            os.Services["icssvc"].StartMode = "disabled";
+            os.Services["ipnat"].ExitCode = 31;
             using (var form = new DiagnoseForm(os, new HotspotController(os, new FakeClock())))
             {
+                using (var dialog = form.RepairDialog("Restart the internet sharing driver." +
+                    Environment.NewLine + "Devices may disconnect briefly.", out var restart))
+                {
+                    Scale(dialog, scale);
+                    Verify(dialog, "diagnose-confirm-" + (int)(scale * 100));
+                    Assert.False(restart.Checked);
+                    Assert.True(restart.Parent.ClientRectangle.Contains(restart.Bounds));
+                    Assert.True(All(dialog).OfType<TextBox>().Single().Height > 0);
+                }
                 Scale(form, scale);
                 form.Run("The fix didn't work. Windows refused the change; check the " +
                     "explanation below and try again after resolving the problem.").GetAwaiter().GetResult();
@@ -442,6 +451,11 @@ public class LayoutTests
                         .Where(c => c.Font.Name.EndsWith("Semibold")),
                         c => Assert.Equal(results.Font.Size, c.Font.Size));
                     var actions = All(form).OfType<FlowLayoutPanel>().Single(c => c != results);
+                    var fixAll = Field<Button>(form, "fixAll");
+                    Assert.Equal("&Fix all", fixAll.Text);
+                    Assert.True(fixAll.Enabled && fixAll.TabStop);
+                    Assert.Contains(fixAll, actions.Controls.Cast<Control>());
+                    Assert.Equal(width == 480, fixAll.Top > actions.Controls[0].Top);
                     foreach (Control button in actions.Controls)
                     {
                         Assert.True(actions.ClientRectangle.Contains(button.Bounds),
@@ -462,7 +476,21 @@ public class LayoutTests
                     // BCM_GETTEXTMARGIN
                     SendMessage(shield.Handle, 0x1605, IntPtr.Zero, margin);
                     Assert.True(margin[0] >= 8, "The UAC shield touches the text.");
+                    SendMessage(fixAll.Handle, 0x1605, IntPtr.Zero, margin);
+                    Assert.True(margin[0] >= 8, "The UAC shield touches Fix all.");
                 }
+                try
+                {
+                    form.ClientSize = new Size((int)(480 * scale), (int)(460 * scale));
+                    foreach (bool dark in new[] { false, true })
+                    {
+                        SetTheme(dark, false);
+                        form.Restyle();
+                        Verify(form, "diagnose-" + (dark ? "dark-" : "light-") +
+                            (int)(scale * 100));
+                    }
+                }
+                finally { Theme.Read(); }
             }
         });
     }

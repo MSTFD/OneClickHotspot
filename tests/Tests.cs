@@ -57,7 +57,8 @@ sealed class FakeWindows : IWindows
     public string Gateway = "192.168.137.1";
     public List<string> FirewallList = new List<string>();
     public bool Dns = true, Admin = false;
-    public bool AdminFails, StartupFails;
+    public bool AdminFails, StartupFails, ExecuteAdmin, DriverStuck;
+    public string RefuseStart;
     // Null: the user declined the UAC prompt.
     public int? ElevateResult = 0;
     public Dictionary<string, string> Settings = new Dictionary<string, string>();
@@ -263,7 +264,7 @@ sealed class FakeWindows : IWindows
     public Task<int?> Elevate(IList<string> ops)
     {
         Calls.Add("elevate " + string.Join("; ", ops));
-        return Task.FromResult(ElevateResult);
+        return Task.FromResult(ExecuteAdmin ? global::Admin.Execute(this, ops) : ElevateResult);
     }
 
     void Privileged(string call)
@@ -281,9 +282,19 @@ sealed class FakeWindows : IWindows
         Services[name].StartMode = mode;
     }
 
+    public void StopService(string name)
+    {
+        Privileged("stop-service " + name);
+        Services[name].Running = false;
+        if (name == "icssvc") { TetherNow.State = TetherState.Off; }
+    }
+
     public void StartService(string name)
     {
         Privileged("start-service " + name);
+        if (name == RefuseStart) { throw new InvalidOperationException("Start failed."); }
+        if (name == "ipnat" && DriverStuck) { return; }
+        Services[name].ExitCode = 0;
         Services[name].Running = true;
     }
 
@@ -296,6 +307,7 @@ sealed class FakeWindows : IWindows
     public void RestartDevice(string instanceId)
     {
         Privileged("restart-device");
+        Adapter.Problem = 0;
     }
 
     public void EnableDevice(string instanceId)
@@ -984,6 +996,32 @@ public class AdminTests
     }
 
     [Fact]
+    public void TheDriverOperationHasNoOtherTargetsOrArbitraryServiceStops()
+    {
+        var ops = new[] { "driver-restart Spooler", "driver-restart wlansvc",
+            "driver-restart icssvc", "driver-restart SharedAccess", "driver-restart ipnat x",
+            "driver-restart ipnat\0", "service ipnat", "service-stop icssvc",
+            "service-stop ipnat", "service-stop SharedAccess", "device-restart " };
+        Assert.Equal((1 << ops.Length) - 1, Admin.Execute(os, ops));
+        Assert.Empty(os.Calls);
+    }
+
+    [Theory]
+    [InlineData(null, 0)]
+    [InlineData("ipnat", 1)]
+    [InlineData("SharedAccess", 1)]
+    public void DriverRestartAlwaysTriesToRestoreBothSharingServices(string fail, int result)
+    {
+        os.RefuseStart = fail;
+        Assert.Equal(result, Admin.Execute(os, new[] { "driver-restart ipnat" }));
+        Assert.Equal(new[]
+        {
+            "stop-service icssvc", "stop-service SharedAccess", "stop-service ipnat",
+            "start-service ipnat", "start-service SharedAccess", "start-service icssvc"
+        }, os.Calls);
+    }
+
+    [Fact]
     public void AChangeWindowsRefusedIsReported()
     {
         os.Services["icssvc"].StartMode = "disabled";
@@ -1088,13 +1126,14 @@ public class DiagnosticsTests
     }
 
     [Fact]
-    public async Task AMissingAdapterGetsStepsOnly()
+    public async Task AMissingAdapterOpensDeviceManager()
     {
         os.Adapter = new AdapterInfo();
         var check = await Find("Wi-Fi adapter");
         Assert.Equal(Verdict.Fail, check.Verdict);
         Assert.Contains("can't find a Wi-Fi adapter", check.Text);
-        Assert.Null(check.Fix);
+        await check.Fix();
+        Assert.EndsWith("devmgmt.msc", Assert.Single(os.Calls));
     }
 
     [Theory]
@@ -1171,16 +1210,54 @@ public class DiagnosticsTests
     }
 
     [Fact]
-    public async Task AStuckNatDriverOffersARestart()
+    public async Task AStuckNatDriverIsRestartedAndTestedBeforeOfferingAReboot()
     {
+        os.ExecuteAdmin = true;
         os.Services["ipnat"].ExitCode = 31;
         var check = await Find("Internet sharing driver");
         Assert.Equal(Verdict.Fail, check.Verdict);
-        Assert.Contains("until the PC restarts", check.Text);
-        Assert.False(check.FixNeedsAdmin);
-        Assert.StartsWith("Restart the PC now?", check.Confirm);
-        await check.Fix();
-        Assert.Equal(new[] { "restart-pc" }, os.Calls);
+        Assert.Contains("Fast Startup", check.Text);
+        Assert.True(check.FixNeedsAdmin);
+        Assert.Contains("disconnect", check.Confirm);
+        Assert.Equal("Restart the internet sharing driver", check.FixLabel);
+        Assert.Null(await check.Fix());
+        Assert.Equal("elevate driver-restart ipnat", os.Calls.First());
+        Assert.Equal(new[] { "start {eth}", "stop" }, os.Calls.Skip(7));
+        Assert.Equal(TetherState.Off, os.TetherNow.State);
+        Assert.False(check.NeedsRestart);
+    }
+
+    [Theory]
+    [InlineData(true, 31, "Success")]
+    [InlineData(false, 31, "Success")]
+    [InlineData(false, 0, "Success")]
+    [InlineData(true, 0, "Unknown")]
+    [InlineData(true, 0, "AlreadyOn")]
+    public async Task AHelperExitOfZeroDoesNotProveStartup(bool running, int code, string start)
+    {
+        var driver = os.Services["ipnat"];
+        driver.ExitCode = 31;
+        var check = await Find("Internet sharing driver");
+        driver.Running = running;
+        driver.ExitCode = code;
+        os.StartStatus = start;
+        string error = await check.Fix();
+        Assert.Contains("A PC restart is needed", error);
+        Assert.Contains("Fast Startup", error);
+        Assert.True(check.NeedsRestart);
+        Assert.DoesNotContain("restart-pc", os.Calls);
+    }
+
+    [Fact]
+    public async Task TestingTheDriverRestoresAnActiveHotspot()
+    {
+        os.ExecuteAdmin = true;
+        os.TetherNow.State = TetherState.On;
+        os.Services["ipnat"].ExitCode = 31;
+        var check = await Find("Internet sharing driver");
+        Assert.Null(await check.Fix());
+        Assert.Equal("start {eth}", os.Calls.Last());
+        Assert.Equal(TetherState.On, os.TetherNow.State);
     }
 
     [Fact]
@@ -1192,6 +1269,8 @@ public class DiagnosticsTests
         var internet = checks.Single(c => c.Mode == 4);
         Assert.Equal(Verdict.Fail, internet.Verdict);
         Assert.Contains("isn't connected to the internet", internet.Text);
+        await internet.Fix();
+        Assert.Equal("open ms-settings:network-status", Assert.Single(os.Calls));
         Assert.Equal(Verdict.Skipped, checks.Single(c => c.Mode == 5).Verdict);
         Assert.Equal(Verdict.Skipped, checks.Single(c => c.Mode == 14).Verdict);
     }
@@ -1218,7 +1297,8 @@ public class DiagnosticsTests
         Assert.Equal(Verdict.Warn, check.Verdict);
         Assert.Contains(text, check.Text);
         Assert.Contains("disconnect the VPN", check.Text);
-        Assert.Null(check.Fix);
+        await check.Fix();
+        Assert.Equal("open ms-settings:network-vpn", Assert.Single(os.Calls));
     }
 
     [Fact]
@@ -1328,7 +1408,8 @@ public class DiagnosticsTests
         var check = await Find("Network name and password");
         Assert.Equal(Verdict.Fail, check.Verdict);
         Assert.Contains("8 to 63 characters", check.Text);
-        Assert.Null(check.Fix);
+        await check.Fix();
+        Assert.Equal("open ms-settings:network-mobilehotspot", Assert.Single(os.Calls));
     }
 
     [Fact]
@@ -1353,20 +1434,25 @@ public class DiagnosticsTests
     }
 
     [Theory]
-    [InlineData(0, null, "Enabled", "device management")]
-    [InlineData(null, 0, "Enabled", "Group Policy")]
-    [InlineData(null, null, "DisabledByGroupPolicy", "Group Policy")]
-    [InlineData(null, null, "DisabledByOperator", "carrier")]
-    [InlineData(null, null, "DisabledBySku", "edition of Windows")]
+    [InlineData(0, null, "Enabled", "device management", "workplace")]
+    [InlineData(null, 0, "Enabled", "Group Policy", "workplace")]
+    [InlineData(null, null, "DisabledByGroupPolicy", "Group Policy", "workplace")]
+    [InlineData(null, null, "DisabledByOperator", "carrier", "network-cellular")]
+    [InlineData(null, null, "DisabledByRequiredAppNotInstalled", "app", "network-cellular")]
+    [InlineData(null, null, "DisabledBySku", "edition of Windows", "about")]
+    [InlineData(null, null, "DisabledByHardwareLimitation", "driver",
+        "windowsupdate-optionalupdates")]
+    [InlineData(null, null, "OtherRestriction", "Try another network", "network-status")]
     public async Task BlockedSharingIsExplainedWithoutAWorkaround(int? mdm, int? policy,
-        string capability, string text)
+        string capability, string text, string page)
     {
         os.Policy = new PolicyInfo { MdmInternetSharing = mdm, ShowSharedAccessUi = policy };
         os.SourceList[0].Capability = capability;
         var check = await Find("Sharing allowed");
         Assert.Equal(Verdict.Fail, check.Verdict);
         Assert.Contains(text, check.Text);
-        Assert.Null(check.Fix);
+        await check.Fix();
+        Assert.Equal("open ms-settings:" + page, Assert.Single(os.Calls));
     }
 
     [Theory]
@@ -1380,7 +1466,9 @@ public class DiagnosticsTests
         os.SourceList[0].Addresses = new[] { address };
         var check = await Find("Address range");
         Assert.Equal(clash ? Verdict.Fail : Verdict.Pass, check.Verdict);
-        Assert.Null(check.Fix);
+        if (!clash) { Assert.Null(check.Fix); return; }
+        await check.Fix();
+        Assert.Equal("open ms-settings:network-status", Assert.Single(os.Calls));
     }
 
     [Fact]
@@ -1392,6 +1480,8 @@ public class DiagnosticsTests
         var check = await Find("Addresses and name lookups");
         Assert.Equal(Verdict.Fail, check.Verdict);
         Assert.Contains("(found: Contoso Firewall)", check.Text);
+        await check.Fix();
+        Assert.Equal("open windowsdefender://network/", Assert.Single(os.Calls));
     }
 
     [Fact]
@@ -1402,6 +1492,8 @@ public class DiagnosticsTests
         var check = await Find("Addresses and name lookups");
         Assert.Equal(Verdict.Warn, check.Verdict);
         Assert.Contains("allow DHCP", check.Text);
+        await check.Fix();
+        Assert.Equal("open windowsdefender://network/", Assert.Single(os.Calls));
     }
 
     [Fact]
@@ -1419,6 +1511,8 @@ public class DiagnosticsTests
         var check = await Find("Connected devices");
         Assert.Equal(Verdict.Warn, check.Verdict);
         Assert.Contains("8 of 8 devices", check.Text);
+        await check.Fix();
+        Assert.Equal("open ms-settings:network-mobilehotspot", Assert.Single(os.Calls));
     }
 
     [Theory]
@@ -1433,6 +1527,9 @@ public class DiagnosticsTests
         var check = await Find("Data costs");
         Assert.Equal(Verdict.Warn, check.Verdict);
         Assert.Contains(text, check.Text);
+        await check.Fix();
+        Assert.Equal("open ms-settings:network-" + (cellular ? "cellular" : "status"),
+            Assert.Single(os.Calls));
     }
 
     [Fact]
@@ -1448,7 +1545,23 @@ public class DiagnosticsTests
     public async Task TheSettingsPageNeedsTheAdapterAndServices()
     {
         os.Services["icssvc"].StartMode = "disabled";
-        Assert.Equal(Verdict.Fail, (await Find("Mobile hotspot settings page")).Verdict);
+        var check = await Find("Mobile hotspot settings page");
+        Assert.Equal(Verdict.Fail, check.Verdict);
+        await check.Fix();
+        Assert.Equal("open ms-settings:network-mobilehotspot", Assert.Single(os.Calls));
+    }
+
+    [Fact]
+    public async Task MissingRadioAndServicesHaveActionsAndNeverTryToStartAbsentServices()
+    {
+        os.Radio.Present = false;
+        os.Services.Clear();
+        var problems = (await Diagnostics.Run(os, hotspot)).Where(c => c.Problem).ToList();
+        Assert.Equal(6, problems.Count);
+        foreach (var check in problems) { await check.Fix(); }
+        Assert.EndsWith("devmgmt.msc", os.Calls.First());
+        Assert.Equal(4, os.Calls.Count(c => c == "open ms-settings:recovery"));
+        Assert.Equal("open ms-settings:network-mobilehotspot", os.Calls.Last());
     }
 
     [Fact]
@@ -1569,6 +1682,275 @@ public class DiagnoseFormTests
 
     static string Summary(Form form) => form.Controls.OfType<TableLayoutPanel>().Single()
         .Controls.OfType<Label>().Single().Text;
+
+    static Button FixAll(Form form) => form.Controls.OfType<TableLayoutPanel>().Single()
+        .Controls.OfType<FlowLayoutPanel>().SelectMany(p => p.Controls.OfType<Button>())
+        .Single(b => b.Text == "&Fix all");
+
+    [Fact]
+    public async Task FixAllIgnoresUncertainChecksAndIsDisabledWithoutProblems()
+    {
+        os.PowerManagement = "unknown";
+        os.Radio.Allowed = false;
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            Assert.False(FixAll(form).Enabled);
+            await form.Fix();
+            Assert.Empty(os.Calls);
+        }
+    }
+
+    [Fact]
+    public async Task OneSummaryCanCancelEveryChangeBeforeElevation()
+    {
+        os.PowerManagement = "allowed";
+        os.Ap.Band = "SixGigahertz";
+        os.Startup = false;
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            int prompts = 0;
+            form.Confirm = (text, driver) =>
+            {
+                prompts++;
+                Assert.False(driver);
+                Assert.Contains("Stop Windows turning it off", text);
+                Assert.Contains("Use any band", text);
+                Assert.Contains("Start at sign-in", text);
+                Assert.Contains("disconnect", text);
+                return DialogResult.Cancel;
+            };
+            await form.Fix();
+            Assert.Equal(1, prompts);
+            Assert.Empty(os.Calls);
+            Assert.True(FixAll(form).Enabled);
+        }
+    }
+
+    [Fact]
+    public async Task FixAllOrdersAndBatchesOperationsAndRechecksEveryResult()
+    {
+        os.ExecuteAdmin = true;
+        os.Adapter.Problem = 43;
+        os.PowerManagement = "allowed";
+        os.Radio.On = false;
+        foreach (string name in new[] { "SharedAccess", "wlansvc", "icssvc" })
+        {
+            os.Services[name].StartMode = "disabled";
+        }
+        os.Services["ipnat"].ExitCode = 31;
+        os.Ap.Band = "SixGigahertz";
+        os.Ap.Security = "Wpa3";
+        os.PowerSavingOn = true;
+        os.Startup = false;
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            int prompts = 0;
+            form.Confirm = (text, driver) =>
+            {
+                prompts++;
+                Assert.True(driver);
+                Assert.Contains("Restart the internet sharing driver", text);
+                Assert.Contains("Use WPA2", text);
+                Assert.Contains("Open the page", text);
+                return DialogResult.Yes;
+            };
+            var gate = os.StartGate = new TaskCompletionSource<bool>();
+            var run = form.Fix();
+            Assert.False(FixAll(form).Enabled);
+            Assert.Contains("testing hotspot startup", Summary(form));
+            await form.Fix();
+            await hotspot.Poll();
+            gate.SetResult(true);
+            await run;
+            string id = os.Adapter.InstanceId;
+            Assert.Equal(1, prompts);
+            Assert.Equal("elevate adapter-power " + id + "; device-restart " + id +
+                "; service wlansvc; service SharedAccess; service icssvc; driver-restart ipnat",
+                Assert.Single(os.Calls, c => c.StartsWith("elevate ")));
+            Assert.Single(os.Calls, c => c == "restart-device");
+            Assert.True(os.Calls.IndexOf("start-service ipnat") < os.Calls.IndexOf("radio on"));
+            Assert.True(os.Calls.IndexOf("radio on") < os.Calls.IndexOf("power-saving False"));
+            Assert.Single(os.Calls, c => c.StartsWith("write-ap "));
+            Assert.Equal("Auto", os.Ap.Band);
+            Assert.Equal("Wpa2", os.Ap.Security);
+            Assert.Equal(new[] { "startup True", "start {eth}", "stop",
+                "open ms-settings:network-mobilehotspot" }, os.Calls.Skip(os.Calls.Count - 4));
+            Assert.DoesNotContain("restart-pc", os.Calls);
+            Assert.False(FixAll(form).Enabled);
+            Assert.Equal("No problems found.", Summary(form));
+            Assert.Contains(Rows(form), c => c.Text.Contains("Turn on Wi-Fi - Fixed."));
+            Assert.Contains(Rows(form), c => c.Text.Contains("Opened for review"));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task OnlyAnApprovedAndStillNecessaryRestartRunsLast(bool approve, bool decline)
+    {
+        os.ExecuteAdmin = !decline;
+        os.ElevateResult = null;
+        os.DriverStuck = true;
+        os.Services["ipnat"].ExitCode = 31;
+        os.Startup = false;
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            int prompts = 0;
+            form.Confirm = (text, driver) =>
+            {
+                prompts++;
+                Assert.True(driver);
+                return approve ? DialogResult.Yes : DialogResult.OK;
+            };
+            await form.Fix();
+            Assert.Equal(1, prompts);
+            Assert.True(os.Startup);
+            Assert.Equal(approve && !decline, os.Calls.Contains("restart-pc"));
+            if (approve && !decline) { Assert.Equal("restart-pc", os.Calls.Last()); }
+            if (decline)
+            {
+                Assert.Contains(Rows(form), c => c.Text.Contains("permission declined"));
+                Assert.DoesNotContain(Rows(form), c => c.Text == "Restart the PC");
+                return;
+            }
+            Assert.Contains("A PC restart is needed", Summary(form));
+            Assert.Contains("Fast Startup", Summary(form));
+            Assert.Contains(Rows(form), c => c.Text == "Restart the PC");
+            Assert.Contains(Rows(form), c => c.Text == "Problem: Internet sharing driver");
+        }
+    }
+
+    [Fact]
+    public async Task IndividualDriverFixRequiresConsentAndOffersAnExplicitRestartOnFailure()
+    {
+        os.ExecuteAdmin = true;
+        os.RefuseStart = "ipnat";
+        os.Services["ipnat"].ExitCode = 31;
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            int prompts = 0;
+            form.Confirm = (text, driver) =>
+            {
+                prompts++;
+                Assert.True(driver);
+                Assert.Contains("disconnect", text);
+                return DialogResult.OK;
+            };
+            Click(form, "Restart the internet sharing driver");
+            Assert.Equal(1, prompts);
+            Assert.DoesNotContain("restart-pc", os.Calls);
+            Assert.Contains("A PC restart is needed", Summary(form));
+            form.Confirm = (_, driver) => DialogResult.Cancel;
+            Click(form, "Restart the PC");
+            Assert.DoesNotContain("restart-pc", os.Calls);
+            form.Confirm = (_, driver) => DialogResult.OK;
+            Click(form, "Restart the PC");
+            Assert.Equal("restart-pc", os.Calls.Last());
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MeteredTestConsentIsLimitedToTheConnectionInTheSummary(bool changed)
+    {
+        os.ExecuteAdmin = true;
+        os.SourceList[0].Cost = "Fixed";
+        os.Services["ipnat"].ExitCode = 31;
+        int questions = 0;
+        hotspot.Ask = _ => { questions++; return Task.FromResult(false); };
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            form.Confirm = (message, driver) =>
+            {
+                questions++;
+                Assert.Contains("use your data allowance", message);
+                if (changed)
+                {
+                    os.SourceList[0] = new SourceInfo
+                    {
+                        Id = "{mobile}", Internet = true, Cellular = true, Hardware = true
+                    };
+                    os.InternetId = "{mobile}";
+                }
+                return DialogResult.Yes;
+            };
+            await form.Fix();
+            Assert.Equal(1, questions);
+            Assert.Equal(!changed, os.Calls.Contains("start {eth}"));
+            Assert.DoesNotContain("start {mobile}", os.Calls);
+            Assert.DoesNotContain("restart-pc", os.Calls);
+            Assert.Empty(os.Settings);
+        }
+    }
+
+    [Fact]
+    public async Task FixAllOpensSharedManualDestinationsOnlyOnceAfterRepairs()
+    {
+        os.Radio.On = false;
+        os.Ap.Passphrase = "short";
+        os.Services["icssvc"].StartMode = "disabled";
+        os.TetherNow.State = TetherState.On;
+        os.TetherNow.Clients = 8;
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            form.Confirm = (_, driver) => DialogResult.OK;
+            await form.Fix();
+            Assert.Equal(new[] { "radio on", "elevate service icssvc",
+                "open ms-settings:network-mobilehotspot" }, os.Calls);
+            Assert.True(FixAll(form).Enabled);
+        }
+    }
+
+    [Fact]
+    public async Task ARecoveredDriverAndHotspotCancelThePendingRestartAtRecheck()
+    {
+        os.Services["ipnat"].ExitCode = 31;
+        var fixes = (await Diagnostics.Run(os, hotspot)).Where(c => c.Driver).ToList();
+        await hotspot.Repair(fixes, _ => { });
+        var driver = Assert.Single(fixes);
+        Assert.True(driver.NeedsRestart);
+        // Windows finally finishes starting both after the initial failure.
+        os.Services["ipnat"].Running = true;
+        os.Services["ipnat"].ExitCode = 0;
+        os.TetherNow.State = TetherState.On;
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(driver.Error, fixes);
+            Assert.False(driver.NeedsRestart);
+            Assert.Equal("No problems found.", Summary(form));
+            Assert.DoesNotContain(Rows(form), c => c.Text == "Restart the PC");
+        }
+    }
+
+    [Fact]
+    public async Task AFailedOperationIsReportedOnlyForTheAffectedRowsAndDoesNotStopTheRest()
+    {
+        os.Services["icssvc"].StartMode = "disabled";
+        os.Services["SharedAccess"].StartMode = "disabled";
+        os.RefuseStart = "icssvc";
+        os.ExecuteAdmin = true;
+        os.PowerSavingOn = true;
+        os.OpenFails = true;
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            form.Confirm = (_, driver) => DialogResult.OK;
+            await form.Fix();
+            Assert.Single(Rows(form), c => c.Text.Contains("Windows didn't allow"));
+            Assert.Contains(Rows(form), c => c.Text.Contains("Turn the service back on - Fixed."));
+            Assert.Contains(Rows(form), c => c.Text.Contains("The fix didn't work"));
+            Assert.False(os.PowerSavingOn);
+        }
+    }
 
     // A click without showing the window, which would take the user's focus.
     static void Click(Form form, string text)

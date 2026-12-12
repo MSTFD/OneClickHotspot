@@ -899,8 +899,7 @@ sealed class Choice
     public override string ToString() => Text;
 }
 
-// Every check with its verdict, and a button under each problem the app can fix. Like
-// the controller, it runs on the UI thread, which a slow check holds for a moment.
+// Each check with its verdict, repair button and the result of the last repair.
 sealed class DiagnoseForm : Form
 {
     internal static readonly Dictionary<Verdict, string> Words = new Dictionary<Verdict, string>
@@ -916,7 +915,8 @@ sealed class DiagnoseForm : Form
     readonly Label summary = new Label();
     readonly ResultList list = new ResultList();
     readonly Button export = new Button(), viewLog = new Button();
-    readonly Button again = new Button(), close = new Button();
+    readonly Button fixAll = new Button(), again = new Button(), close = new Button();
+    internal Func<string, bool, DialogResult> Confirm;
     Font bold;
     // The checks listed now, for the support bundle.
     List<Check> shown = new List<Check>();
@@ -926,6 +926,7 @@ sealed class DiagnoseForm : Form
         SuspendLayout();
         this.os = os;
         this.hotspot = hotspot;
+        Confirm = ConfirmFixes;
         Text = "Diagnose - One Click Hotspot";
         ShowIcon = false;
         Font = UiLayout.Body;
@@ -971,9 +972,11 @@ sealed class DiagnoseForm : Form
         };
         UiLayout.Button(export, "&Export support bundle...", 190);
         UiLayout.Button(viewLog, "View &log", 90);
+        UiLayout.Button(fixAll, "&Fix all", 90);
+        fixAll.Enabled = false;
         UiLayout.Button(again, "&Check again", 120);
         UiLayout.Button(close, "Close", 90);
-        foreach (var button in new[] { export, viewLog, again })
+        foreach (var button in new[] { export, viewLog, fixAll, again })
         {
             button.Margin = new Padding(0, 0, 8, 8);
             actions.Controls.Add(button);
@@ -989,6 +992,7 @@ sealed class DiagnoseForm : Form
         close.Click += (s, e) => Close();
         export.Click += (s, e) => Export();
         viewLog.Click += (s, e) => ViewLog();
+        fixAll.Click += async (s, e) => await Fix();
         again.Click += async (s, e) => await Run(null);
         Shown += async (s, e) => await Run(null);
         ResumeLayout(true);
@@ -1039,18 +1043,28 @@ sealed class DiagnoseForm : Form
 
     // Runs every check and lists the results. A note, such as what a fix reported,
     // replaces the count of problems.
-    public async Task Run(string note)
+    public async Task Run(string note, IList<Check> fixes = null)
     {
-        again.Enabled = export.Enabled = false;
+        list.Enabled = again.Enabled = export.Enabled = fixAll.Enabled = false;
         summary.Text = "Checking...";
-        var checks = await Diagnostics.Run(os, hotspot);
+        var stuck = fixes?.FirstOrDefault(c => c.NeedsRestart);
+        var checks = await Diagnostics.Run(os, hotspot, stuck != null);
         if (IsDisposed)
         {
             return;
         }
         shown = checks;
+        if (stuck != null)
+        {
+            // Cancel even an approved restart if Windows recovered during the final read.
+            var current = checks.Single(c => c.Name == stuck.Name);
+            stuck.NeedsRestart = current.Driver;
+            if (current.Driver) { current.Text = note = stuck.Error; }
+            else if (current.Verdict == Verdict.Pass) { stuck.Error = note = null; }
+            else { stuck.Error = note = "Couldn't verify the driver. Restart canceled."; }
+        }
         os.Log("Diagnose: " + string.Join("; ", checks
-            .Where(c => c.Verdict == Verdict.Fail || c.Verdict == Verdict.Warn)
+            .Where(c => c.Problem)
             .Select(c => Words[c.Verdict] + ": " + c.Name).DefaultIfEmpty("no problems")) + ".");
         list.SuspendLayout();
         while (list.Controls.Count > 0)
@@ -1061,7 +1075,7 @@ sealed class DiagnoseForm : Form
         foreach (var check in checks.OrderBy(c => c.Verdict == Verdict.Fail ? 0 :
             c.Verdict == Verdict.Warn ? 1 : 2))
         {
-            Add(check);
+            Add(check, fixes?.FirstOrDefault(c => c.Name == check.Name));
         }
         list.ResumeLayout();
         // The new fix buttons.
@@ -1070,14 +1084,16 @@ sealed class DiagnoseForm : Form
         int warnings = checks.Count(c => c.Verdict == Verdict.Warn);
         summary.Text = note ?? (problems + warnings == 0 ? "No problems found." :
             "Found " + Count(problems, "problem") + " and " + Count(warnings, "warning") + ".");
-        again.Enabled = export.Enabled = true;
+        list.Enabled = again.Enabled = export.Enabled = true;
+        fixAll.Enabled = checks.Any(c => c.Problem && c.Fix != null);
+        Shield(fixAll, checks.Any(c => c.Problem && c.FixNeedsAdmin));
     }
 
     static string Count(int n, string what) => n + " " + what + (n == 1 ? "" : "s");
 
     // The verdict's mark and words with the check's name, then its text and any fix,
     // in line with the name.
-    void Add(Check check)
+    void Add(Check check, Check applied)
     {
         int indent = Font.Height * 3 / 2;
         var heading = new Label
@@ -1092,67 +1108,185 @@ sealed class DiagnoseForm : Form
         heading.Paint += (s, e) =>
             Theme.Mark(e.Graphics, check.Verdict, Font, 0, heading.Font.Height);
         list.Controls.Add(heading);
+        string text = check.Text;
+        if (applied != null && !applied.NeedsRestart)
+        {
+            string result = applied.Error ?? (applied.Target != null ?
+                "Opened for review. Complete any changes there." :
+                check.Verdict == Verdict.Pass ? "Fixed." :
+                check.Problem ? "Still needs attention." : "Could not verify the change.");
+            text += Environment.NewLine + applied.FixLabel + " - " + result;
+        }
         list.Controls.Add(new Label
         {
             AutoSize = true,
             UseMnemonic = false,
             ForeColor = Theme.Secondary,
             Margin = new Padding(3 + indent, LogicalToDeviceUnits(2), 3, 0),
-            Text = check.Text
+            Text = text
         });
-        if (check.Fix == null)
+        if (check.Fix != null)
         {
-            return;
-        }
-        var fix = new Button
-        {
-            AutoSize = true,
-            FlatStyle = FlatStyle.System,
-            UseMnemonic = false,
-            Margin = new Padding(3 + indent, LogicalToDeviceUnits(8), 3, 0),
-            Text = check.FixLabel,
-            AccessibleDescription = check.Name + ": " + check.Text
-        };
-        if (check.FixNeedsAdmin)
-        {
-            // The UAC shield, as Windows marks a button that asks for permission, and room
-            // for it and a gap after it: Windows draws the text touching it.
-            int gap = LogicalToDeviceUnits(8);
-            fix.Padding = new Padding(LogicalToDeviceUnits(18) + gap, 0, 0, 0);
-            fix.HandleCreated += (s, e) =>
+            var fix = RepairButton(check.FixLabel, check, indent);
+            if (check.FixNeedsAdmin)
             {
-                SendMessage(fix.Handle, 0x160C, IntPtr.Zero, new IntPtr(1));
-                // BCM_SETTEXTMARGIN: left, top, right and bottom.
-                SendMessage(fix.Handle, 0x1604, IntPtr.Zero, new[] { gap, 1, 1, 1 });
-            };
+                fix.Padding = new Padding(LogicalToDeviceUnits(26), 0, 0, 0);
+                fix.HandleCreated += (s, e) => Shield(fix, true);
+            }
+            fix.Click += async (s, e) => await Fix(check);
+            list.Controls.Add(fix);
         }
-        fix.Click += async (s, e) => await Fix(check, fix);
-        list.Controls.Add(fix);
+        if (applied?.NeedsRestart == true)
+        {
+            var restart = RepairButton("Restart the PC", check, indent);
+            restart.Click += (s, e) =>
+            {
+                if (Confirm("Restart the PC now? Save your work in other apps first.", false)
+                    == DialogResult.OK)
+                {
+                    RestartPc();
+                }
+            };
+            list.Controls.Add(restart);
+        }
     }
 
-    async Task Fix(Check check, Button fix)
+    void Shield(Button button, bool show)
     {
-        if (check.Confirm != null && MessageBox.Show(this, check.Confirm, Text,
-            MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
+        // BCM_SETSHIELD and BCM_SETTEXTMARGIN. Leave a gap after the UAC shield.
+        SendMessage(button.Handle, 0x160C, IntPtr.Zero, show ? new IntPtr(1) : IntPtr.Zero);
+        int left = show ? LogicalToDeviceUnits(8) : 1;
+        SendMessage(button.Handle, 0x1604, IntPtr.Zero, new[] { left, 1, 1, 1 });
+    }
+
+    Button RepairButton(string label, Check check, int indent) => new Button
+    {
+        AutoSize = true,
+        FlatStyle = FlatStyle.System,
+        UseMnemonic = false,
+        Margin = new Padding(3 + indent, LogicalToDeviceUnits(8), 3, 0),
+        Text = label,
+        AccessibleDescription = check.Name + ": " + check.Text
+    };
+
+    internal async Task Fix(Check check = null)
+    {
+        var fixes = check == null ? shown.Where(c => c.Problem && c.Fix != null).ToList() :
+            new List<Check> { check };
+        if (!again.Enabled || fixes.Count == 0) { return; }
+        bool restart = false;
+        SourceInfo metered = null;
+        if (check == null || check.Confirm != null)
         {
-            return;
+            var actions = fixes.Select(c => c.Name + " - " + c.FixLabel).ToList();
+            bool driver = fixes.Any(c => c.Driver);
+            if (fixes.Any(c => c.Confirm != null))
+            {
+                actions.Add("");
+                actions.AddRange(fixes.Select(c => c.Confirm).Where(t => t != null).Distinct());
+                if (driver)
+                {
+                    actions.Add("Windows will restart both sharing services and test " +
+                        "turning on the hotspot.");
+                }
+                // If we switch the shared connection, test the new one.
+                var source = fixes.FirstOrDefault(c => c.Mode == 5)?.Share ??
+                    fixes.Select(c => c.Share).FirstOrDefault(s => s != null);
+                string cost = source == null ? null : Diagnostics.DataCost(source);
+                if (cost != null)
+                {
+                    metered = source;
+                    actions.Add(cost +
+                        " Applying these fixes allows sharing it during this repair.");
+                }
+            }
+            var answer = Confirm(string.Join(Environment.NewLine, actions), driver);
+            if (answer != DialogResult.OK && answer != DialogResult.Yes) { return; }
+            restart = answer == DialogResult.Yes;
         }
-        fix.Enabled = false;
-        string note;
-        try
+        list.Enabled = again.Enabled = export.Enabled = fixAll.Enabled = false;
+        await hotspot.Repair(fixes, text =>
         {
-            note = await check.Fix();
-        }
-        catch (Exception ex)
+            if (IsDisposed) { return; }
+            summary.Text = text;
+            summary.Refresh();
+        }, metered);
+        foreach (var fix in fixes)
         {
-            note = "The fix didn't work: " + ex.Message;
+            os.Log("Fix for " + fix.Name + (fix.Error == null ? ": done." :
+                ": see the window for details."));
         }
-        os.Log("Fix for " + check.Name + (note == null ? ": done." : ": see the window for details."));
-        // The window may have been closed while the fix ran.
-        if (!IsDisposed)
+        if (IsDisposed) { return; }
+        await Run(check?.Error, fixes);
+        if (!IsDisposed && restart && fixes.Any(c => c.NeedsRestart))
         {
-            await Run(note);
+            RestartPc();
         }
+    }
+
+    void RestartPc()
+    {
+        try { os.RestartPc(); }
+        catch (Exception ex) { summary.Text = "Windows couldn't restart. " + ex.Message; }
+    }
+
+    DialogResult ConfirmFixes(string message, bool driver)
+    {
+        if (!driver)
+        {
+            return MessageBox.Show(this, message, Text, MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+        }
+        using (var dialog = RepairDialog(message, out var restart))
+        {
+            var answer = dialog.ShowDialog(this);
+            return answer == DialogResult.OK && restart.Checked ? DialogResult.Yes : answer;
+        }
+    }
+
+    internal Form RepairDialog(string message, out CheckBox restart)
+    {
+        var dialog = new Form
+        {
+            Text = "Confirm repairs", Font = Font, ShowIcon = false,
+            StartPosition = FormStartPosition.CenterParent,
+            ClientSize = new Size(520, 360), MinimumSize = new Size(460, 300),
+            AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi
+        };
+        var panel = UiLayout.Column();
+        panel.AutoSize = false;
+        panel.Dock = DockStyle.Fill;
+        panel.Padding = new Padding(20, 16, 20, 16);
+        panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var details = new TextBox
+        {
+            Text = message, ReadOnly = true, Multiline = true, Dock = DockStyle.Fill,
+            ScrollBars = ScrollBars.Vertical, AccessibleName = "Repairs"
+        };
+        restart = new CheckBox
+        {
+            AutoSize = true, Margin = new Padding(0, 12, 0, 12),
+            Text = "&Restart the PC if the test fails. Save your work first."
+        };
+        var actions = new FlowLayoutPanel
+        {
+            AutoSize = true, Anchor = AnchorStyles.Right, Margin = Padding.Empty
+        };
+        var apply = new Button { DialogResult = DialogResult.OK };
+        var cancel = new Button { DialogResult = DialogResult.Cancel };
+        UiLayout.Button(apply, "&Apply");
+        UiLayout.Button(cancel, "Cancel");
+        apply.Margin = new Padding(0, 0, 8, 0);
+        actions.Controls.AddRange(new Control[] { apply, cancel });
+        panel.Controls.AddRange(new Control[] { details, restart, actions });
+        dialog.Controls.Add(panel);
+        dialog.AcceptButton = apply;
+        dialog.CancelButton = cancel;
+        dialog.ActiveControl = apply;
+        dialog.Load += (s, e) => { Theme.Apply(dialog); UiLayout.FitToScreen(dialog); };
+        return dialog;
     }
 
     void Export()
@@ -1696,7 +1830,8 @@ sealed class HotspotController
     // The connection this app started the hotspot on, and Windows' internet connection
     // then; null when the hotspot was started elsewhere.
     string sharing, sharingVia;
-    bool busy, queued, started, failed, polling;
+    bool busy, queued, started, failed, polling, repairing;
+    SourceInfo repairConsent;
     long revision;
     // What the log last recorded.
     HotspotStatus loggedStatus;
@@ -1764,7 +1899,7 @@ sealed class HotspotController
 
     public async Task Poll()
     {
-        if (busy || polling)
+        if (busy || polling || repairing)
         {
             return;
         }
@@ -1946,6 +2081,135 @@ sealed class HotspotController
             await TurnOn();
         }
         return failed ? Message : null;
+    }
+
+    // Keep the poller's automatic recovery out of a deliberate service or adapter reset.
+    public async Task Repair(IList<Check> fixes, Action<string> progress,
+        SourceInfo metered = null)
+    {
+        if (busy || repairing)
+        {
+            foreach (var fix in fixes) { fix.Error = Busy; }
+            return;
+        }
+        revision++;
+        repairing = true;
+        repairConsent = metered;
+        try
+        {
+            var driver = fixes.FirstOrDefault(c => c.Driver);
+            bool wasOn = driver != null && (Wanted || os.Tether(null).State == TetherState.On);
+            var elevated = fixes.Where(c => c.FixNeedsAdmin).ToList();
+            var local = fixes.Where(c => !c.FixNeedsAdmin && c.Target == null).ToList();
+            var radio = local.FirstOrDefault(c => c.Mode == 2);
+            if (radio != null && !elevated.Any(c => c.Mode == 1 ||
+                c.Operations.Contains("service wlansvc")))
+            {
+                await ApplyFix(radio);
+                local.Remove(radio);
+            }
+            bool attempted = false;
+            if (elevated.Count > 0)
+            {
+                progress("Repairing the adapter, services or driver...");
+                attempted = await Admin.Batch(os, elevated, fixes.Count == 1);
+            }
+            var security = local.FirstOrDefault(c => c.Mode == 9);
+            foreach (var fix in local)
+            {
+                // One write and one hotspot restart for both settings.
+                if (fix.Mode == 8 && security != null)
+                {
+                    await ApplyFix(fix, () => FixNetwork(true, true));
+                    security.Error = fix.Error;
+                }
+                else if (fix != security || !local.Any(c => c.Mode == 8))
+                {
+                    await ApplyFix(fix);
+                }
+            }
+            if (driver != null && attempted)
+            {
+                progress("Checking the driver and testing hotspot startup...");
+                try { await VerifyDriver(driver, wasOn); }
+                catch (Exception ex)
+                {
+                    driver.Error = "Could not verify the repair. " + ex.Message;
+                }
+            }
+            // Settings can't repair policies, hardware or a router. Open each page once.
+            foreach (var group in fixes.Where(c => c.Target != null).GroupBy(c => c.Target))
+            {
+                var first = group.First();
+                await ApplyFix(first);
+                foreach (var fix in group) { fix.Error = first.Error; }
+            }
+        }
+        finally
+        {
+            repairConsent = null;
+            repairing = false;
+        }
+
+        async Task ApplyFix(Check fix, Func<Task<string>> action = null)
+        {
+            progress(fix.FixLabel + "...");
+            try { fix.Error = await (action ?? fix.Fix)(); }
+            catch (Exception ex) { fix.Error = "The fix didn't work: " + ex.Message; }
+        }
+    }
+
+    async Task VerifyDriver(Check driver, bool wasOn)
+    {
+        driver.NeedsRestart = false;
+        bool Running()
+        {
+            var service = os.Service("ipnat");
+            return service.Exists && service.Running && service.ExitCode != 31;
+        }
+        if (Running())
+        {
+            var source = Pick(Sources(), os.InternetSourceId(), ChosenSource);
+            if (source == null)
+            {
+                driver.Error = "The driver is running. Connect to the internet to test startup.";
+                return;
+            }
+            if (source.Capability.StartsWith("Disabled"))
+            {
+                driver.Error = "The driver is running. Check Sharing allowed before testing.";
+                return;
+            }
+            if (os.Tether(null).State == TetherState.On) { await Restart(); }
+            else { await TurnOn(); }
+            try
+            {
+                if (Status == HotspotStatus.On && !failed && Running()) { return; }
+                if (!failed && !Wanted)
+                {
+                    driver.Error = "The hotspot startup test was canceled. " + Message;
+                    return;
+                }
+            }
+            finally
+            {
+                if (!wasOn && Status == HotspotStatus.On)
+                {
+                    await TurnOff();
+                    if (failed) { driver.Error = Message; }
+                }
+            }
+        }
+        driver.NeedsRestart = true;
+        driver.Error = "The driver or hotspot did not start. " + Diagnostics.RestartNeeded;
+    }
+
+    public Task<string> FixNetwork(bool band, bool security)
+    {
+        // Use the current credentials, even if they changed since Diagnose opened.
+        var ap = os.ReadAccessPoint(null);
+        return SaveNetwork(ap.Ssid, ap.Passphrase, band ? "Auto" : null,
+            security ? "Wpa2" : null);
     }
 
     // A null band or security stays as it is. Returns what went wrong, or null.
@@ -2212,7 +2476,13 @@ sealed class HotspotController
         {
             return true;
         }
-        if (Ask == null || !await Ask(cost + " Turn on the hotspot anyway?"))
+        if (repairConsent != null && repairConsent.Id == source.Id &&
+            repairConsent.Roaming == source.Roaming &&
+            repairConsent.OverDataLimit == source.OverDataLimit)
+        {
+            return true;
+        }
+        if (repairing || Ask == null || !await Ask(cost + " Turn on the hotspot anyway?"))
         {
             Wanted = false;
             Message = "The hotspot stayed off, so it won't use " + source.Label + "'s data.";
@@ -2271,10 +2541,13 @@ sealed class HotspotController
 // Fixes that need administrator rights run in a second copy of this exe, started
 // through a UAC prompt with the operations on its command line:
 // - service <name>: give it back its Windows start type if disabled, then start it;
+// - driver-restart ipnat: cycle the driver between stops and starts of its services;
 // - adapter-power <id>: stop Windows turning the Wi-Fi adapter off to save power;
 // - device-restart <id> and device-enable <id>, for the Wi-Fi adapter only.
 static class Admin
 {
+    public const string RestartNat = "driver-restart ipnat";
+
     static readonly Dictionary<string, string> DefaultStart = new Dictionary<string, string>
     {
         { "icssvc", "demand" },
@@ -2285,13 +2558,42 @@ static class Admin
     // App side. Returns null when every operation worked, else what to tell the user.
     public static async Task<string> Run(IWindows os, IList<string> ops)
     {
-        int? code = await os.Elevate(ops);
+        return Failure(await os.Elevate(ops), ops);
+    }
+
+    public static async Task<bool> Batch(IWindows os, List<Check> elevated, bool single)
+    {
+        int Order(string op) =>
+            op.StartsWith("device-enable ") ? 0 : op.StartsWith("adapter-power ") ? 1 :
+            op.StartsWith("device-restart ") ? 2 : op == "service wlansvc" ? 3 :
+            op == "service SharedAccess" ? 4 : op == "service icssvc" ? 5 : 6;
+        var ops = elevated.SelectMany(c => c.Operations).Distinct().OrderBy(Order).ToList();
+        try
+        {
+            int? code = await os.Elevate(ops);
+            foreach (var fix in elevated)
+            {
+                fix.Error = Failure(code, ops, single ? null : fix.Operations);
+            }
+            return code >= 0 && code < 1 << ops.Count;
+        }
+        catch (Exception ex)
+        {
+            foreach (var fix in elevated) { fix.Error = "Repair failed. " + ex.Message; }
+            return false;
+        }
+    }
+
+    // The helper returns one bit per operation. Two fixes can share an adapter restart.
+    static string Failure(int? code, IList<string> ops, IList<string> selected = null)
+    {
         if (code == null)
         {
-            return "You declined the administrator prompt, so nothing was changed.";
+            return selected == null ? "You declined the administrator prompt, so nothing " +
+                "was changed." : "Administrator permission declined. This fix was skipped.";
         }
-        var failed = ops.Where((op, i) => code < 0 || code >= 1 << ops.Count ||
-            (code & 1 << i) != 0).Select(Describe).ToList();
+        var failed = (selected ?? ops).Where(op => code < 0 || code >= 1 << ops.Count ||
+            (code & 1 << ops.IndexOf(op)) != 0).Select(Describe).ToList();
         return failed.Count == 0 ? null : "Windows didn't allow " +
             string.Join(", or ", failed) + ".";
     }
@@ -2307,6 +2609,8 @@ static class Admin
                     " service";
             case "adapter-power":
                 return "stopping Windows from turning off the Wi-Fi adapter to save power";
+            case "driver-restart":
+                return "restarting the internet sharing driver and its services";
             case "device-enable":
                 return "turning on the Wi-Fi adapter";
             default:
@@ -2341,9 +2645,10 @@ static class Admin
     // turn this into a general admin tool.
     static bool Valid(IWindows os, string[] op)
     {
-        return op.Length == 2 && (op[0] == "service" ? DefaultStart.ContainsKey(op[1]) :
+        return op.Length == 2 && (op[0] == "driver-restart" ? op[1] == "ipnat" :
+            op[0] == "service" ? DefaultStart.ContainsKey(op[1]) :
             new[] { "adapter-power", "device-restart", "device-enable" }.Contains(op[0]) &&
-            op[1] == os.WifiAdapter().InstanceId);
+            op[1].Length > 0 && op[1] == os.WifiAdapter().InstanceId);
     }
 
     static void Apply(IWindows os, string[] op)
@@ -2356,6 +2661,21 @@ static class Admin
                     os.SetServiceStartMode(op[1], DefaultStart[op[1]]);
                 }
                 os.StartService(op[1]);
+                break;
+            case "driver-restart":
+                try
+                {
+                    os.StopService("icssvc");
+                    os.StopService("SharedAccess");
+                    os.StopService("ipnat");
+                    os.StartService("ipnat");
+                }
+                finally
+                {
+                    // Restore both services even if the driver won't load.
+                    try { os.StartService("SharedAccess"); }
+                    finally { os.StartService("icssvc"); }
+                }
                 break;
             case "adapter-power":
                 os.SetAdapterPower(op[1], false);
@@ -2389,7 +2709,13 @@ sealed class Check
     public string Name = "", Text = "";
     public Verdict Verdict;
     public string FixLabel;
-    public bool FixNeedsAdmin;
+    public string[] Operations;
+    public bool FixNeedsAdmin => Operations != null;
+    public bool Driver => Operations?.Contains(Admin.RestartNat) == true;
+    public bool Problem => Verdict == Verdict.Warn || Verdict == Verdict.Fail;
+    public string Target, Error;
+    public bool NeedsRestart;
+    public SourceInfo Share;
     public Func<Task<string>> Fix;
     // Asked before the fix runs, or null.
     public string Confirm;
@@ -2400,6 +2726,8 @@ sealed class Check
 // restarts are checked: recovery handles sleep, network changes and updates.
 static class Diagnostics
 {
+    const string Disconnect = "Wi-Fi or hotspot devices may disconnect briefly.";
+    const string HotspotPage = "ms-settings:network-mobilehotspot";
     static readonly Dictionary<string, string> BandNames = new Dictionary<string, string>
     {
         { "Auto", "any band" },
@@ -2414,7 +2742,8 @@ static class Diagnostics
     internal static string SecurityName(string security) =>
         security == "Wpa3TransitionMode" ? "WPA3/WPA2" : security.ToUpperInvariant();
 
-    public static async Task<List<Check>> Run(IWindows os, HotspotController hotspot)
+    public static async Task<List<Check>> Run(IWindows os, HotspotController hotspot,
+        bool failedTest = false)
     {
         // Each fact is read once. When Windows doesn't answer, every check that needs
         // the fact says so.
@@ -2449,6 +2778,14 @@ static class Diagnostics
                 try
                 {
                     check(c);
+                    if (c.Target != null)
+                    {
+                        c.Fix = () =>
+                        {
+                            os.Open(c.Target);
+                            return Task.FromResult<string>(null);
+                        };
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -2467,7 +2804,7 @@ static class Diagnostics
             Add(3, "Mobile Hotspot service", c => Service(c, os, "icssvc"));
             Add(3, "Internet Connection Sharing service", c => Service(c, os, "SharedAccess"));
             Add(3, "WLAN AutoConfig service", c => Service(c, os, "wlansvc"));
-            Add(3, "Internet sharing driver", c => Nat(c, os));
+            Add(3, "Internet sharing driver", c => Nat(c, os, hotspot, failedTest, tether));
             Add(4, "Internet connection", c => Internet(c, shared.Value, sources.Value));
             Add(5, "Connection shared", c =>
                 Shared(c, hotspot, shared.Value, internet.Value, sources.Value));
@@ -2481,8 +2818,17 @@ static class Diagnostics
             Add(13, "Connected devices", c => Devices(c, tether));
             Add(14, "Data costs", c => Metered(c, shared.Value));
             Add(15, "After a restart", c => Restarts(c, os, hotspot));
-            Add(16, "Mobile hotspot settings page", c => SettingsPage(c, os, checks));
+            Add(16, "Mobile hotspot settings page", c => SettingsPage(c, checks));
             Add(17, "Permissions", c => Permissions(c, os));
+            // Include data charges for a test or restart in the repair confirmation.
+            if (shared.IsValueCreated && shared.Value != null)
+            {
+                foreach (var check in checks.Where(c => c.Driver || c.Confirm != null &&
+                    (c.Mode == 8 || c.Mode == 9) && tether.State == TetherState.On))
+                {
+                    check.Share = shared.Value;
+                }
+            }
             return checks;
         });
     }
@@ -2496,6 +2842,7 @@ static class Diagnostics
             c.Text = "Windows can't find a Wi-Fi adapter, and a hotspot needs one. If this " +
                 "PC uses a USB Wi-Fi adapter, plug it in; otherwise look under Network " +
                 "adapters in Device Manager.";
+            DeviceManager(c);
             return;
         }
         string driver = adapter.DriverVersion.Length == 0 ? "" : " Its driver is version " +
@@ -2519,6 +2866,7 @@ static class Diagnostics
             "from Settings > Windows Update > Advanced options > Optional updates, or from " +
             "the PC or adapter maker's website." + driver;
         Elevated(c, os, "Restart the Wi-Fi adapter", "device-restart " + adapter.InstanceId);
+        c.Confirm = Disconnect;
     }
 
     // 2. Wi-Fi switched off, or airplane mode. The Radios API needs no administrator.
@@ -2530,14 +2878,14 @@ static class Diagnostics
             c.Text = "Windows doesn't let One Click Hotspot see or switch Wi-Fi. Allow it in " +
                 "Settings > Privacy & security > Radios, or turn on Wi-Fi from the network " +
                 "icon on the taskbar.";
-            c.FixLabel = "Open Radios settings";
-            c.Fix = () => Open(os, "ms-settings:privacy-radios");
+            Link(c, "Open Radios settings", "ms-settings:privacy-radios");
         }
         else if (!radio.Present)
         {
             c.Verdict = Verdict.Fail;
             c.Text = "Windows has no Wi-Fi to switch on, because the Wi-Fi adapter is " +
                 "missing or not working.";
+            DeviceManager(c);
         }
         else if (!radio.On)
         {
@@ -2562,7 +2910,8 @@ static class Diagnostics
         {
             c.Verdict = Verdict.Fail;
             c.Text = "The " + c.Name + " isn't part of this copy of Windows, so the hotspot " +
-                "can't run.";
+                "can't run. Repair Windows to restore the missing service.";
+            Link(c, "Open Recovery settings", "ms-settings:recovery");
         }
         else if (service.StartMode == "disabled")
         {
@@ -2584,37 +2933,52 @@ static class Diagnostics
 
     // 3. After some Wi-Fi driver resets, the NAT driver can't load again (exit code 31)
     // until Windows restarts. Devices then join but get no internet.
+    internal const string RestartNeeded = "A PC restart is needed. Choose Restart because " +
+        "Shut down may leave the driver stuck when Fast Startup is on.";
     internal const string NatStuck = "Windows' internet sharing driver is stuck, usually " +
-        "after the Wi-Fi driver reset itself. Devices can join the hotspot but get no " +
-        "internet until the PC restarts. Choose Restart: Shut down doesn't clear it when " +
-        "Fast Startup is on.";
+        "after a Wi-Fi driver reset. Devices can join but get no internet. Try restarting " +
+        "the driver first. If it stays stuck, use Restart. Shut down may leave it stuck " +
+        "when Fast Startup is on.";
 
-    static void Nat(Check c, IWindows os)
+    static void Nat(Check c, IWindows os, HotspotController hotspot, bool failedTest,
+        TetherInfo tether)
     {
-        if (os.Service("ipnat").ExitCode != 31)
+        var driver = os.Service("ipnat");
+        if (!driver.Exists)
         {
-            c.Text = "Windows' internet sharing driver is working.";
+            c.Verdict = Verdict.Fail;
+            c.Text = "Windows is missing its internet sharing driver. Repair Windows to " +
+                "restore it.";
+            Link(c, "Open Recovery settings", "ms-settings:recovery");
+            return;
+        }
+        // After a failed repair the exit code alone can't prove recovery.
+        if (driver.ExitCode != 31 && (!failedTest ||
+            driver.Running && tether.State == TetherState.On))
+        {
+            c.Text = "Windows' internet sharing driver is " +
+                (driver.Running ? "running." : "ready to start on demand.");
             return;
         }
         c.Verdict = Verdict.Fail;
         c.Text = NatStuck;
-        c.FixLabel = "Restart the PC";
-        c.Confirm = "Restart the PC now? Save your work in other apps first.";
-        c.Fix = () =>
+        Elevated(c, os, "Restart the internet sharing driver", Admin.RestartNat);
+        c.Confirm = Disconnect;
+        c.Fix = async () =>
         {
-            os.RestartPc();
-            return Task.FromResult<string>(null);
+            await hotspot.Repair(new[] { c }, _ => { });
+            return c.Error;
         };
     }
 
-    // 4. Nothing to share. Turning on waits 2 minutes for a connection; this only
-    // reports.
+    // 4. Nothing to share. Turning on waits 2 minutes for a connection.
     static void Internet(Check c, SourceInfo shared, IReadOnlyList<SourceInfo> sources)
     {
         if (shared == null)
         {
             c.Verdict = Verdict.Fail;
             c.Text = NoInternet(sources);
+            Link(c, "Open network settings", "ms-settings:network-status");
             return;
         }
         c.Text = "This PC is connected to the internet.";
@@ -2661,9 +3025,12 @@ static class Diagnostics
         {
             c.FixLabel = "Share " + automatic.Label + " instead";
             c.Fix = () => hotspot.ChooseSource(null);
+            c.Confirm = Disconnect;
+            c.Share = automatic;
             return;
         }
         c.Text += " If that happens, disconnect the VPN while you use the hotspot.";
+        Link(c, "Open VPN settings", "ms-settings:network-vpn");
     }
 
     // 6. Windows turns the hotspot off after 5 minutes with no devices.
@@ -2675,6 +3042,7 @@ static class Diagnostics
             c.Verdict = Verdict.CantCheck;
             c.Text = "Windows didn't say whether it turns the hotspot off when no devices " +
                 "are connected.";
+            Link(c, "Open Mobile hotspot settings", HotspotPage);
         }
         else if (on.Value)
         {
@@ -2712,6 +3080,7 @@ static class Diagnostics
             " The fix restarts the adapter, so Wi-Fi drops for a few seconds.";
         Elevated(c, os, "Stop Windows turning it off", "adapter-power " + adapter.InstanceId,
             "device-restart " + adapter.InstanceId);
+        c.Confirm = Disconnect;
     }
 
     // 8. A band the adapter can't use, or one that differs from the Wi-Fi network this
@@ -2750,7 +3119,8 @@ static class Diagnostics
             return;
         }
         c.FixLabel = "Use any band";
-        c.Fix = () => hotspot.SaveNetwork(ap.Ssid, ap.Passphrase, "Auto");
+        c.Confirm = Disconnect;
+        c.Fix = () => hotspot.FixNetwork(true, false);
     }
 
     // 9. A name or password Windows won't take, or a security type the adapter doesn't
@@ -2761,7 +3131,8 @@ static class Diagnostics
         if (problem != null)
         {
             c.Verdict = Verdict.Fail;
-            c.Text = problem + " Change it in the main window.";
+            c.Text = problem + " Choose a new value in Mobile hotspot settings.";
+            Link(c, "Edit the network in Settings", HotspotPage);
         }
         else if (ap.Security != null && !ap.Securities.Contains(ap.Security))
         {
@@ -2769,7 +3140,8 @@ static class Diagnostics
             c.Text = "The hotspot is set to " + SecurityName(ap.Security) + " security, which " +
                 "this Wi-Fi adapter doesn't support.";
             c.FixLabel = "Use WPA2";
-            c.Fix = () => hotspot.SaveNetwork(ap.Ssid, ap.Passphrase, null, "Wpa2");
+            c.Confirm = Disconnect;
+            c.Fix = () => hotspot.FixNetwork(false, true);
         }
         else
         {
@@ -2780,7 +3152,7 @@ static class Diagnostics
     }
 
     // 10. Sharing turned off by the organization (Group Policy or MDM), the carrier or
-    // the Windows edition. Explained only: getting round a policy isn't the app's call.
+    // the Windows edition. Show the relevant settings without changing the policy.
     static void Policy(Check c, IWindows os, SourceInfo shared)
     {
         var policy = os.Policies();
@@ -2790,30 +3162,38 @@ static class Diagnostics
         {
             c.Text = "Your organization's device management has turned off internet " +
                 "sharing on this PC. Only your IT department can turn it back on.";
+            Link(c, "Open work or school settings", "ms-settings:workplace");
         }
         else if (policy.ShowSharedAccessUi == 0 || capability == "DisabledByGroupPolicy")
         {
             c.Text = "A Group Policy on this PC prohibits internet connection sharing. Only " +
                 "your IT department or an administrator of this PC can change it.";
+            Link(c, "Open work or school settings", "ms-settings:workplace");
         }
         else if (capability == "DisabledByOperator" ||
             capability == "DisabledByRequiredAppNotInstalled")
         {
             c.Text = "Your mobile carrier doesn't allow sharing this connection" +
-                (capability == "DisabledByOperator" ? "." : " without its app installed.");
+                (capability == "DisabledByOperator" ? "." : " without its app installed.") +
+                " Check the plan with your carrier.";
+            Link(c, "Open cellular settings", "ms-settings:network-cellular");
         }
         else if (capability == "DisabledBySku")
         {
             c.Text = "This edition of Windows doesn't include the mobile hotspot.";
+            Link(c, "Check the Windows edition", "ms-settings:about");
         }
         else if (capability == "DisabledByHardwareLimitation")
         {
             c.Text = "Windows says the Wi-Fi adapter or its driver can't run a hotspot. A " +
                 "newer driver may add it.";
+            Link(c, "Check optional driver updates", "ms-settings:windowsupdate-optionalupdates");
         }
         else if (capability != "Enabled" && capability != "Unknown")
         {
-            c.Text = "Windows says this connection can't be shared (" + capability + ").";
+            c.Text = "Windows says this connection can't be shared (" + capability +
+                "). Try another network.";
+            Link(c, "Open network settings", "ms-settings:network-status");
         }
         else
         {
@@ -2824,7 +3204,6 @@ static class Diagnostics
 
     // 11. The hotspot gives devices addresses in the ICS range, 192.168.137.0/24 unless
     // changed. A network this PC is on that overlaps it breaks their internet.
-    // Explained only: the fix is on that network's router.
     static void Subnet(Check c, IWindows os, IReadOnlyList<SourceInfo> sources)
     {
         string gateway = os.IcsGateway();
@@ -2840,6 +3219,7 @@ static class Diagnostics
             "so devices on the hotspot can't reach the internet. Change the address range " +
             "on that network's router, for example to 192.168.1.x, or connect this PC to " +
             "another network.";
+        Link(c, "Choose another network", "ms-settings:network-status");
     }
 
     // Whether an address/prefix overlaps the gateway's /24, apart from the gateway itself
@@ -2881,7 +3261,9 @@ static class Diagnostics
         else
         {
             c.Text = "Devices get addresses and can look up websites.";
+            return;
         }
+        Link(c, "Open firewall settings", "windowsdefender://network/");
     }
 
     // 13. Windows lets at most MaxClients (8) devices join.
@@ -2896,7 +3278,8 @@ static class Diagnostics
         {
             c.Verdict = Verdict.Warn;
             c.Text = "The hotspot is full: " + tether.Clients + " of " + max + " devices, " +
-                "the most Windows allows. Disconnect one to make room.";
+                "the most Windows allows. Check the list and disconnect one on the device.";
+            Link(c, "See connected devices", HotspotPage);
         }
         else
         {
@@ -2917,6 +3300,12 @@ static class Diagnostics
         string cost = DataCost(shared);
         c.Verdict = cost == null ? Verdict.Pass : Verdict.Warn;
         c.Text = cost ?? shared.Label + " isn't metered.";
+        if (cost != null)
+        {
+            c.Text += " Review your plan or choose another connection.";
+            Link(c, "Review connection settings", shared.Cellular ?
+                "ms-settings:network-cellular" : "ms-settings:network-status");
+        }
     }
 
     // What sharing this connection costs, or null when it's unmetered.
@@ -2952,20 +3341,19 @@ static class Diagnostics
 
     // 16. Whether the Settings page opens can't be checked from this PC. It needs the
     // Wi-Fi adapter and the services, which are checked above.
-    static void SettingsPage(Check c, IWindows os, IReadOnlyList<Check> earlier)
+    static void SettingsPage(Check c, IReadOnlyList<Check> earlier)
     {
+        Link(c, "Open the page", HotspotPage);
         if (earlier.Any(e => (e.Mode == 1 || e.Mode == 3) && e.Verdict == Verdict.Fail))
         {
             c.Verdict = Verdict.Fail;
-            c.Text = "The Mobile hotspot page in Settings stays blank or won't open until " +
-                "the Wi-Fi adapter and service problems above are fixed.";
+            c.Text = "The Mobile hotspot page may stay blank. Fix the adapter, service " +
+                "or driver problems above, then open the page.";
             return;
         }
         c.Verdict = Verdict.CantCheck;
         c.Text = "Whether the Mobile hotspot page in Settings opens can't be checked from " +
             "here, but the adapter and services it needs are working.";
-        c.FixLabel = "Open the page";
-        c.Fix = () => Open(os, "ms-settings:network-mobilehotspot");
     }
 
     // 17. Everything else works for a standard user; fixes that need administrator
@@ -2980,14 +3368,17 @@ static class Diagnostics
     static void Elevated(Check c, IWindows os, string label, params string[] ops)
     {
         c.FixLabel = label;
-        c.FixNeedsAdmin = true;
+        c.Operations = ops;
         c.Fix = () => Admin.Run(os, ops);
     }
 
-    static Task<string> Open(IWindows os, string target)
+    static void DeviceManager(Check c) =>
+        Link(c, "Open Device Manager", Path.Combine(Environment.SystemDirectory, "devmgmt.msc"));
+
+    static void Link(Check c, string label, string target)
     {
-        os.Open(target);
-        return Task.FromResult<string>(null);
+        c.FixLabel = label;
+        c.Target = target;
     }
 }
 
@@ -3112,6 +3503,7 @@ interface IWindows
     Task<int?> Elevate(IList<string> ops);
     // Need administrator rights; run in the elevated copy.
     void SetServiceStartMode(string name, string mode);
+    void StopService(string name);
     void StartService(string name);
     void SetAdapterPower(string instanceId, bool allowed);
     void RestartDevice(string instanceId);
@@ -3694,10 +4086,28 @@ sealed class WindowsPlatform : IWindows
         Run("sc.exe", "config " + name + " start= " + mode);
     }
 
+    public void StopService(string name)
+    {
+        using (var service = new ServiceController(name))
+        {
+            // ServiceController.Stop would also stop unrelated dependent services.
+            if (service.Status != ServiceControllerStatus.Stopped &&
+                service.Status != ServiceControllerStatus.StopPending)
+            {
+                Run("sc.exe", "stop " + name);
+            }
+            service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+        }
+    }
+
     public void StartService(string name)
     {
         using (var service = new ServiceController(name))
         {
+            if (service.Status == ServiceControllerStatus.StopPending)
+            {
+                service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+            }
             if (service.Status == ServiceControllerStatus.Stopped)
             {
                 service.Start();

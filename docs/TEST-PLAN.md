@@ -4,7 +4,7 @@
 
 Run with `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test`.
 It builds the Rust core for x86, x64 and ARM64, runs seven Rust tests on x64, then
-runs 172 xUnit tests (net48, including the gated hardware/measurement checks).
+runs 199 xUnit tests (net48, including the gated hardware/measurement checks).
 `cargo fmt --check` and `cargo clippy --release --locked --target
 x86_64-pc-windows-msvc --all-targets -- -D warnings` also pass in `native/`.
 
@@ -36,23 +36,44 @@ Each test sets up the fault in `FakeWindows`, runs the check, and asserts four t
 
 | # | Fault set up in `FakeWindows` | Expected fix |
 |---|------------------------------|--------------|
-| 1 | Adapter missing; disabled (Code 22); failed (Code 10, 43) | Enable or restart through UAC, then driver-update advice; missing: steps only |
+| 1 | Missing, disabled or failed adapter | Device Manager, enable or restart |
 | 2 | Wi-Fi radio off; airplane mode (all radios off) | Radios API turns Wi-Fi on, no UAC |
-| 3 | icssvc, wlansvc or SharedAccess Disabled or stopped | Windows default start type and start, through UAC |
+| 3 | Disabled, stopped or missing services | Restore defaults and start, or open Recovery |
+| 3 | ipnat error 31 | Restart driver and services, verify startup, offer reboot on failure |
 | 4 | No internet profile; profile appears after 30 s; never appears; turned off while waiting | Countdown, retry for 120 s, then explanation (fake clock); turning off ends the wait |
 | 5 | Internet profile is WireGuard, Surfshark, Tailscale or vEthernet; physical Ethernet also up | Default is the physical source; picker lists all; the choice is remembered; a chosen VPN can be swapped back from Diagnose |
 | 6 | Power saving on; hotspot drops while wanted | Disable offered; restart after the drop; a drop after 5 minutes with no devices is put down to power saving |
 | 7 | Power management allows turn-off; setting can't be read | Change and adapter restart through UAC |
 | 8 | 5 GHz chosen but unsupported; PC on 2.4 GHz Wi-Fi, shared or not, with 5 GHz chosen | Offer "Use any band" (Auto) |
 | 9 | SSID of 33 bytes; passwords of 7 and 64 characters; non-ASCII; WPA3 unsupported | Rejected before applying; WPA2 fallback |
-| 10 | Capability DisabledByGroupPolicy; MDM AllowInternetSharing=0; GP NC_ShowSharedAccessUI=0 | Explanation only, no fix button |
-| 11 | Upstream address 192.168.137.20/24; custom ICS scope | Explanation only |
-| 12 | A connected client with no IPv4 address yet (warned at once); third-party firewall registered; DNS probe fails | Explanation naming the product |
-| 13 | 8/8 clients | Limit shown, explanation |
+| 10 | Policy, carrier, edition or hardware restriction | Relevant settings, policy unchanged |
+| 11 | Overlapping upstream addresses or custom ICS scope | Network selection |
+| 12 | Missing IPv4 address or DNS failure | Name the firewall, open firewall settings |
+| 13 | 8/8 clients | Limit shown, open Mobile hotspot to review devices |
 | 14 | Cost Variable or Fixed; WWAN profile; roaming | Confirmation required before start; remembered per connection, asked again when roaming |
 | 15 | Wake from sleep; Windows' internet moves to another connection; a VPN connects; sharing driver stuck or DNS unanswered while on; start at sign-in on or off; Windows refuses a startup write | Restart after drops, which don't count for a minute after waking or a network change; the hotspot follows a better connection but not a VPN; a broken running hotspot is reported within a minute; Diagnose offers to enable startup, and registry failures are explained |
-| 16 | "Settings page won't open" | Runs checks 1 and 3, offers the Settings link |
-| 17 | Standard user; UAC declined | Non-admin work succeeds; a declined UAC says "nothing changed" |
+| 16 | Settings page blocked | Open the page after attempting upstream repairs |
+| 17 | Standard user declines UAC | Show skipped repairs and finish non-admin fixes |
+
+### Fix all with FakeWindows
+
+- Combine a faulty adapter, adapter power saving, Wi-Fi off, disabled services,
+  error 31, unsupported band and security, idle timeout and startup off. Expect one
+  confirmation and one elevated launch. Cancel before elevation changes nothing.
+  Check the shared adapter restart, dependency order, single settings save, progress,
+  per-row results and full recheck. Open each manual destination once at the end.
+- Check mixed helper failure bits and declined UAC. Reject other services, arbitrary
+  stop commands, other devices and extra driver arguments. Stop icssvc, SharedAccess
+  and ipnat in that order. Start them in reverse order. Try to restore both services
+  even if a start fails.
+- Simulate a Wi-Fi driver reset leaving ipnat stopped with error 31. Even a helper
+  success must fail verification if the driver is stopped, still reports 31 or
+  the hotspot cannot start. Show the Fast Startup note and offer a full restart.
+  Reboot only with consent, only after failed verification and only as the last step.
+  Test a successful start with the hotspot initially on and off, plus a change of
+  metered connection between confirmation and testing.
+- Leave **Fix all** disabled when only uncertain or skipped checks remain. Check
+  the footer wraps at 480 pixels in light and dark modes at all four scales.
 
 ### Other units
 
@@ -74,8 +95,8 @@ Each test sets up the fault in `FakeWindows`, runs the check, and asserts four t
   boundaries, source ordering, DNS response matching, QR pixel bounds and escaping.
 - **Background work:** a delayed poll cannot overwrite a later Turn off; duplicate
   polls do not overlap; diagnostics can wait without blocking their caller.
-- **Elevated helper:** touches only the hotspot services and the Wi-Fi adapter;
-  refused operations are reported individually.
+- **Elevated helper:** touches only the Wi-Fi adapter, hotspot services and ipnat.
+  Refused operations are reported individually.
 - **Startup:** opt-in hardware test checks the quoted EXE path and `--tray` argument,
   enabled/disabled/empty approval records, re-enabling, a moved EXE and removal.
 - **Portable release:** the EXE launches from a directory with no companion files;

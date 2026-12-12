@@ -34,9 +34,11 @@ turns the hotspot on after you sign in to Windows. If you move the EXE, enable t
 option again from its new location. **Keep hotspot on with no devices** controls
 Windows' idle timeout.
 
-Choose **Diagnose...** for problems and available fixes. Normal use does not require
-administrator rights; service and adapter repairs request them when needed. See
-[Troubleshooting](docs/TROUBLESHOOTING.md) for the checks and manual fixes.
+In **Diagnose...**, choose an individual fix or **Fix all** to review the repairs for
+current problems and warnings. Adapter, service and driver repairs share one Windows
+administrator prompt. Diagnose checks again and shows each result. If the internet
+sharing driver stays stuck, you can choose to restart the PC. See
+[Troubleshooting](docs/TROUBLESHOOTING.md) for the checks and manual steps.
 
 Requires Windows 10/11 with .NET Framework 4.8 and a compatible Wi-Fi adapter. The
 EXE carries x86, x64 and ARM64 builds of its native core; the ARM64 build is compiled
