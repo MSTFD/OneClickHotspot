@@ -45,6 +45,7 @@ fn wifi_payload_escapes_delimiters_and_preserves_unicode() {
             ssid.len() as u32,
             pass.as_ptr(),
             pass.len() as u32,
+            0,
             output.as_mut_ptr(),
             output.len() as u32,
         )
@@ -52,6 +53,22 @@ fn wifi_payload_escapes_delimiters_and_preserves_unicode() {
     assert_eq!(
         std::str::from_utf8(&output[..len as usize]).unwrap(),
         "WIFI:T:WPA;S:Caf\u{e9}\\;\\,;P:a\\:b\\\\c\\\"d;;"
+    );
+    let len = unsafe {
+        oh_wifi_payload(
+            ssid.as_ptr(),
+            ssid.len() as u32,
+            pass.as_ptr(),
+            pass.len() as u32,
+            1,
+            output.as_mut_ptr(),
+            output.len() as u32,
+        )
+    };
+    assert!(
+        std::str::from_utf8(&output[..len as usize])
+            .unwrap()
+            .starts_with("WIFI:T:SAE;S:")
     );
 }
 
@@ -127,7 +144,7 @@ fn source_choice_is_stable_and_prefers_online_user_choice_then_hardware() {
 fn subnet_validation_and_boundaries() {
     assert_eq!(overlaps("192.168.136.10/23", "192.168.137.1"), Ok(true));
     assert_eq!(overlaps("192.168.136.10/24", "192.168.137.1"), Ok(false));
-    assert_eq!(overlaps("192.168.137.1/24", "192.168.137.1"), Ok(false));
+    assert_eq!(overlaps("192.168.137.1/24", "192.168.137.1"), Ok(true));
     assert_eq!(overlaps("1.2.3.4/0", "192.168.137.1"), Ok(true));
     for invalid in [
         "x/24",
@@ -161,4 +178,51 @@ fn dns_health_requires_a_matching_successful_nontruncated_answer() {
     reply[3] = 0;
     reply[13] = b'b';
     assert!(!dns_reply_matches(&reply, &query));
+}
+
+#[test]
+fn wifi_adapters_are_judged_by_their_driver_and_working_ones_come_first() {
+    use crate::windows::{is_wifi, rank};
+    assert!(is_wifi(
+        Some(71),
+        Some(9),
+        Some(0x84),
+        false,
+        "Realtek 8851BE"
+    ));
+    // Wi-Fi Direct's virtual adapter, a cellular modem named Wireless, and Ethernet.
+    assert!(!is_wifi(
+        Some(71),
+        Some(9),
+        Some(0x9),
+        true,
+        "Wi-Fi Direct Virtual Adapter"
+    ));
+    assert!(!is_wifi(
+        Some(243),
+        Some(8),
+        Some(0x84),
+        false,
+        "Sierra Wireless EM7455"
+    ));
+    assert!(!is_wifi(
+        Some(6),
+        Some(14),
+        Some(0x4),
+        false,
+        "Realtek PCIe GbE"
+    ));
+    // Drivers that don't say.
+    assert!(is_wifi(None, None, Some(0x4), true, "Contoso Adapter"));
+    assert!(is_wifi(None, None, None, false, "Contoso 802.11ac"));
+    assert!(!is_wifi(
+        None,
+        None,
+        None,
+        false,
+        "Contoso Bluetooth Wireless"
+    ));
+    assert!(rank(0, false) > rank(22, true));
+    assert!(rank(0, true) > rank(0, false));
+    assert!(rank(10, true) > rank(22, false));
 }

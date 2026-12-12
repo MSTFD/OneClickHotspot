@@ -292,15 +292,24 @@ fn driver_date(set: HDEVINFO, device: &SP_DEVINFO_DATA) -> String {
         String::new()
     }
 }
-fn interface_id(set: HDEVINFO, device: &SP_DEVINFO_DATA) -> String {
+// What a network device's driver key says: its interface id, interface type, medium and
+// characteristics. Readable while the device is disabled or failed.
+#[derive(Default)]
+struct Driver {
+    id: String,
+    if_type: Option<u32>,
+    medium: Option<u32>,
+    characteristics: Option<u32>,
+}
+fn driver(set: HDEVINFO, device: &SP_DEVINFO_DATA) -> Driver {
     let key =
         Key(unsafe { SetupDiOpenDevRegKey(set, device, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ) });
     if key.0 == INVALID_HANDLE_VALUE {
-        return String::new();
+        return Driver::default();
     }
     let mut data = [0u16; 128];
     let mut bytes = size_of_val(&data) as u32;
-    if unsafe {
+    let id = if unsafe {
         RegGetValueW(
             key.0,
             null(),
@@ -315,7 +324,51 @@ fn interface_id(set: HDEVINFO, device: &SP_DEVINFO_DATA) -> String {
         string(&data).trim_matches(['{', '}']).to_ascii_lowercase()
     } else {
         String::new()
+    };
+    let dword = |name: &str| {
+        let mut value = 0u32;
+        let mut bytes = size_of::<u32>() as u32;
+        (unsafe {
+            RegGetValueW(
+                key.0,
+                null(),
+                wide(name).as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&raw mut value).cast(),
+                &mut bytes,
+            )
+        } == 0)
+            .then_some(value)
+    };
+    Driver {
+        id,
+        if_type: dword("*IfType"),
+        medium: dword("*PhysicalMediaType"),
+        characteristics: dword("Characteristics"),
     }
+}
+const NCF_VIRTUAL: u32 = 0x1;
+const NCF_PHYSICAL: u32 = 0x4;
+// Wi-Fi by its driver's word: interface type 71 or the 802.11 medium, on a physical
+// device, which leaves out Wi-Fi Direct's virtual adapters and cellular modems. A driver
+// that doesn't say is judged by a Wi-Fi interface Windows lists for it, or else by name.
+pub(crate) fn is_wifi(
+    if_type: Option<u32>,
+    medium: Option<u32>,
+    characteristics: Option<u32>,
+    listed: bool,
+    name: &str,
+) -> bool {
+    if if_type.is_none() && medium.is_none() {
+        return listed || wifi_name(name);
+    }
+    (if_type == Some(71) || medium == Some(9))
+        && characteristics.is_none_or(|c| c & NCF_PHYSICAL != 0 && c & NCF_VIRTUAL == 0)
+}
+// Of several Wi-Fi adapters, a working one first, then one with a Wi-Fi interface up.
+pub(crate) fn rank(problem: u32, listed: bool) -> u8 {
+    u8::from(problem == 0) * 2 + u8::from(listed)
 }
 fn wifi_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
@@ -355,6 +408,7 @@ pub unsafe extern "C" fn oh_wifi_adapter(output: *mut Adapter) -> i32 {
             return last_error();
         }
         let mut selected = Adapter::default();
+        let mut selected_rank = 0;
         let mut found = false;
         for index in 0..4096 {
             let mut device = SP_DEVINFO_DATA {
@@ -368,7 +422,15 @@ pub unsafe extern "C" fn oh_wifi_adapter(output: *mut Adapter) -> i32 {
                 break;
             }
             let name = device_name(devices.0, &device);
-            if !wireless.contains(&interface_id(devices.0, &device)) && !wifi_name(&name) {
+            let driver = driver(devices.0, &device);
+            let listed = wireless.contains(&driver.id);
+            if !is_wifi(
+                driver.if_type,
+                driver.medium,
+                driver.characteristics,
+                listed,
+                &name,
+            ) {
                 continue;
             }
             let mut status = 0;
@@ -381,7 +443,7 @@ pub unsafe extern "C" fn oh_wifi_adapter(output: *mut Adapter) -> i32 {
             if status & DN_HAS_PROBLEM == 0 {
                 problem = 0;
             }
-            if found && (selected.problem != 0 || problem == 0) {
+            if found && rank(problem, listed) <= selected_rank {
                 continue;
             }
             let mut candidate = Adapter::default();
@@ -405,6 +467,7 @@ pub unsafe extern "C" fn oh_wifi_adapter(output: *mut Adapter) -> i32 {
             copy_text(&mut candidate.date, &driver_date(devices.0, &device));
             candidate.problem = problem;
             selected = candidate;
+            selected_rank = rank(problem, listed);
             found = true;
         }
         unsafe {

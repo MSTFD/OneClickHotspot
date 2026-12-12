@@ -19,7 +19,7 @@ banner with a status icon shows whether the hotspot is on, and Diagnose marks ea
 check with an icon. The app follows Windows' light or dark mode, accent color and
 high-contrast themes.
 
-Version 1.1.0 uses an embedded Rust core for adapter/service queries, neighbor lookup,
+Version 1.2.0 uses an embedded Rust core for adapter/service queries, neighbor lookup,
 Wi-Fi band detection, DNS probes, network validation, source selection and QR pixels.
 The WinForms interface and Windows hotspot control remain in C#. Diagnostics,
 routine health reads and reads of the saved network and connections run on a worker;
@@ -30,9 +30,24 @@ there can pause the window briefly. The app skips unused neighbor scans and chec
 saved settings less often.
 
 **Start at sign-in** is optional and off by default. It starts this EXE in the tray and
-turns the hotspot on after you sign in to Windows. If you move the EXE, enable the
-option again from its new location. **Keep hotspot on with no devices** controls
-Windows' idle timeout.
+turns the hotspot on after you sign in to Windows; if no connection has internet within
+2 minutes, it turns on when one comes. If you move the EXE, enable the option again
+from its new location. **Keep hotspot on with no devices** controls Windows' idle
+timeout.
+
+One change runs at a time. While the hotspot turns on or off, saves settings or
+repairs, other changes ask you to wait; Turn on and Turn off still count, and the last
+one decides. While the hotspot is on, the app checks which connection to share when
+the network changes and every 30 seconds, and restarts the hotspot on a new one. Out
+of sight, in the tray or minimized, a hotspot with nothing changing is read every 15
+seconds instead of every 3; a network change, a drop, a start or a wake brings back
+3-second reads. The device list, saved network and connections are read when the
+window is shown; the tray tip shows Windows' device count meanwhile. If
+Windows stops saying whether the hotspot is on, the window shows *Checking the
+hotspot...*; after 45 seconds the app tries once more, then stops. Saving the network
+name, password, band or security turns the hotspot off first, then checks that
+Windows kept them. The 6 GHz band needs WPA3 security. A WPA3-only hotspot's QR code
+says so (SAE), as phones can't join it as WPA2.
 
 In **Diagnose...**, choose an individual fix or **Fix all** to review the repairs for
 current problems and warnings. Adapter, service and driver repairs share one Windows
@@ -48,7 +63,7 @@ Updates are manual: exit the app and replace the EXE at the same path.
 
 ## Local data and removal
 
-The app keeps its connection choice and metered-network consent under
+The app keeps its connection choice and metered-data consent for each network under
 `HKCU\Software\OneClickHotspot`, and local logs under
 `%LOCALAPPDATA%\OneClickHotspot`. On first use, the EXE extracts its matching Rust
 library to a hash-verified `native` cache inside that folder. Elevated runs use
@@ -92,9 +107,9 @@ GitHub release.
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
-[SignPath Foundation](https://signpath.org). Signing is being set up; until a release
-says it is signed, the EXE is unsigned.
+Version 1.2.0 is unsigned. The workflow supports optional signing through
+[SignPath.io](https://about.signpath.io) and [SignPath Foundation](https://signpath.org)
+when the project has been approved and configured.
 
 - Only release EXEs built by this repository's GitHub Actions workflow from its own
   source are signed. Each signing request is approved manually.

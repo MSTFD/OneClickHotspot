@@ -3,8 +3,8 @@
 ## Automated
 
 Run with `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test`.
-It builds the Rust core for x86, x64 and ARM64, runs seven Rust tests on x64, then
-runs 199 xUnit tests (net48, including the gated hardware/measurement checks).
+It builds the Rust core for x86, x64 and ARM64, runs eight Rust tests on x64, then
+runs the xUnit suite (net48, including the gated hardware/measurement checks).
 `cargo fmt --check` and `cargo clippy --release --locked --target
 x86_64-pc-windows-msvc --all-targets -- -D warnings` also pass in `native/`.
 
@@ -37,28 +37,31 @@ Each test sets up the fault in `FakeWindows`, runs the check, and asserts four t
 | # | Fault set up in `FakeWindows` | Expected fix |
 |---|------------------------------|--------------|
 | 1 | Missing, disabled or failed adapter | Device Manager, enable or restart |
-| 2 | Wi-Fi radio off; airplane mode (all radios off) | Radios API turns Wi-Fi on, no UAC |
+| 2 | Wi-Fi radio off; all radios off; Windows accepts but Wi-Fi stays off | Radios API turns Wi-Fi on, no UAC; done only once Wi-Fi reports on within 5 s; airplane mode named as a possible cause |
 | 3 | Disabled, stopped or missing services | Restore defaults and start, or open Recovery |
-| 3 | ipnat error 31 | Restart driver and services, verify startup, offer reboot on failure |
-| 4 | No internet profile; profile appears after 30 s; never appears; turned off while waiting | Countdown, retry for 120 s, then explanation (fake clock); turning off ends the wait |
+| 3 | ipnat error 31 alone | No problem; the health check stays quiet |
+| 3 | ipnat error 31 after a refused start or a drop | Restart driver and services, verify startup; on failure treat the driver as stuck and offer a reboot |
+| 3 | IPNAT unload failure (Kernel-PnP 1080) since boot | Offer only a reboot, run last in Fix all; no driver restart; stop turning the hotspot back on |
+| 4 | No internet profile; profile appears after 30 s; never appears; turned off while waiting; at sign-in, appears after 2 minutes | Countdown, retry for 120 s, then explanation (fake clock); turning off ends the wait; at sign-in or after Windows turned it off, turns on when a connection comes |
 | 5 | Internet profile is WireGuard, Surfshark, Tailscale or vEthernet; physical Ethernet also up | Default is the physical source; picker lists all; the choice is remembered; a chosen VPN can be swapped back from Diagnose |
 | 6 | Power saving on; hotspot drops while wanted | Disable offered; restart after the drop; a drop after 5 minutes with no devices is put down to power saving |
-| 7 | Power management allows turn-off; setting can't be read | Change and adapter restart through UAC |
+| 7 | Power management allows turn-off; setting can't be read; driver doesn't offer it; registry set but driver unconfirmed | Change and adapter restart through UAC; no fix for the last two |
 | 8 | 5 GHz chosen but unsupported; PC on 2.4 GHz Wi-Fi, shared or not, with 5 GHz chosen | Offer "Use any band" (Auto) |
-| 9 | SSID of 33 bytes; passwords of 7 and 64 characters; non-ASCII; WPA3 unsupported | Rejected before applying; WPA2 fallback |
+| 9 | SSID of 33 bytes; passwords of 7 and 64 characters; non-ASCII; WPA3 unsupported; 6 GHz without WPA3 | Rejected before applying; WPA2 fallback, with any band on 6 GHz; settings written only once the hotspot is off, then read back |
 | 10 | Policy, carrier, edition or hardware restriction | Relevant settings, policy unchanged |
-| 11 | Overlapping upstream addresses or custom ICS scope | Network selection |
-| 12 | Missing IPv4 address or DNS failure | Name the firewall, open firewall settings |
-| 13 | 8/8 clients | Limit shown, open Mobile hotspot to review devices |
-| 14 | Cost Variable or Fixed; WWAN profile; roaming | Confirmation required before start; remembered per connection, asked again when roaming |
+| 11 | Any interface that's up, VPNs and virtual switches included, on the hotspot's range or gateway address; custom ICS scope | Network selection |
+| 12 | Missing IPv4 address or DNS failure; a device outside the hotspot's range; Windows counts more devices than it lists | Name the firewall, open firewall settings; can't check when the list is short |
+| 13 | 8/8 clients; count unknown | Limit shown, open Mobile hotspot to review devices; can't check |
+| 14 | Cost Variable, Fixed or unknown; WWAN profile; roaming; network changes on the same adapter | Confirmation required before start; remembered per network, asked again when roaming, over the limit or unidentified |
 | 15 | Wake from sleep; Windows' internet moves to another connection; a VPN connects; sharing driver stuck or DNS unanswered while on; start at sign-in on or off; Windows refuses a startup write | Restart after drops, which don't count for a minute after waking or a network change; the hotspot follows a better connection but not a VPN; a broken running hotspot is reported within a minute; Diagnose offers to enable startup, and registry failures are explained |
-| 16 | Settings page blocked | Open the page after attempting upstream repairs |
+| 16 | Settings page blocked; PC set to restart after Fix all | Open the page after attempting upstream repairs; not before a restart |
 | 17 | Standard user declines UAC | Show skipped repairs and finish non-admin fixes |
 
 ### Fix all with FakeWindows
 
 - Combine a faulty adapter, adapter power saving, Wi-Fi off, disabled services,
-  error 31, unsupported band and security, idle timeout and startup off. Expect one
+  error 31 after a refused start, unsupported band and security, idle timeout and
+  startup off. Expect one
   confirmation and one elevated launch. Cancel before elevation changes nothing.
   Check the shared adapter restart, dependency order, single settings save, progress,
   per-row results and full recheck. Open each manual destination once at the end.
@@ -71,16 +74,31 @@ Each test sets up the fault in `FakeWindows`, runs the check, and asserts four t
   the hotspot cannot start. Show the Fast Startup note and offer a full restart.
   Reboot only with consent, only after failed verification and only as the last step.
   Test a successful start with the hotspot initially on and off, plus a change of
-  metered connection between confirmation and testing.
+  metered connection between confirmation and testing. A driver the repair couldn't
+  start stays stuck at the next Check again, with only the restart offered.
+- With an IPNAT unload failure since boot, Fix all lists only Restart the PC for the
+  driver, runs no elevated driver operation and restarts after the other fixes. Error
+  31 with no unload failure and no refused start is OK.
 - Leave **Fix all** disabled when only uncertain or skipped checks remain. Check
   the footer wraps at 480 pixels in light and dark modes at all four scales.
 
 ### Other units
 
-- **Start flow:** radio on, then source, then metered confirmation, then start; Turn off
-  is never blocked.
+- **Start flow:** radio on, then source (picked again on each attempt), then metered
+  confirmation, then start; Turn off is never blocked. One change runs at a time; Turn
+  on or off during one decides the end state, and other changes are refused. A start
+  that timed out and that Windows completes within 2 minutes is kept, or turned off if
+  Turn off came meanwhile.
+- **Following the connection:** a network change, or 30 s, re-picks what to share and
+  restarts the hotspot on a new pick; the same pick at a new cost asks again.
+- **Windows calls:** a call that times out is canceled; a read that hangs gives up after
+  30 s (2 minutes in Diagnose), and polls and Diagnose carry on. An unknown hotspot
+  state shows as Checking, is retried once after 45 s, then given up; only Off after On
+  counts as a drop.
 - **Recovery:** 3 drops in 60 s trigger one recovery, then the app turns the hotspot
-  off with an explanation (existing behaviour).
+  off with an explanation (existing behaviour). A drop while the sharing driver is
+  stuck until restart stops at once and says a PC restart is needed; the event log is
+  read only while ipnat isn't running, never on healthy polls.
 - **Main window lists:** the connection list starts with Automatic, naming what it
   shares, marks VPNs, virtual adapters and connections without internet, and keeps a
   remembered connection that isn't connected; bands and security types are the
@@ -88,11 +106,13 @@ Each test sets up the fault in `FakeWindows`, runs the check, and asserts four t
 - **Diagnose window:** every check is listed with its verdict, problems first; each
   problem the app can fix has a button under it; a fix runs, then every check runs
   again; a declined UAC prompt is said; restarting the PC asks first.
-- **Support bundle:** SSID, password, the names of connected Wi-Fi and cellular
-  networks, MACs (`:`/`-`/bare), IPv4 and IPv6 are all redacted; the zip contains the
-  log, diagnostics and unmodified dependency notices.
+- **Support bundle:** SSID, password, the names of Wi-Fi and cellular networks now and
+  when Diagnose ran, MACs (`:`/`-`/bare), IPv4 and IPv6 are all redacted; the zip
+  contains the log, diagnostics and unmodified dependency notices.
 - **Rust core:** invalid buffers, UTF-8 SSID byte limits, passphrase rules, subnet
-  boundaries, source ordering, DNS response matching, QR pixel bounds and escaping.
+  boundaries, source ordering, DNS response matching, QR pixel bounds and escaping, SAE
+  in a WPA3-only join code, and a Wi-Fi adapter judged by its driver, a working one
+  first.
 - **Background work:** a delayed poll cannot overwrite a later Turn off; duplicate
   polls do not overlap; diagnostics can wait without blocking their caller.
 - **Elevated helper:** touches only the Wi-Fi adapter, hotspot services and ipnat.
@@ -109,7 +129,8 @@ Each test sets up the fault in `FakeWindows`, runs the check, and asserts four t
 - **Main window updates:** an unchanged poll neither lays out nor repaints the
   window; an older read of the saved network cannot replace a newer one; the fields
   fill even when the QR code can't be drawn; a failed save leaves them usable; the
-  window can be disposed twice, as Exit does; dark mode
+  window can be disposed twice, as Exit does; the connection list and Keep checkbox
+  follow Windows on activation and network changes; dark mode
   colors the window, banner, accent toggle and secondary text, and high contrast
   keeps the system's colors and button.
 - **Log:** rotation at the size limit, and no secrets written.

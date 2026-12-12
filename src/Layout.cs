@@ -52,6 +52,7 @@ static class UiLayout
         var field = Column();
         var label = new Label();
         Text(label, caption);
+        label.Font = Strong;
         label.Margin = new Padding(0, 0, 0, 4);
         input.Dock = DockStyle.Top;
         // Sized as Windows draws it: a combo box is taller than its default size.

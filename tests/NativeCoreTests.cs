@@ -19,7 +19,7 @@ public class NativeCoreTests
     [InlineData("192.168.137.2/24", "192.168.137.1", true)]
     [InlineData("192.168.136.5/23", "192.168.137.1", true)]
     [InlineData("192.168.138.2/24", "192.168.137.1", false)]
-    [InlineData("192.168.137.1/24", "192.168.137.1", false)]
+    [InlineData("192.168.137.1/24", "192.168.137.1", true)]
     [InlineData("10.0.0.1/0", "192.168.137.1", true)]
     public void NativeSubnetChecksCoverBoundaries(string network, string gateway, bool overlap)
     {
@@ -32,7 +32,7 @@ public class NativeCoreTests
     [InlineData("12345678901234567890123456789012", "123456789012345678901234567890123456789012345678901234567890123", 232)]
     public void NativeQrHasOpaquePixelsAndAWhiteQuietZone(string ssid, string password, int pixels)
     {
-        string payload = WifiQr.Payload(ssid, password);
+        string payload = WifiQr.Payload(ssid, password, "Wpa2");
         using (var bitmap = WifiQr.Render(payload, pixels))
         {
             string folder = Environment.GetEnvironmentVariable("ONECLICK_NATIVE_ARTIFACTS");

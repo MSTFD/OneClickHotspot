@@ -1,6 +1,21 @@
 # Freeware implementation notes
 
-## Public release scan
+## Version 1.2.0 release checks
+
+The release review covered credential handling, diagnostic exports, native library
+loading, startup, elevated repairs and release permissions. A failed final check
+now cancels any pending PC restart. Each retry checks the selected network and
+its cost again, including when the adapter stays the same. Support exports omit
+the log if Windows cannot supply the current hotspot credentials for redaction.
+The native loader rejects a relative cache path. Elevated batches are bounded.
+
+The build job has read access. Only the tag publication job can write a release,
+and it checks that the tag matches the EXE version. The optional signing step
+remains disabled for this unsigned release. The original vendor files, old
+commercial history and local test output remain outside the public source tree.
+ARM64 was cross-compiled and still needs hardware testing.
+
+## Original 1.1.0 public release scan
 
 The release was prepared from the freeware working tree. All 22 commits reachable
 from the three local branches were inventoried. The scan covered 142 distinct file
@@ -31,7 +46,56 @@ Earlier dated measurements below describe development builds.
 
 The current app is a portable, unsigned EXE. All features are free. The former
 commercial plan is superseded: there is no paid tier, licence server, account,
-telemetry, signing step, MSIX installer or automatic updater.
+telemetry, MSIX installer or automatic updater.
+
+## Internet sharing driver on 2026-12-11
+
+Error 31 on ipnat alone no longer counts as a stuck driver. On this PC, a Realtek
+driver reset left ipnat stopped with error 31, and the next hotspot start loaded it
+normally. The real wedge on 2026-12-04 also logged Kernel-PnP event 1080 ("\Driver\IPNAT
+failed to unload", 0xC0000034) 1,212 times. Windows writes that event to the
+Microsoft-Windows-Kernel-PnP/Device Management log, not System, with the driver in the
+FailureName field. Signed-in users can read that log.
+
+The app treats the driver as stuck until restart when ipnat isn't running and there is
+an unload failure since boot, or when the repair's elevated start leaves it stopped with
+error 31. Then Diagnose offers only Restart the PC, and the poller stops turning the
+hotspot back on. A stopped driver with error 31 gets the driver restart only after a
+refused start or a drop. The event query is bounded by the tick count and runs only while
+ipnat isn't running. On this PC it took 11.6 ms warm and 15 ms cold, and found nothing
+since boot. The elevated helper's allowlist is unchanged. Seven Rust tests and 204 C#
+tests pass.
+
+## Backend audit fixes on 2026-12-11
+
+All 20 findings of the backend audit were addressed, plus one more: Fix all no longer
+opens Settings pages just before the PC restarts. Hotspot changes run one at a time,
+and Turn on or Turn off during one decides the end state. Windows calls that time out
+are canceled, and a start Windows completes late is kept or turned off. The hotspot
+is managed through the connected profile, follows the shared connection on network
+changes and every 30 seconds, and re-picks it on each start attempt. Metered consent
+is kept per network and asked for unknown costs. An unknown hotspot state shows as
+Checking and isn't counted as a drop. Settings are written only once the hotspot is
+off and read back. Diagnose reports what the running hotspot shares, checks addresses
+against the hotspot's range and every interface that's up, reads adapter power saving
+from the driver, and refuses 6 GHz without WPA3. The Wi-Fi adapter is picked by its
+driver's interface type, medium and characteristics, a working one first. A WPA3-only
+QR code says SAE (native ABI 2). The support bundle also hides the names read when
+Diagnose ran. Turning Wi-Fi on counts only once Windows reports it on.
+
+The elevated helper's allowlist is unchanged; no new operation runs elevated. Read-only
+checks on this PC, unelevated, with the hotspot off: the tethering manager for the
+internet profile and for the Wi-Fi adapter's profile both said Off, 0 of 8 devices;
+the HomeNet sharing query returned 11 rows in about 25 to 150 ms and no shared
+connection; the native adapter query found the Realtek adapter (interface type 71,
+no problem code); the driver power query failed with "Generic failure", so the
+registry value (set) is shown as Can't check; two interfaces were up and neither used
+192.168.137.x. Eight Rust tests and 271 C# tests pass.
+
+Still needs real hardware: whether HomeNet names the shared connection while Mobile
+Hotspot runs, iPhone handling of SAE join codes, the driver power query on other
+chipsets, a start Windows completes late, network-change bursts as the hotspot
+starts, 6 GHz adapters, and machines with more than one Wi-Fi adapter.
 
 ## Runtime and integration
 

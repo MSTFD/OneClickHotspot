@@ -32,7 +32,9 @@ static class NativeCore
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate uint AbiFn();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int ValidateFn(byte[] a, uint alen, byte[] b, uint blen);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int PayloadFn(byte[] a, uint alen, byte[] b, uint blen, [Out] byte[] output, uint capacity);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int PayloadFn(byte[] a, uint alen, byte[] b, uint blen, uint sae, [Out] byte[] output,
+        uint capacity);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int QrFn(byte[] text, uint length, uint pixels, [Out] byte[] output, uint capacity);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int PairFn(byte[] a, uint alen, byte[] b, uint blen);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int PickFn(uint[] flags, uint count);
@@ -72,11 +74,20 @@ static class NativeCore
             data = copy.ToArray();
         }
         string digest;
-        using (var sha = SHA256.Create()) { digest = BitConverter.ToString(sha.ComputeHash(data)).Replace("-", ""); }
+        // Windows' own SHA-256: the managed one takes about 10 ms to warm up.
+        using (var sha = new SHA256Cng())
+        {
+            digest = BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "");
+        }
         // Elevated repairs must not operate through the user's writable cache.
         var baseFolder = new WindowsPlatform().IsAdmin() ? Environment.SpecialFolder.ProgramFiles :
             Environment.SpecialFolder.LocalApplicationData;
-        string folder = Path.Combine(Environment.GetFolderPath(baseFolder), "OneClickHotspot", "native", digest);
+        string root = Environment.GetFolderPath(baseFolder);
+        if (string.IsNullOrWhiteSpace(root) || !Path.IsPathRooted(root))
+        {
+            throw new IOException("Windows could not locate the native library cache.");
+        }
+        string folder = Path.Combine(root, "OneClickHotspot", "native", digest);
         Directory.CreateDirectory(folder);
         string path = Path.Combine(folder, "hotspot_core.dll");
         // A damaged or replaced copy is written again, once.
@@ -102,7 +113,7 @@ static class NativeCore
             }
             // Hold a read lock while checking and loading so the bytes cannot change in between.
             using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (var sha = SHA256.Create())
+            using (var sha = new SHA256Cng())
             {
                 if (file.Length == data.Length &&
                     BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "") == digest)
@@ -125,7 +136,7 @@ static class NativeCore
                     }
                     var abi = GetProcAddress(loaded, "oh_abi_version");
                     if (abi == IntPtr.Zero || ((AbiFn)Marshal.GetDelegateForFunctionPointer(abi,
-                        typeof(AbiFn)))() != 1)
+                        typeof(AbiFn)))() != 2)
                     {
                         throw new InvalidDataException("The Rust core ABI is incompatible.");
                     }
@@ -158,11 +169,12 @@ static class NativeCore
         var a = Utf8(ssid); var b = Utf8(passphrase);
         return Checked(validate(a, (uint)a.Length, b, (uint)b.Length));
     }
-    public static string WifiPayload(string ssid, string passphrase)
+    public static string WifiPayload(string ssid, string passphrase, bool sae)
     {
         var a = Utf8(ssid); var b = Utf8(passphrase);
         var output = new byte[4096 + 32];
-        int count = Checked(payload(a, (uint)a.Length, b, (uint)b.Length, output, (uint)output.Length));
+        int count = Checked(payload(a, (uint)a.Length, b, (uint)b.Length, sae ? 1u : 0u, output,
+            (uint)output.Length));
         return Encoding.UTF8.GetString(output, 0, count);
     }
     public static Bitmap RenderQr(string text, int pixels)

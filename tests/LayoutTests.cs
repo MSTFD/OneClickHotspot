@@ -176,6 +176,8 @@ public class LayoutTests
         {
             using (var form = new HotspotForm(new FakeWindows(), new FakeClock(), false))
             {
+                form.ShowInTaskbar = false;
+                form.Opacity = 0;
                 form.Show();
                 var box = Field<TextBox>(form, "password");
                 var button = All(form).OfType<Button>().Single(b => b.AccessibleName == "Show password");
@@ -245,6 +247,96 @@ public class LayoutTests
                 gate.SetResult(true);
                 Pump(older);
                 Assert.Equal("Renamed", Field<TextBox>(form, "ssid").Text);
+            }
+        });
+    }
+
+    // With one choice, or a setting Windows couldn't read, the user can't refresh them.
+    [Fact]
+    public void TheConnectionListAndKeepCheckboxFollowWindows()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            var ethernet = os.SourceList[0];
+            os.SourceList.Clear();
+            os.PowerSavingOn = null;
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                // Out of sight, they're read once the window is shown.
+                form.ShowInTaskbar = false;
+                form.Opacity = 0;
+                form.Show();
+                var source = Field<ComboBox>(form, "source");
+                var keep = Field<CheckBox>(form, "keep");
+                Pump((Task)form.GetType().GetMethod("ReadSources", BindingFlags.NonPublic |
+                    BindingFlags.Instance).Invoke(form, new object[] { false }));
+                Call(form, "ReadKeep");
+                Assert.False(source.Enabled);
+                Assert.False(keep.Enabled);
+                // A network comes, which Windows announces.
+                os.SourceList.Add(ethernet);
+                os.ChangeNetwork();
+                typeof(System.Windows.Forms.Timer).GetMethod("OnTick", BindingFlags.NonPublic |
+                    BindingFlags.Instance).Invoke(Field<System.Windows.Forms.Timer>(form, "timer"),
+                    new object[] { EventArgs.Empty });
+                Application.DoEvents();
+                Assert.True(source.Enabled);
+                // Windows can say again when the window is next activated.
+                os.PowerSavingOn = false;
+                typeof(Form).GetMethod("OnActivated", BindingFlags.NonPublic |
+                    BindingFlags.Instance).Invoke(form, new object[] { EventArgs.Empty });
+                Application.DoEvents();
+                Assert.True(keep.Enabled);
+                Assert.True(keep.Checked);
+            }
+        });
+    }
+
+    // Out of sight, a steady hotspot is read at every fifth tick and its devices are only
+    // counted; a network change is read at the next tick. Started in the tray, the saved
+    // network is read once the window is shown.
+    [Fact]
+    public void AWindowOutOfSightReadsLess()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            os.TetherNow.State = TetherState.On;
+            os.TetherNow.Clients = 1;
+            os.ClientList.Add(Device(1));
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                var timer = Field<System.Windows.Forms.Timer>(form, "timer");
+                Pump((Task)form.GetType().GetMethod("Initialize", BindingFlags.NonPublic |
+                    BindingFlags.Instance).Invoke(form, new object[] { false }));
+                timer.Stop();
+                Action tick = () =>
+                {
+                    typeof(System.Windows.Forms.Timer).GetMethod("OnTick",
+                        BindingFlags.NonPublic | BindingFlags.Instance).Invoke(timer,
+                        new object[] { EventArgs.Empty });
+                    Application.DoEvents();
+                };
+                int reads = os.TetherReads;
+                for (int i = 0; i < 10; i++)
+                {
+                    tick();
+                }
+                Assert.Equal(reads + 2, os.TetherReads);
+                os.ChangeNetwork();
+                tick();
+                Assert.Equal(reads + 3, os.TetherReads);
+                var clients = Field<ListView>(form, "clients");
+                Assert.Empty(clients.Items);
+                Assert.Equal("Connected devices: 1 of 8", Field<Label>(form, "count").Text);
+                Assert.Equal("Hotspot is on, 1 device", Field<NotifyIcon>(form, "tray").Text);
+                Assert.Equal("", Field<TextBox>(form, "ssid").Text);
+                typeof(Form).GetMethod("OnActivated", BindingFlags.NonPublic |
+                    BindingFlags.Instance).Invoke(form, new object[] { EventArgs.Empty });
+                Application.DoEvents();
+                Assert.Single(clients.Items);
+                Assert.Equal("MyHotspot", Field<TextBox>(form, "ssid").Text);
             }
         });
     }
@@ -358,6 +450,7 @@ public class LayoutTests
             using (var form = new HotspotForm(new FakeWindows(), new FakeClock(), false))
             {
                 Scale(form, scale);
+                Call(form, "Restyle");
                 typeof(HotspotForm).GetMethod("ReadNetwork", BindingFlags.NonPublic |
                     BindingFlags.Instance).Invoke(form, null);
                 Verify(form, "main-default-" + (int)(scale * 100));
@@ -426,7 +519,7 @@ public class LayoutTests
         {
             var os = new FakeWindows { PowerSavingOn = true };
             // A fix that asks for permission, with the UAC shield.
-            os.Services["ipnat"].ExitCode = 31;
+            os.Services["icssvc"].StartMode = "disabled";
             using (var form = new DiagnoseForm(os, new HotspotController(os, new FakeClock())))
             {
                 using (var dialog = form.RepairDialog("Restart the internet sharing driver." +

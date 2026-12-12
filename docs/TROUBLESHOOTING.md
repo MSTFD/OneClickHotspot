@@ -32,8 +32,9 @@ last Settings page, use the individual buttons to revisit the others.
 
 ### Wi-Fi
 
-- *Wi-Fi is off,* or *Airplane mode is on:* **Turn on Wi-Fi**. By hand: use the network
-  icon in the taskbar.
+- *Wi-Fi is off,* sometimes with *Airplane mode may be on:* **Turn on Wi-Fi**. The fix
+  waits up to 5 seconds for Windows to say Wi-Fi is on. If it stays off, turn off
+  airplane mode or the PC's Wi-Fi switch, or use the network icon in the taskbar.
 - *Windows doesn't let One Click Hotspot see or switch Wi-Fi:* **Open Radios settings**
   and let apps control radios, or turn on Wi-Fi from the network icon in the taskbar.
 - *No Wi-Fi to switch on:* **Open Device Manager** and check the adapter as above.
@@ -60,21 +61,33 @@ last Settings page, use the individual buttons to revisit the others.
 
 ### Internet sharing driver
 
-- *Stuck:* after a Wi-Fi driver reset, devices may join but get no internet. Choose
-  **Restart the internet sharing driver**. This stops the Mobile Hotspot and Internet
-  Connection Sharing services, restarts the ipnat driver and starts both services
-  again. Devices may disconnect. Diagnose checks that ipnat is running without error
-  31 and tests hotspot startup. A hotspot that was off is turned off after the test.
-- If the driver stays stuck or the startup test fails, save your work and choose
-  **Restart the PC**. You can opt into this fallback in the repair summary. It is
-  off by default and runs last. Use Restart because Shut down can leave the driver
-  stuck when Fast Startup is on.
+- *Stopped after an earlier error (OK):* after a Wi-Fi driver reset, Windows may stop
+  the ipnat driver with error 31. It usually starts again with the hotspot, so this
+  alone isn't a problem.
+- *Stopped after an error, and then the hotspot didn't start or turned itself off:*
+  choose **Restart the internet sharing driver**. This stops the Mobile Hotspot and
+  Internet Connection Sharing services, restarts the ipnat driver and starts both
+  services again. Devices may disconnect. Diagnose checks that ipnat is running
+  without error 31 and tests hotspot startup. A hotspot that was off is turned off
+  after the test. If the driver or the test fails, Diagnose offers **Restart the PC**.
+  You can opt into that fallback in the repair summary. It is off by default and runs
+  last.
+- *Stuck until the PC restarts:* Windows logged that ipnat failed to unload since it
+  started, or restarting the driver couldn't start it. Event Viewer shows the failure
+  as Kernel-PnP event 1080 under Applications and Services Logs, Microsoft, Windows,
+  Kernel-PnP, Device Management. The driver's old copy stays in memory, so restarting
+  the driver, services or adapter can't help. One Click Hotspot stops turning the
+  hotspot back on and says why. Save your work and choose **Restart the PC**; in
+  **Fix all** it runs last. Use Restart because Shut down can leave the driver stuck
+  when Fast Startup is on.
 - *Missing:* **Open Recovery settings** to review Windows repair options.
 
 ### Internet connection
 
 - *Isn't connected to the internet:* **Open network settings** to connect to Wi-Fi or
   plug in a network cable. Turning the hotspot on waits up to 2 minutes for a connection.
+  At sign-in, or after Windows turned the hotspot off, it keeps waiting after that and
+  turns on when a connection with internet comes.
 - *Connected but has no internet access:* if the network has a sign-in page, as in hotels
   and airports, sign in from a browser; otherwise connect to another network.
 
@@ -84,6 +97,9 @@ last Settings page, use the individual buttons to revisit the others.
   internet. A button such as **Share Ethernet instead** shares a physical connection.
   Otherwise choose one under Connection to share in the main window, or **Open VPN
   settings** to disconnect the VPN. Only you can decide whether to disconnect it.
+- While the hotspot is on, the app checks which connection to share when the network
+  changes and every 30 seconds, and restarts the hotspot on a new one. When Windows
+  says, Diagnose names the connection the running hotspot shares.
 
 ### Hotspot power saving
 
@@ -98,11 +114,19 @@ last Settings page, use the individual buttons to revisit the others.
   check):* **Stop Windows turning it off**; Wi-Fi drops for a few seconds while the adapter
   restarts. By hand: in Device Manager, open the adapter's Properties and, on the Power
   Management tab, clear "Allow the computer to turn off this device to save power".
+- *Set never to turn it off, but the driver didn't confirm it (Can't check):* the
+  setting is already made; Windows couldn't ask the driver. If Wi-Fi still drops, update
+  the driver.
+- *The driver doesn't offer Windows' setting (Can't check):* the driver handles its own
+  power saving. Check the adapter maker's settings or a newer driver.
 
 ### Wi-Fi band
 
 - *Set to a band this Wi-Fi adapter can't use:* **Use any band**, or choose another under
   Band in the main window.
+- *Set to 6 GHz with WPA2 or WPA3/WPA2 security:* 6 GHz needs WPA3, so the hotspot won't
+  start. **Use any band**, or choose WPA3 under Security. The app won't save 6 GHz
+  without WPA3.
 - *This PC is on a Wi-Fi network in another band (Warning):* many adapters use only one
   band at a time. **Use any band**.
 - *Windows won't say which band (Can't check):* Windows hides it while location access is
@@ -117,7 +141,7 @@ last Settings page, use the individual buttons to revisit the others.
 - *The password must be 8 to 63 characters:* **Edit the network in Settings**. Use
   English letters, digits, spaces and the symbols on a US keyboard.
 - *Security this Wi-Fi adapter doesn't support:* **Use WPA2**, or choose WPA2 under
-  Security in the main window.
+  Security in the main window. On 6 GHz, Use WPA2 also sets any band.
 - Whether a device supports WPA3 can't be checked. If an older one can't join a WPA3
   hotspot, use WPA2.
 
@@ -138,7 +162,8 @@ These buttons show where to check restrictions. Only their owners can change the
 ### Address range
 
 - *Uses the same addresses as the hotspot:* the hotspot gives devices 192.168.137.x
-  addresses unless changed, and a network this PC is on uses them too. Change the address
+  addresses unless changed, and a connection that's up on this PC uses them too. Every
+  connection is checked, including VPNs and virtual switches. Change the address
   range on that network's router, for example to 192.168.1.x, or **Choose another
   network**.
 
@@ -150,11 +175,14 @@ These buttons show where to check restrictions. Only their owners can change the
   on port 53 for the hotspot network. The app leaves firewall rules unchanged.
 - *A device hasn't been given an address (Warning):* if that lasts, allow DHCP on ports 67
   and 68 the same way. A DHCP block can't be checked directly; Diagnose infers it.
+- *Windows counts more devices than it listed (Can't check):* choose Check again in a
+  moment.
 
 ### Connected devices
 
 - *The hotspot is full:* **See connected devices**, then disconnect one on the
   device itself. Windows sets the limit.
+- *Windows didn't say how many devices are connected (Can't check):* choose Check again.
 
 ### Data costs
 
@@ -162,6 +190,9 @@ These buttons show where to check restrictions. Only their owners can change the
   roaming can cost more. **Review connection settings** and check your plan. A repair
   that needs to start the hotspot includes data charges in its confirmation. That
   approval applies only to the connection shown during this repair.
+- Turning the hotspot on asks before sharing a metered connection, or one whose cost
+  Windows doesn't say, once for each network. It asks every time while roaming or over
+  the data limit, or when Windows doesn't identify the network.
 
 ### After a restart
 
@@ -179,7 +210,8 @@ start at sign-in on, it turns on once you sign in.
 ### Mobile hotspot settings page
 
 - *Stays blank or won't open:* **Fix all** tries the adapter, service and driver
-  repairs first, then opens the page. **Open the page** also works on its own.
+  repairs first, then opens the page. **Open the page** also works on its own. If the
+  PC is set to restart at the end, Fix all doesn't open the page.
 - *Can't check:* whether the page opens can't be checked from the app. **Open the page**
   shows it; by hand, it's Settings > Network & internet > Mobile hotspot.
 
@@ -191,5 +223,6 @@ start at sign-in on, it turns on once you sign in.
 ## Still stuck?
 
 In Diagnose, choose **Export support bundle...** to save a zip for troubleshooting. It
-holds the app and Windows versions, Diagnose's results and the log, with the network name,
-password, and MAC and IP addresses removed. **View log** shows the log itself.
+holds the app and Windows versions, Diagnose's results and the log, with network names
+(now and when Diagnose ran), the password, and MAC and IP addresses removed. **View
+log** shows the log itself.

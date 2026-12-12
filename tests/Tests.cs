@@ -21,10 +21,24 @@ sealed class FakeWindows : IWindows
         {
             Id = "{eth}", Name = "Ethernet", Description = "Realtek PCIe GbE",
             IanaType = 6, Hardware = true, Internet = true, Cost = "Unrestricted",
+            NetworkId = "{home-lan}"
+        }
+    };
+    // Every interface that's up, as Windows lists them, apart from the hotspot's own.
+    public List<SourceInfo> InterfaceList = new List<SourceInfo>
+    {
+        new SourceInfo
+        {
+            Id = "{eth}", Name = "Ethernet", Description = "Realtek PCIe GbE",
             Addresses = new[] { "192.168.1.20/24" }
         }
     };
+
+    public IReadOnlyList<SourceInfo> Interfaces() => InterfaceList;
     public string InternetId = "{eth}";
+    // What Windows says about its internet connection read on its own; when null, the
+    // matching entry of SourceList. With neither, Windows can't read it.
+    public SourceInfo InternetProfile;
     public TetherInfo TetherNow = new TetherInfo { State = TetherState.Off, MaxClients = 8 };
     public string StartStatus = "Success", StopStatus = "Success";
     // When set, Start waits for it, as Windows takes a few seconds to start.
@@ -67,27 +81,66 @@ sealed class FakeWindows : IWindows
     public List<string> LogLines = new List<string>();
     public string LogDir;
     public TaskCompletionSource<bool> ReadGate;
+    // Thrown by reads on a worker, as when Windows doesn't answer in time.
+    public Exception ReadError;
+    public bool ClientsFail;
 
-    public async Task<T> ReadAsync<T>(Func<T> read)
+    public async Task<T> ReadAsync<T>(Func<T> read, int milliseconds = 30000)
     {
+        if (ReadError != null)
+        {
+            throw ReadError;
+        }
         var result = read();
         if (ReadGate != null) { await ReadGate.Task; }
         return result;
     }
 
-    // Null: Windows can't list them, as while a driver resets.
+    // Null: Windows can't list them, as while a driver resets. Copies, as each read of
+    // Windows gives new objects.
     public IReadOnlyList<SourceInfo> Sources()
     {
-        return SourceList ?? throw new InvalidOperationException("The query timed out.");
+        return SourceList?.Select(Copy).ToList() ??
+            throw new InvalidOperationException("The query timed out.");
     }
+
+    static SourceInfo Copy(SourceInfo s) => (SourceInfo)typeof(object).GetMethod(
+        "MemberwiseClone", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(s, null);
 
     public string InternetSourceId()
     {
         return InternetId;
     }
 
+    public event Action NetworkChanged;
+
+    // The connection Windows' internet sharing shares.
+    public string SharedId;
+    public bool SharingFails;
+
+    public string SharedConnectionId()
+    {
+        return SharingFails ? throw new InvalidOperationException("Timed out") :
+            SharedId;
+    }
+
+    public void ChangeNetwork() => NetworkChanged?.Invoke();
+
+    public SourceInfo InternetSource()
+    {
+        if (InternetId == null)
+        {
+            return null;
+        }
+        return InternetProfile ?? SourceList?.FirstOrDefault(s => s.Id == InternetId) ??
+            throw new InvalidOperationException("The query timed out.");
+    }
+
+    public int TetherReads;
+
     public TetherInfo Tether(string sourceId)
     {
+        TetherReads++;
         return TetherNow;
     }
 
@@ -105,14 +158,21 @@ sealed class FakeWindows : IWindows
         return new TetherResult { Status = StartStatus };
     }
 
-    public Task<TetherResult> Stop(string sourceId)
+    // When set, Stop and Elevate wait for it.
+    public TaskCompletionSource<bool> StopGate, ElevateGate;
+
+    public async Task<TetherResult> Stop(string sourceId)
     {
         Calls.Add("stop");
+        if (StopGate != null)
+        {
+            await StopGate.Task;
+        }
         if (StopStatus == "Success")
         {
             TetherNow.State = TetherState.Off;
         }
-        return Task.FromResult(new TetherResult { Status = StopStatus });
+        return new TetherResult { Status = StopStatus };
     }
 
     public AccessPoint ReadAccessPoint(string sourceId)
@@ -124,9 +184,16 @@ sealed class FakeWindows : IWindows
         };
     }
 
+    // False: Windows takes the settings, but doesn't keep them.
+    public bool KeepsAp = true;
+
     public Task WriteAccessPoint(string sourceId, AccessPoint ap)
     {
         Calls.Add("write-ap " + ap.Ssid + " " + ap.Band + " " + ap.Security);
+        if (!KeepsAp)
+        {
+            return Task.FromResult(0);
+        }
         Ap.Ssid = ap.Ssid;
         Ap.Passphrase = ap.Passphrase;
         Ap.Band = ap.Band;
@@ -136,7 +203,8 @@ sealed class FakeWindows : IWindows
 
     public IReadOnlyList<ClientInfo> Clients(string sourceId)
     {
-        return ClientList;
+        return ClientsFail ? throw new InvalidOperationException("The device left.") :
+            ClientList;
     }
 
     public bool? PowerSaving()
@@ -151,15 +219,30 @@ sealed class FakeWindows : IWindows
         return Task.FromResult(0);
     }
 
+    // Reads of the radio until Wi-Fi that Windows agreed to turn on is on; -1 for never.
+    public int RadioLag;
+    int radioReads;
+
     public Task<RadioInfo> WifiRadio()
     {
+        if (radioReads > 0 && --radioReads == 0)
+        {
+            Radio.On = true;
+        }
         return Task.FromResult(Radio);
     }
 
     public Task<bool> TurnOnWifiRadio()
     {
         Calls.Add("radio on");
-        Radio.On = Radio.Allowed;
+        if (Radio.Allowed && RadioLag != 0)
+        {
+            radioReads = RadioLag;
+        }
+        else
+        {
+            Radio.On = Radio.Allowed;
+        }
         return Task.FromResult(Radio.Allowed);
     }
 
@@ -183,6 +266,25 @@ sealed class FakeWindows : IWindows
         return Services.TryGetValue(name, out info) ? info : new ServiceInfo();
     }
 
+    // Windows logged that the internet sharing driver failed to unload since it started.
+    public bool UnloadFailed;
+    public int UnloadReads;
+
+    public bool NatUnloadFailed()
+    {
+        UnloadReads++;
+        return UnloadFailed;
+    }
+
+    // A start Windows refuses, as when the sharing driver won't load.
+    public async Task FailStart(HotspotController hotspot)
+    {
+        StartStatus = "Unknown";
+        await hotspot.TurnOn();
+        StartStatus = "Success";
+        Calls.Clear();
+    }
+
     public PolicyInfo Policies()
     {
         return Policy;
@@ -193,9 +295,12 @@ sealed class FakeWindows : IWindows
         return Gateway;
     }
 
+    public bool FirewallsFail;
+
     public IReadOnlyList<string> Firewalls()
     {
-        return FirewallList;
+        return FirewallsFail ? throw new InvalidOperationException("The query timed out.") :
+            FirewallList;
     }
 
     public bool DnsAnswers(string gateway)
@@ -261,10 +366,14 @@ sealed class FakeWindows : IWindows
         Startup = on;
     }
 
-    public Task<int?> Elevate(IList<string> ops)
+    public async Task<int?> Elevate(IList<string> ops)
     {
         Calls.Add("elevate " + string.Join("; ", ops));
-        return Task.FromResult(ExecuteAdmin ? global::Admin.Execute(this, ops) : ElevateResult);
+        if (ElevateGate != null)
+        {
+            await ElevateGate.Task;
+        }
+        return ExecuteAdmin ? global::Admin.Execute(this, ops) : ElevateResult;
     }
 
     void Privileged(string call)
@@ -363,10 +472,155 @@ public class ControllerTests
     }
 
     [Fact]
+    public async Task AWindowsCallThatTakesTooLongIsCanceled()
+    {
+        var never = new TaskCompletionSource<int>();
+        bool canceled = false;
+        var error = await Assert.ThrowsAsync<TimeoutException>(() => Wait.Within(token =>
+        {
+            token.Register(() => canceled = true);
+            return never.Task;
+        }, 10, "Starting the hotspot"));
+        Assert.True(canceled);
+        Assert.StartsWith("Starting the hotspot took longer than", error.Message);
+        Assert.Equal(5, await Wait.Within(token => Task.FromResult(5), 1000, "Reading"));
+    }
+
+    // Windows timed out starting the hotspot, then turned it on anyway.
+    [Theory]
+    [InlineData(false, 0, true)]
+    [InlineData(true, 0, false)]
+    [InlineData(true, 180, true)]
+    public async Task AStartThatComesThroughLateIsKeptOnlyIfStillWanted(bool turnedOff,
+        int seconds, bool on)
+    {
+        os.StartStatus = "Timeout";
+        await hotspot.TurnOn();
+        Assert.Equal(HotspotStatus.Error, hotspot.Status);
+        if (turnedOff)
+        {
+            await hotspot.TurnOff();
+        }
+        clock.Ms += seconds * 1000;
+        os.TetherNow.State = TetherState.On;
+        await Run(3);
+        Assert.Equal(on, os.TetherNow.State == TetherState.On);
+        Assert.Equal(on && !turnedOff, hotspot.Wanted);
+        Assert.Equal(on ? HotspotStatus.On : HotspotStatus.Off, hotspot.Status);
+    }
+
+    // While networks come back at sign-in or after sleep, each retry picks again.
+    [Fact]
+    public async Task RetryChecksForMeteredDataEvenOnTheSameAdapter()
+    {
+        os.StartStatus = "NetworkLimitedConnectivity";
+        clock.Tick = () =>
+        {
+            os.SourceList[0].Cost = "Variable";
+            os.SourceList[0].NetworkId = "{mobile}";
+            os.StartStatus = "Success";
+        };
+        hotspot.Ask = _ => Task.FromResult(false);
+        await hotspot.TurnOn();
+        Assert.Equal(1, Starts);
+        Assert.False(hotspot.Wanted);
+    }
+
+    [Fact]
+    public async Task ChangedNetworkDuringConsentCannotStart()
+    {
+        os.SourceList[0].Cost = "Fixed";
+        hotspot.Ask = _ =>
+        {
+            os.SourceList[0].NetworkId = "{another}";
+            return Task.FromResult(true);
+        };
+        await hotspot.TurnOn();
+        Assert.Equal(0, Starts);
+        Assert.False(hotspot.Wanted);
+    }
+
+    [Fact]
+    public async Task ARetriedStartSharesTheConnectionThatHasInternetNow()
+    {
+        AddWifi();
+        os.StartStatus = "NetworkLimitedConnectivity";
+        clock.Tick = () =>
+        {
+            os.StartStatus = "Success";
+            os.SourceList[0].Internet = false;
+            os.InternetId = "{wifi}";
+        };
+        await hotspot.TurnOn();
+        Assert.Equal(new[] { "start {eth}", "start {wifi}" }, os.Calls);
+        Assert.Equal(HotspotStatus.On, hotspot.Status);
+    }
+
+    // No internet came within 2 minutes. At sign-in, the hotspot still turns on when it
+    // comes; after the user's own click, or once they turned it off, it doesn't.
+    [Theory]
+    [InlineData("sign-in", true)]
+    [InlineData("click", false)]
+    [InlineData("sign-in, then off", false)]
+    public async Task AtSignInAConnectionThatComesLateStillTurnsTheHotspotOn(string how,
+        bool on)
+    {
+        os.SourceList[0].Internet = false;
+        os.InternetId = null;
+        await (how == "click" ? hotspot.TurnOn() : hotspot.TurnOnAtSignIn());
+        Assert.Equal(HotspotStatus.Error, hotspot.Status);
+        Assert.Equal(how != "click", hotspot.Message.Contains("turns on when"));
+        if (how.EndsWith("off"))
+        {
+            await hotspot.TurnOff();
+        }
+        clock.Tick = null;
+        await Run(60);
+        os.SourceList[0].Internet = true;
+        os.InternetId = "{eth}";
+        os.ChangeNetwork();
+        await Run(6);
+        Assert.Equal(on, os.Calls.Contains("start {eth}"));
+        Assert.Equal(on ? HotspotStatus.On : how == "click" ? HotspotStatus.Error :
+            HotspotStatus.Off, hotspot.Status);
+    }
+
+    // Windows turned it off and the internet was gone for over 2 minutes.
+    [Fact]
+    public async Task AHotspotWindowsTurnedOffComesBackWithTheInternet()
+    {
+        await hotspot.TurnOn();
+        os.SourceList[0].Internet = false;
+        os.InternetId = null;
+        os.TetherNow.State = TetherState.Off;
+        await Run(3);
+        Assert.False(hotspot.Wanted);
+        os.SourceList[0].Internet = true;
+        os.InternetId = "{eth}";
+        await Run(33);
+        Assert.Equal(new[] { "start {eth}", "start {eth}" }, os.Calls);
+        Assert.Equal(HotspotStatus.On, hotspot.Status);
+    }
+
+    [Fact]
     public async Task TurnOnSwitchesWifiOnFirst()
     {
         os.Radio.On = false;
         await hotspot.TurnOn();
+        Assert.Equal(new[] { "radio on", "start {eth}" }, os.Calls);
+    }
+
+    [Fact]
+    public async Task TurnOnWaitsForWifiToComeOnBeforeStarting()
+    {
+        os.Radio.On = false;
+        os.RadioLag = 3;
+        os.StartGate = new TaskCompletionSource<bool>();
+        var turningOn = hotspot.TurnOn();
+        Assert.True(os.Radio.On);
+        Assert.InRange(clock.Ms, 1, 5000);
+        os.StartGate.SetResult(true);
+        await turningOn;
         Assert.Equal(new[] { "radio on", "start {eth}" }, os.Calls);
     }
 
@@ -489,7 +743,8 @@ public class ControllerTests
     {
         os.SourceList.Add(new SourceInfo
         {
-            Id = "{wifi}", Name = "Home", IanaType = 71, Hardware = true, Internet = true
+            Id = "{wifi}", Name = "Home", IanaType = 71, Hardware = true, Internet = true,
+            Cost = "Unrestricted", NetworkId = "{home-wifi}"
         });
     }
 
@@ -505,9 +760,109 @@ public class ControllerTests
     [Fact]
     public async Task WhenWindowsCantListConnectionsItsInternetOneIsShared()
     {
+        os.InternetProfile = os.SourceList[0];
         os.SourceList = null;
         await hotspot.TurnOn();
         Assert.Equal(new[] { "start {eth}" }, os.Calls);
+    }
+
+    // Read on its own, the internet connection's cost still needs the user's yes.
+    [Fact]
+    public async Task WhenWindowsCantListConnectionsAMeteredInternetOneStillNeedsAYes()
+    {
+        os.InternetProfile = os.SourceList[0];
+        os.InternetProfile.Cost = "Fixed";
+        os.SourceList = null;
+        var asked = new List<string>();
+        hotspot.Ask = question => { asked.Add(question); return Task.FromResult(false); };
+        await hotspot.TurnOn();
+        Assert.Contains("set as metered", Assert.Single(asked));
+        Assert.Equal(0, Starts);
+    }
+
+    // Neither the list nor the internet connection alone can be read: wait and retry.
+    [Fact]
+    public async Task WhenWindowsCantSayWhatItWouldShareItRetriesInsteadOfStarting()
+    {
+        os.SourceList = null;
+        clock.Tick = () =>
+        {
+            if (clock.Ms == 20000)
+            {
+                os.SourceList = new FakeWindows().SourceList;
+            }
+        };
+        await hotspot.TurnOn();
+        Assert.Equal(20000, clock.Ms);
+        Assert.Equal(new[] { "start {eth}" }, os.Calls);
+    }
+
+    [Fact]
+    public async Task ACostWindowsDoesntKnowNeedsAYes()
+    {
+        os.SourceList[0].Cost = "Unknown";
+        string question = null;
+        hotspot.Ask = q => { question = q; return Task.FromResult(true); };
+        await hotspot.TurnOn();
+        Assert.StartsWith("Windows doesn't say whether Ethernet (Realtek PCIe GbE) is metered",
+            question);
+        Assert.Equal(1, Starts);
+    }
+
+    // Wi-Fi networks share their adapter's id, so a yes is for the network only.
+    [Fact]
+    public async Task AYesForOneMeteredNetworkDoesntCoverAnotherOnTheSameAdapter()
+    {
+        os.SourceList[0].Cost = "Fixed";
+        int asked = 0;
+        hotspot.Ask = _ => { asked++; return Task.FromResult(true); };
+        await hotspot.TurnOn();
+        await hotspot.TurnOff();
+        os.SourceList[0].NetworkId = "{cafe}";
+        await hotspot.TurnOn();
+        await hotspot.TurnOff();
+        await hotspot.TurnOn();
+        Assert.Equal(2, asked);
+        Assert.Equal(3, Starts);
+        Assert.Equal(new[] { "metered-ok {cafe}", "metered-ok {home-lan}" },
+            os.Settings.Keys.OrderBy(k => k));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    // A network Windows can't identify.
+    [InlineData(false, false)]
+    public async Task AYesIsAskedAgainEachTimeWhenRoamingOverTheLimitOrUnidentified(
+        bool roaming, bool overLimit)
+    {
+        os.SourceList[0].Cost = "Variable";
+        os.SourceList[0].Roaming = roaming;
+        os.SourceList[0].OverDataLimit = overLimit;
+        if (!roaming && !overLimit)
+        {
+            os.SourceList[0].NetworkId = "";
+        }
+        int asked = 0;
+        hotspot.Ask = _ => { asked++; return Task.FromResult(true); };
+        await hotspot.TurnOn();
+        await hotspot.TurnOff();
+        await hotspot.TurnOn();
+        Assert.Equal(2, asked);
+        Assert.Empty(os.Settings);
+    }
+
+    [Fact]
+    public async Task AnEarlierYesDoesntCoverGoingOverTheLimit()
+    {
+        os.SourceList[0].Cost = "Fixed";
+        int asked = 0;
+        hotspot.Ask = _ => { asked++; return Task.FromResult(true); };
+        await hotspot.TurnOn();
+        await hotspot.TurnOff();
+        os.SourceList[0].OverDataLimit = true;
+        await hotspot.TurnOn();
+        Assert.Equal(2, asked);
     }
 
     [Fact]
@@ -540,6 +895,36 @@ public class ControllerTests
         os.StartGate.SetResult(true);
         await turningOn;
         Assert.Empty(os.Settings);
+    }
+
+    // Turned off while a switch to another connection is stopping it.
+    [Fact]
+    public async Task TurningOffDuringASwitchKeepsTheHotspotOff()
+    {
+        AddWifi();
+        await hotspot.TurnOn();
+        os.StopGate = new TaskCompletionSource<bool>();
+        var choosing = hotspot.ChooseSource("{wifi}");
+        await hotspot.TurnOff();
+        os.StopGate.SetResult(true);
+        Assert.Null(await choosing);
+        Assert.Equal(new[] { "start {eth}", "stop" }, os.Calls.Distinct());
+        Assert.Equal(HotspotStatus.Off, hotspot.Status);
+        Assert.False(hotspot.Wanted);
+    }
+
+    [Fact]
+    public async Task TurningOffWhileSavingKeepsTheHotspotOff()
+    {
+        await hotspot.TurnOn();
+        os.StopGate = new TaskCompletionSource<bool>();
+        var saving = hotspot.SaveNetwork("Cafe", "new password");
+        await hotspot.TurnOff();
+        os.StopGate.SetResult(true);
+        Assert.Null(await saving);
+        Assert.Equal("start {eth}", Assert.Single(os.Calls, c => c.StartsWith("start ")));
+        Assert.Contains("write-ap Cafe Auto Wpa2", os.Calls);
+        Assert.Equal(HotspotStatus.Off, hotspot.Status);
     }
 
     [Theory]
@@ -740,6 +1125,109 @@ public class ControllerTests
         Assert.Equal(HotspotStatus.On, hotspot.Status);
     }
 
+    // A read that takes too long doesn't stop the polls.
+    [Fact]
+    public async Task APollWindowsDoesntAnswerIsCheckedAgain()
+    {
+        await hotspot.TurnOn();
+        os.ReadError = new TimeoutException("Reading from Windows took longer than 30 s.");
+        await Run(3);
+        Assert.Equal(HotspotStatus.Checking, hotspot.Status);
+        os.ReadError = null;
+        await Run(3);
+        Assert.Equal(HotspotStatus.On, hotspot.Status);
+    }
+
+    // Windows briefly reports the hotspot in transition while it stays on.
+    [Fact]
+    public async Task AShortTransitionWhileOnIsntADrop()
+    {
+        await hotspot.TurnOn();
+        for (int i = 0; i < 3; i++)
+        {
+            os.TetherNow.State = TetherState.Transition;
+            await Run(3);
+            os.TetherNow.State = TetherState.On;
+            await Run(3);
+        }
+        Assert.False(hotspot.StartFailed);
+        Assert.True(hotspot.Wanted);
+        Assert.Equal(new[] { "start {eth}" }, os.Calls);
+    }
+
+    // Windows stops saying whether the hotspot is on.
+    [Theory]
+    [InlineData("off", "Off", 0)]
+    [InlineData("answers after a start", "On", 2)]
+    [InlineData("never answers", "Error", 2)]
+    public async Task WhileWindowsDoesntSayTheHotspotIsBeingChecked(string windows,
+        string after, int starts)
+    {
+        if (windows != "off")
+        {
+            await hotspot.TurnOn();
+        }
+        os.TetherNow.State = TetherState.Unknown;
+        os.StartStatus = windows == "never answers" ? "AlreadyOn" : "Success";
+        await Run(3);
+        Assert.Equal(HotspotStatus.Checking, hotspot.Status);
+        await Run(48);
+        Assert.Equal(starts, Starts);
+        await Run(48);
+        Assert.Equal(after, hotspot.Status.ToString());
+        Assert.Equal(windows == "answers after a start", hotspot.Wanted);
+        Assert.Equal(windows == "never answers", hotspot.Message.Contains("stopped trying"));
+    }
+
+    // The shared Wi-Fi joins a metered network: the adapter's id stays the same.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ANewNetworkOnTheSharedConnectionIsAskedAboutAgain(bool yes)
+    {
+        await hotspot.TurnOn();
+        int asked = 0;
+        hotspot.Ask = _ => { asked++; return Task.FromResult(yes); };
+        os.SourceList[0].NetworkId = "{cafe}";
+        os.SourceList[0].Cost = "Fixed";
+        os.ChangeNetwork();
+        await Run(6);
+        Assert.Equal(1, asked);
+        Assert.Equal(yes, hotspot.Wanted);
+        Assert.Equal(yes ? HotspotStatus.On : HotspotStatus.Off, hotspot.Status);
+        Assert.Equal(yes ? new[] { "start {eth}" } : new[] { "start {eth}", "stop" }, os.Calls);
+        await Run(60);
+        Assert.Equal(1, asked);
+    }
+
+    // Windows still names the same internet connection, but it lost its internet.
+    [Fact]
+    public async Task ASharedConnectionThatLosesInternetIsLeftWithinHalfAMinute()
+    {
+        AddWifi();
+        await hotspot.TurnOn();
+        os.SourceList[0].Internet = false;
+        await Run(33);
+        Assert.Equal(new[] { "start {eth}", "stop", "start {wifi}" }, os.Calls);
+    }
+
+    // The connections couldn't be listed when the internet moved; they're read again.
+    [Fact]
+    public async Task AMoveSeenBeforeItsConnectionsCanBeReadIsFollowedLater()
+    {
+        AddWifi();
+        await hotspot.TurnOn();
+        var list = os.SourceList;
+        os.SourceList = null;
+        list[0].Internet = false;
+        os.InternetId = "{wifi}";
+        await Run(3);
+        Assert.Equal(new[] { "start {eth}" }, os.Calls);
+        os.SourceList = list;
+        await Run(33);
+        Assert.Equal(new[] { "start {eth}", "stop", "start {wifi}" }, os.Calls);
+    }
+
     [Fact]
     public async Task AMoveThatFailsSaysWhy()
     {
@@ -797,19 +1285,58 @@ public class ControllerTests
     }
 
     [Theory]
-    [InlineData(31, true, "internet sharing driver is stuck")]
-    [InlineData(0, false, "can't look up websites")]
-    public async Task AHotspotThatPassesNoTrafficIsReported(int natExit, bool dns, string text)
+    [InlineData(31, true, true, "internet sharing driver is stuck")]
+    [InlineData(0, false, false, "can't look up websites")]
+    public async Task AHotspotThatPassesNoTrafficIsReported(int natExit, bool unloadFailed,
+        bool dns, string text)
     {
         clock.Ms = 600000;
         await hotspot.TurnOn();
         os.Services["ipnat"].ExitCode = natExit;
+        os.UnloadFailed = unloadFailed;
         os.Dns = dns;
         await Run(57);
         Assert.Equal("", hotspot.Message);
         await Run(3);
         Assert.Contains(text, hotspot.Message);
         Assert.Equal(HotspotStatus.On, hotspot.Status);
+    }
+
+    // As after a Wi-Fi driver reset: ipnat stopped with error 31, but it didn't fail to unload.
+    [Fact]
+    public async Task AStaleDriverErrorLeavesTheHotspotAlone()
+    {
+        clock.Ms = 600000;
+        await hotspot.TurnOn();
+        os.Services["ipnat"].ExitCode = 31;
+        await Run(180);
+        Assert.Equal("", hotspot.Message);
+        Assert.Equal(HotspotStatus.On, hotspot.Status);
+        // While the driver runs, the event log isn't read.
+        os.Services["ipnat"].Running = true;
+        os.Services["ipnat"].ExitCode = 0;
+        int reads = os.UnloadReads;
+        await Run(180);
+        Assert.Equal(reads, os.UnloadReads);
+    }
+
+    [Fact]
+    public async Task AStuckDriverStopsTheHotspotComingBackUntilARestart()
+    {
+        await hotspot.TurnOn();
+        await Run(6);
+        os.Services["ipnat"].ExitCode = 31;
+        os.UnloadFailed = true;
+        os.TetherNow.State = TetherState.Off;
+        await Run(120);
+        Assert.Equal(1, Starts);
+        Assert.Equal(HotspotStatus.Error, hotspot.Status);
+        Assert.False(hotspot.Wanted);
+        Assert.Contains("A PC restart is needed", hotspot.Message);
+        // A start Windows refuses says the same.
+        os.StartStatus = "Unknown";
+        await hotspot.TurnOn();
+        Assert.Contains("A PC restart is needed", hotspot.Message);
     }
 
     [Fact]
@@ -911,6 +1438,60 @@ public class ControllerTests
         Assert.Equal("Saved the hotspot settings.", hotspot.Message);
     }
 
+    // Wi-Fi 6E's 6 GHz band allows WPA3 only.
+    [Theory]
+    [InlineData("Wpa2", false)]
+    [InlineData("Wpa3TransitionMode", false)]
+    [InlineData("Wpa3", true)]
+    public async Task SixGigahertzIsSavedOnlyWithWpa3(string security, bool saved)
+    {
+        os.Ap.Bands = new[] { "Auto", "TwoPointFourGigahertz", "SixGigahertz" };
+        os.Ap.Securities = new[] { "Wpa2", "Wpa3TransitionMode", "Wpa3" };
+        string error = await hotspot.SaveNetwork("MyHotspot", "password123", "SixGigahertz",
+            security);
+        Assert.Equal(saved, error == null);
+        Assert.Equal(saved, os.Calls.Contains("write-ap MyHotspot SixGigahertz " + security));
+        if (!saved)
+        {
+            Assert.Equal("The 6 GHz band needs WPA3 security. Choose WPA3, or another band.",
+                error);
+        }
+    }
+
+    // Windows applies the settings only at the next start.
+    [Fact]
+    public async Task SettingsArentWrittenWhileTheHotspotWontTurnOff()
+    {
+        await hotspot.TurnOn();
+        os.StopStatus = "OperationInProgress";
+        string error = await hotspot.SaveNetwork("Cafe", "new password");
+        Assert.StartsWith("The hotspot settings weren't changed, because the hotspot didn't " +
+            "turn off", error);
+        Assert.Equal(error, hotspot.Message);
+        Assert.DoesNotContain(os.Calls, c => c.StartsWith("write-ap "));
+        Assert.Equal("MyHotspot", os.Ap.Ssid);
+        Assert.Equal(HotspotStatus.On, hotspot.Status);
+        Assert.True(hotspot.Wanted);
+    }
+
+    [Fact]
+    public async Task SettingsWindowsDidntKeepAreReported()
+    {
+        os.KeepsAp = false;
+        Assert.Equal("Windows didn't keep the new hotspot settings.",
+            await hotspot.SaveNetwork("Cafe", "new password"));
+    }
+
+    [Fact]
+    public async Task ARestartThatFailsAfterSavingIsReported()
+    {
+        await hotspot.TurnOn();
+        os.StartStatus = "WiFiDeviceOff";
+        Assert.StartsWith("The hotspot didn't turn on",
+            await hotspot.SaveNetwork("Cafe", "new password"));
+        Assert.Equal("Cafe", os.Ap.Ssid);
+    }
+
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -948,6 +1529,62 @@ public class ControllerTests
             "Status: On", "Status: Stopping", "Status: Off",
             "The PC woke from sleep or hibernation."
         }, os.LogLines);
+    }
+
+    // Out of sight, polls are far apart only while nothing needs a quick look.
+    [Fact]
+    public async Task TheHotspotIsSteadyOnlyWhileNothingNeedsWatching()
+    {
+        Assert.False(hotspot.Steady);
+        await Run(3);
+        Assert.True(hotspot.Steady);
+        await hotspot.TurnOn();
+        Assert.False(hotspot.Steady);
+        await Run(3);
+        Assert.True(hotspot.Steady);
+        // A network change is watched until what to share was checked, then as it settles.
+        os.ChangeNetwork();
+        Assert.False(hotspot.Steady);
+        await Run(6);
+        Assert.False(hotspot.Steady);
+        await Run(60);
+        Assert.True(hotspot.Steady);
+        // Windows turned it off: it's back on, and watched for another drop.
+        os.TetherNow.State = TetherState.Off;
+        await Run(3);
+        Assert.Equal(new[] { "start {eth}", "start {eth}" }, os.Calls);
+        Assert.False(hotspot.Steady);
+        await Run(63);
+        Assert.True(hotspot.Steady);
+        os.TetherNow.State = TetherState.Transition;
+        await Run(30);
+        Assert.False(hotspot.Steady);
+        os.TetherNow.State = TetherState.On;
+        await Run(3);
+        Assert.True(hotspot.Steady);
+        hotspot.Resumed();
+        Assert.False(hotspot.Steady);
+    }
+
+    // Out of sight, the devices aren't listed; Windows' count still shows in the tray.
+    [Fact]
+    public async Task UnlistedDevicesAreStillCounted()
+    {
+        await hotspot.TurnOn();
+        os.ClientList.Add(new ClientInfo { Name = "Phone", Address = "192.168.137.20" });
+        os.TetherNow.Clients = 1;
+        // Listing them would fail the poll.
+        os.ClientsFail = true;
+        hotspot.ShowsClients = false;
+        await Run(3);
+        Assert.Equal(HotspotStatus.On, hotspot.Status);
+        Assert.Empty(hotspot.Clients);
+        Assert.Equal(1, hotspot.DeviceCount);
+        os.ClientsFail = false;
+        hotspot.ShowsClients = true;
+        await Run(3);
+        Assert.Single(hotspot.Clients);
+        Assert.Equal(1, hotspot.DeviceCount);
     }
 }
 
@@ -1060,7 +1697,19 @@ public class QrTests
     [Fact]
     public void JoinPayloadEscapesSpecialCharacters()
     {
-        Assert.Equal(@"WIFI:T:WPA;S:a\;b;P:p\:w\\;;", WifiQr.Payload("a;b", @"p:w\"));
+        Assert.Equal(@"WIFI:T:WPA;S:a\;b;P:p\:w\\;;", WifiQr.Payload("a;b", @"p:w\", "Wpa2"));
+    }
+
+    // A WPA3-only network is SAE, which a phone can't join as WPA.
+    [Theory]
+    [InlineData("Wpa2", "WPA")]
+    [InlineData("Wpa3TransitionMode", "WPA")]
+    [InlineData(null, "WPA")]
+    [InlineData("Wpa3", "SAE")]
+    public void TheJoinCodeNamesWpa3OnlyAsSae(string security, string type)
+    {
+        Assert.StartsWith("WIFI:T:" + type + ";S:Home;", WifiQr.Payload("Home", "password123",
+            security));
     }
 }
 
@@ -1115,10 +1764,11 @@ public class DiagnosticsTests
     [Fact]
     public async Task AQuestionWindowsDoesntAnswerIsReportedNotGuessed()
     {
-        // Windows failing to list the connections.
+        // Windows failing to list the connections. The address range reads the interfaces.
         os.SourceList = null;
         var checks = await Diagnostics.Run(os, hotspot);
-        Assert.All(checks.Where(c => new[] { 4, 5, 8, 10, 11, 14 }.Contains(c.Mode)), c =>
+        Assert.Equal(Verdict.Pass, checks.Single(c => c.Mode == 11).Verdict);
+        Assert.All(checks.Where(c => new[] { 4, 5, 8, 10, 14 }.Contains(c.Mode)), c =>
         {
             Assert.Equal(Verdict.CantCheck, c.Verdict);
             Assert.StartsWith("Windows didn't answer", c.Text);
@@ -1151,16 +1801,17 @@ public class DiagnosticsTests
         Assert.Equal(new[] { "elevate " + op + " " + os.Adapter.InstanceId }, os.Calls);
     }
 
+    // Every radio off is airplane mode, or a PC whose only radio is Wi-Fi.
     [Theory]
     [InlineData(false, "Wi-Fi is off.")]
-    [InlineData(true, "Airplane mode is on")]
+    [InlineData(true, "Wi-Fi is off. Airplane mode may be on.")]
     public async Task WifiOffIsTurnedOnWithoutUac(bool airplane, string text)
     {
         os.Radio.On = false;
         os.Radio.AllOff = airplane;
         var check = await Find("Wi-Fi");
         Assert.Equal(Verdict.Fail, check.Verdict);
-        Assert.StartsWith(text, check.Text);
+        Assert.Equal(text, check.Text);
         Assert.False(check.FixNeedsAdmin);
         Assert.Null(await check.Fix());
         Assert.Equal(new[] { "radio on" }, os.Calls);
@@ -1172,6 +1823,16 @@ public class DiagnosticsTests
         os.Radio.On = false;
         var check = await Find("Wi-Fi");
         os.Radio.Allowed = false;
+        Assert.StartsWith("Windows didn't turn on Wi-Fi", await check.Fix());
+    }
+
+    // As a hardware switch or airplane mode can leave it.
+    [Fact]
+    public async Task WifiWindowsAgreesToTurnOnButLeavesOffIsReported()
+    {
+        os.Radio.On = false;
+        os.RadioLag = -1;
+        var check = await Find("Wi-Fi");
         Assert.StartsWith("Windows didn't turn on Wi-Fi", await check.Fix());
     }
 
@@ -1210,10 +1871,21 @@ public class DiagnosticsTests
     }
 
     [Fact]
+    public async Task ADriverStoppedByAnEarlierErrorIsNotAProblem()
+    {
+        os.Services["ipnat"].ExitCode = 31;
+        var check = await Find("Internet sharing driver");
+        Assert.Equal(Verdict.Pass, check.Verdict);
+        Assert.Contains("start with the hotspot", check.Text);
+        Assert.Null(check.Fix);
+    }
+
+    [Fact]
     public async Task AStuckNatDriverIsRestartedAndTestedBeforeOfferingAReboot()
     {
         os.ExecuteAdmin = true;
         os.Services["ipnat"].ExitCode = 31;
+        await os.FailStart(hotspot);
         var check = await Find("Internet sharing driver");
         Assert.Equal(Verdict.Fail, check.Verdict);
         Assert.Contains("Fast Startup", check.Text);
@@ -1237,6 +1909,7 @@ public class DiagnosticsTests
     {
         var driver = os.Services["ipnat"];
         driver.ExitCode = 31;
+        await os.FailStart(hotspot);
         var check = await Find("Internet sharing driver");
         driver.Running = running;
         driver.ExitCode = code;
@@ -1252,12 +1925,70 @@ public class DiagnosticsTests
     public async Task TestingTheDriverRestoresAnActiveHotspot()
     {
         os.ExecuteAdmin = true;
-        os.TetherNow.State = TetherState.On;
         os.Services["ipnat"].ExitCode = 31;
+        await os.FailStart(hotspot);
+        os.TetherNow.State = TetherState.On;
         var check = await Find("Internet sharing driver");
         Assert.Null(await check.Fix());
         Assert.Equal("start {eth}", os.Calls.Last());
         Assert.Equal(TetherState.On, os.TetherNow.State);
+    }
+
+    // The user turns the hotspot off while the administrator prompt is up.
+    [Fact]
+    public async Task TurningOffDuringARepairIsntUndoneByItsStartupTest()
+    {
+        os.ExecuteAdmin = true;
+        os.Services["ipnat"].ExitCode = 31;
+        await os.FailStart(hotspot);
+        os.TetherNow.State = TetherState.On;
+        var check = await Find("Internet sharing driver");
+        os.ElevateGate = new TaskCompletionSource<bool>();
+        var fixing = hotspot.Repair(new[] { check }, _ => { });
+        await hotspot.TurnOff();
+        os.ElevateGate.SetResult(true);
+        await fixing;
+        Assert.DoesNotContain(os.Calls, c => c.StartsWith("start "));
+        Assert.Equal(TetherState.Off, os.TetherNow.State);
+        Assert.Equal(HotspotStatus.Off, hotspot.Status);
+        Assert.Contains("startup test was skipped", check.Error);
+    }
+
+    [Fact]
+    public async Task TurningOnDuringARepairIsntUndoneByRestoringTheHotspotOff()
+    {
+        os.ExecuteAdmin = true;
+        os.Services["ipnat"].ExitCode = 31;
+        await os.FailStart(hotspot);
+        var check = await Find("Internet sharing driver");
+        os.ElevateGate = new TaskCompletionSource<bool>();
+        var fixing = hotspot.Repair(new[] { check }, _ => { });
+        var turningOn = hotspot.TurnOn();
+        Assert.Equal(HotspotStatus.Starting, hotspot.Status);
+        os.ElevateGate.SetResult(true);
+        await fixing;
+        await turningOn;
+        Assert.Equal(TetherState.On, os.TetherNow.State);
+        Assert.Equal(HotspotStatus.On, hotspot.Status);
+        Assert.True(hotspot.Wanted);
+    }
+
+    // One change at a time: settings wait until the repair is done.
+    [Fact]
+    public async Task SettingsCantChangeWhileARepairRuns()
+    {
+        os.Services["icssvc"].StartMode = "disabled";
+        var check = await Find("Mobile Hotspot service");
+        os.ElevateGate = new TaskCompletionSource<bool>();
+        var fixing = hotspot.Repair(new[] { check }, _ => { });
+        Assert.StartsWith("Wait until", await hotspot.SaveNetwork("Cafe", "new password"));
+        Assert.StartsWith("Wait until", await hotspot.ChooseSource("{eth}"));
+        Assert.StartsWith("Wait until", await hotspot.SetPowerSaving(true));
+        os.ElevateGate.SetResult(true);
+        await fixing;
+        Assert.Equal(new[] { "elevate service icssvc" }, os.Calls);
+        Assert.Empty(os.Settings);
+        Assert.Null(await hotspot.SaveNetwork("Cafe", "new password"));
     }
 
     [Fact]
@@ -1313,6 +2044,26 @@ public class DiagnosticsTests
             checks.Single(c => c.Name == "Data costs").Text);
     }
 
+    // A hotspot turned on elsewhere shares the VPN; turned on now, it would share Ethernet.
+    [Theory]
+    [InlineData("on", "The hotspot shares Surfshark (Surfshark WireGuard).")]
+    [InlineData("on, unread", "Windows didn't say which connection the hotspot shares. " +
+        "Turned on now, it would share Ethernet (Realtek PCIe GbE).")]
+    [InlineData("off", "Turned on, the hotspot shares Ethernet (Realtek PCIe GbE).")]
+    public async Task TheConnectionShownIsTheOneTheRunningHotspotShares(string now, string text)
+    {
+        AddVpn();
+        os.SourceList[1].Cost = "Fixed";
+        os.InternetId = "{eth}";
+        os.TetherNow.State = now == "off" ? TetherState.Off : TetherState.On;
+        os.SharedId = "{vpn}";
+        os.SharingFails = now == "on, unread";
+        var checks = await Diagnostics.Run(os, hotspot);
+        Assert.StartsWith(text, checks.Single(c => c.Name == "Connection shared").Text);
+        Assert.Equal(now == "on",
+            checks.Single(c => c.Name == "Data costs").Text.StartsWith("Surfshark"));
+    }
+
     [Fact]
     public async Task AChosenVpnCanBeSwappedForThePhysicalAdapter()
     {
@@ -1349,6 +2100,47 @@ public class DiagnosticsTests
         string id = os.Adapter.InstanceId;
         Assert.Equal(new[] { "elevate adapter-power " + id + "; device-restart " + id },
             os.Calls);
+    }
+
+    // Only the registry is set ("set"), or the driver has no such setting.
+    [Theory]
+    [InlineData("set", "driver didn't confirm")]
+    [InlineData("unsupported", "doesn't offer")]
+    public async Task AnAdapterPowerSettingWindowsCantConfirmOffersNoFix(string power,
+        string text)
+    {
+        os.PowerManagement = power;
+        var check = await Find("Wi-Fi adapter power saving");
+        Assert.Equal(Verdict.CantCheck, check.Verdict);
+        Assert.Contains(text, check.Text);
+        Assert.Null(check.Fix);
+    }
+
+    [Fact]
+    public async Task SixGigahertzWithoutWpa3FallsBackToAnyBand()
+    {
+        os.Ap.Bands = new[] { "Auto", "TwoPointFourGigahertz", "SixGigahertz" };
+        os.Ap.Band = "SixGigahertz";
+        var check = await Find("Wi-Fi band");
+        Assert.Equal(Verdict.Fail, check.Verdict);
+        Assert.Contains("6 GHz needs WPA3", check.Text);
+        Assert.Null(await check.Fix());
+        Assert.Equal("Auto", os.Ap.Band);
+        Assert.Equal("Wpa2", os.Ap.Security);
+    }
+
+    // WPA2 isn't allowed on 6 GHz, so the fix for an unsupported WPA3 changes the band too.
+    [Fact]
+    public async Task UsingWpa2On6GigahertzAlsoUsesAnyBand()
+    {
+        os.Ap.Bands = new[] { "Auto", "TwoPointFourGigahertz", "SixGigahertz" };
+        os.Ap.Band = "SixGigahertz";
+        os.Ap.Security = "Wpa3";
+        var check = await Find("Network name and password");
+        Assert.Equal(Verdict.Fail, check.Verdict);
+        Assert.Null(await check.Fix());
+        Assert.Equal("Auto", os.Ap.Band);
+        Assert.Equal("Wpa2", os.Ap.Security);
     }
 
     [Fact]
@@ -1458,17 +2250,32 @@ public class DiagnosticsTests
     [Theory]
     [InlineData("192.168.137.20/24", true)]
     [InlineData("192.168.5.10/16", true)]
-    [InlineData("192.168.137.1/24", false)]
+    [InlineData("192.168.137.1/24", true)]
     [InlineData("192.168.138.4/24", false)]
     [InlineData("10.0.0.5/8", false)]
     public async Task AnUpstreamNetworkInTheHotspotRangeIsExplained(string address, bool clash)
     {
-        os.SourceList[0].Addresses = new[] { address };
+        os.InterfaceList[0].Addresses = new[] { address };
         var check = await Find("Address range");
         Assert.Equal(clash ? Verdict.Fail : Verdict.Pass, check.Verdict);
         if (!clash) { Assert.Null(check.Fix); return; }
         await check.Fix();
         Assert.Equal("open ms-settings:network-status", Assert.Single(os.Calls));
+    }
+
+    // A virtual switch has no connection profile, but its addresses still clash.
+    [Fact]
+    public async Task AnInterfaceWithoutAConnectionInTheHotspotRangeIsExplained()
+    {
+        os.InterfaceList.Add(new SourceInfo
+        {
+            Id = "{hyper-v}", Name = "vEthernet (Default Switch)",
+            Description = "Hyper-V Virtual Ethernet Adapter",
+            Addresses = new[] { "192.168.137.5/24" }
+        });
+        var check = await Find("Address range");
+        Assert.Equal(Verdict.Fail, check.Verdict);
+        Assert.StartsWith("vEthernet (Default Switch)", check.Text);
     }
 
     [Fact]
@@ -1496,6 +2303,58 @@ public class DiagnosticsTests
         Assert.Equal("open windowsdefender://network/", Assert.Single(os.Calls));
     }
 
+    // A self-assigned address, or one from another network, isn't one the hotspot gave.
+    [Theory]
+    [InlineData("169.254.10.5")]
+    [InlineData("10.0.0.5")]
+    public async Task ADeviceWithAnAddressTheHotspotDidntGiveSuggestsBlockedDhcp(string address)
+    {
+        os.TetherNow.State = TetherState.On;
+        os.TetherNow.Clients = 1;
+        os.ClientList.Add(new ClientInfo { Mac = "aa-bb", Name = "phone", Address = address });
+        var check = await Find("Addresses and name lookups");
+        Assert.Equal(Verdict.Warn, check.Verdict);
+        Assert.Contains("allow DHCP", check.Text);
+    }
+
+    [Fact]
+    public async Task DevicesWindowsCountsButDoesntListArentCalledFine()
+    {
+        os.TetherNow.State = TetherState.On;
+        os.TetherNow.Clients = 2;
+        var check = await Find("Addresses and name lookups");
+        Assert.Equal(Verdict.CantCheck, check.Verdict);
+        Assert.Contains("2 devices", check.Text);
+    }
+
+    [Fact]
+    public async Task LookupsAreCheckedEvenWhenSecuritySoftwareCantBeListed()
+    {
+        os.TetherNow.State = TetherState.On;
+        os.Dns = false;
+        os.FirewallsFail = true;
+        var check = await Find("Addresses and name lookups");
+        Assert.Equal(Verdict.Fail, check.Verdict);
+        Assert.Contains("(DNS)", check.Text);
+    }
+
+    // DNS is asked from this PC, and DHCP only seen from the devices' addresses.
+    [Theory]
+    [InlineData(0, "this PC answers name lookups (DNS) on the hotspot network")]
+    [InlineData(1, "Devices get addresses from the hotspot, and this PC answers")]
+    public async Task WorkingLookupsSayWhatWasChecked(int devices, string text)
+    {
+        os.TetherNow.State = TetherState.On;
+        os.TetherNow.Clients = devices;
+        if (devices > 0)
+        {
+            os.ClientList.Add(new ClientInfo { Mac = "aa-bb", Address = "192.168.137.20" });
+        }
+        var check = await Find("Addresses and name lookups");
+        Assert.Equal(Verdict.Pass, check.Verdict);
+        Assert.Contains(text, check.Text);
+    }
+
     [Fact]
     public async Task LookupsAreOnlyCheckedWhileTheHotspotIsOn()
     {
@@ -1515,9 +2374,36 @@ public class DiagnosticsTests
         Assert.Equal("open ms-settings:network-mobilehotspot", Assert.Single(os.Calls));
     }
 
+    [Fact]
+    public async Task DevicesWindowsCantListAffectOnlyTheCheckThatNeedsThem()
+    {
+        os.TetherNow.State = TetherState.On;
+        os.ClientsFail = true;
+        var checks = await Diagnostics.Run(os, hotspot);
+        var traffic = checks.Single(c => c.Name == "Addresses and name lookups");
+        Assert.Equal(Verdict.CantCheck, traffic.Verdict);
+        Assert.Contains("The device left.", traffic.Text);
+        os.ClientsFail = false;
+        var working = await Diagnostics.Run(os, hotspot);
+        Assert.Equal(new[] { traffic.Name }, checks.Zip(working, (a, b) => a.Verdict == b.Verdict &&
+            a.Text == b.Text ? null : a.Name).Where(n => n != null));
+    }
+
+    // Windows read the hotspot as on, but not how many devices are on it.
+    [Fact]
+    public async Task ADeviceCountWindowsCantReadIsntShownAsANumber()
+    {
+        os.TetherNow.State = TetherState.On;
+        os.TetherNow.Clients = -1;
+        var check = await Find("Connected devices");
+        Assert.Equal(Verdict.CantCheck, check.Verdict);
+        Assert.DoesNotContain("-1", check.Text);
+    }
+
     [Theory]
     [InlineData("Variable", false, false, "is set as metered")]
     [InlineData("Unrestricted", true, true, "You're roaming")]
+    [InlineData("Unknown", false, false, "Windows doesn't say whether")]
     public async Task AMeteredConnectionWarnsAboutData(string cost, bool cellular, bool roaming,
         string text)
     {
@@ -1688,6 +2574,23 @@ public class DiagnoseFormTests
         .Single(b => b.Text == "&Fix all");
 
     [Fact]
+    public async Task AFailedReadLeavesDiagnoseUsable()
+    {
+        os.ReadError = new TimeoutException("Reading from Windows took longer than 120 s.");
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            Assert.Contains("took longer than 120 s", Summary(form));
+            Assert.True(form.Controls.OfType<TableLayoutPanel>().Single().Controls
+                .OfType<FlowLayoutPanel>().SelectMany(p => p.Controls.OfType<Button>())
+                .Single(b => b.Text == "&Check again").Enabled);
+            os.ReadError = null;
+            await form.Run(null);
+            Assert.Equal("No problems found.", Summary(form));
+        }
+    }
+
+    [Fact]
     public async Task FixAllIgnoresUncertainChecksAndIsDisabledWithoutProblems()
     {
         os.PowerManagement = "unknown";
@@ -1732,6 +2635,7 @@ public class DiagnoseFormTests
     public async Task FixAllOrdersAndBatchesOperationsAndRechecksEveryResult()
     {
         os.ExecuteAdmin = true;
+        await os.FailStart(hotspot);
         os.Adapter.Problem = 43;
         os.PowerManagement = "allowed";
         os.Radio.On = false;
@@ -1796,6 +2700,7 @@ public class DiagnoseFormTests
         os.ElevateResult = null;
         os.DriverStuck = true;
         os.Services["ipnat"].ExitCode = 31;
+        await os.FailStart(hotspot);
         os.Startup = false;
         using (var form = new DiagnoseForm(os, hotspot))
         {
@@ -1831,6 +2736,7 @@ public class DiagnoseFormTests
         os.ExecuteAdmin = true;
         os.RefuseStart = "ipnat";
         os.Services["ipnat"].ExitCode = 31;
+        await os.FailStart(hotspot);
         using (var form = new DiagnoseForm(os, hotspot))
         {
             await form.Run(null);
@@ -1855,12 +2761,120 @@ public class DiagnoseFormTests
         }
     }
 
+    [Fact]
+    public async Task RestartRequiresAFreshSuccessfulFinalCheck()
+    {
+        os.Services["ipnat"].ExitCode = 31;
+        os.UnloadFailed = true;
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            form.Confirm = (_, driver) =>
+            {
+                os.ReadError = new TimeoutException();
+                return DialogResult.OK;
+            };
+            await form.Fix();
+            Assert.DoesNotContain("restart-pc", os.Calls);
+            Assert.Contains("Restart canceled", Summary(form));
+        }
+    }
+
+    // Windows logged that ipnat failed to unload since it started.
+    [Fact]
+    public async Task ADriverThatFailedToUnloadIsOfferedOnlyARestartLast()
+    {
+        os.Services["ipnat"].ExitCode = 31;
+        os.UnloadFailed = true;
+        os.Startup = false;
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            Assert.Contains(Rows(form), c => c.Text == "Problem: Internet sharing driver");
+            Assert.Contains(Rows(form), c => c.Text.Contains("Fast Startup"));
+            Assert.Contains(Rows(form), c => c.Text == "Restart the PC");
+            Assert.DoesNotContain(Rows(form), c => c.Text == "Restart the internet sharing driver");
+            form.Confirm = (text, driver) =>
+            {
+                Assert.False(driver);
+                Assert.Contains("Internet sharing driver - Restart the PC", text);
+                Assert.Contains("Save your work", text);
+                return DialogResult.OK;
+            };
+            await form.Fix();
+            Assert.DoesNotContain(os.Calls, c => c.StartsWith("elevate "));
+            Assert.Equal("startup True", os.Calls.First());
+            Assert.Equal("restart-pc", os.Calls.Last());
+        }
+    }
+
+    // A page opened just before the PC restarts would close with it.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task MeteredTestConsentIsLimitedToTheConnectionInTheSummary(bool changed)
+    public async Task NoSettingsPageOpensJustBeforeThePcRestarts(bool afterDriverRepair)
     {
         os.ExecuteAdmin = true;
+        os.Services["ipnat"].ExitCode = 31;
+        if (afterDriverRepair)
+        {
+            os.DriverStuck = true;
+            await os.FailStart(hotspot);
+        }
+        else
+        {
+            os.UnloadFailed = true;
+        }
+        os.Services["icssvc"].StartMode = "disabled";
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            form.Confirm = (text, driver) => driver ? DialogResult.Yes : DialogResult.OK;
+            await form.Fix();
+            Assert.DoesNotContain(os.Calls, c => c.StartsWith("open "));
+            Assert.Equal("restart-pc", os.Calls.Last());
+            Assert.Contains(Rows(form), c => c.Text.Contains("Open the page - Not opened"));
+        }
+    }
+
+    [Fact]
+    public async Task ADriverThatWontStartAfterAFailedHotspotStartNeedsARestart()
+    {
+        os.ExecuteAdmin = true;
+        os.DriverStuck = true;
+        os.Services["ipnat"].ExitCode = 31;
+        await os.FailStart(hotspot);
+        using (var form = new DiagnoseForm(os, hotspot))
+        {
+            await form.Run(null);
+            form.Confirm = (text, driver) => DialogResult.OK;
+            Click(form, "Restart the internet sharing driver");
+            Assert.Contains("elevate driver-restart ipnat", os.Calls);
+            Assert.Contains("A PC restart is needed", Summary(form));
+            // Checked again later, it's still stuck, and restarting the driver can't help.
+            await form.Run(null);
+            Assert.Contains(Rows(form), c => c.Text == "Restart the PC");
+            Assert.DoesNotContain(Rows(form), c => c.Text == "Restart the internet sharing driver");
+            form.Confirm = (text, driver) =>
+            {
+                Assert.False(driver);
+                return DialogResult.Cancel;
+            };
+            await form.Fix();
+            Assert.DoesNotContain("restart-pc", os.Calls);
+        }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("adapter")]
+    // The same Wi-Fi adapter joined another metered network.
+    [InlineData("network")]
+    [InlineData("over the limit")]
+    public async Task MeteredTestConsentIsLimitedToTheConnectionInTheSummary(string change)
+    {
+        os.ExecuteAdmin = true;
+        await os.FailStart(hotspot);
         os.SourceList[0].Cost = "Fixed";
         os.Services["ipnat"].ExitCode = 31;
         int questions = 0;
@@ -1872,7 +2886,7 @@ public class DiagnoseFormTests
             {
                 questions++;
                 Assert.Contains("use your data allowance", message);
-                if (changed)
+                if (change == "adapter")
                 {
                     os.SourceList[0] = new SourceInfo
                     {
@@ -1880,11 +2894,14 @@ public class DiagnoseFormTests
                     };
                     os.InternetId = "{mobile}";
                 }
+                os.SourceList[0].NetworkId = change == "network" ? "{cafe}" :
+                    os.SourceList[0].NetworkId;
+                os.SourceList[0].OverDataLimit = change == "over the limit";
                 return DialogResult.Yes;
             };
             await form.Fix();
             Assert.Equal(1, questions);
-            Assert.Equal(!changed, os.Calls.Contains("start {eth}"));
+            Assert.Equal(change == "", os.Calls.Contains("start {eth}"));
             Assert.DoesNotContain("start {mobile}", os.Calls);
             Assert.DoesNotContain("restart-pc", os.Calls);
             Assert.Empty(os.Settings);
@@ -1914,6 +2931,7 @@ public class DiagnoseFormTests
     public async Task ARecoveredDriverAndHotspotCancelThePendingRestartAtRecheck()
     {
         os.Services["ipnat"].ExitCode = 31;
+        await os.FailStart(hotspot);
         var fixes = (await Diagnostics.Run(os, hotspot)).Where(c => c.Driver).ToList();
         await hotspot.Repair(fixes, _ => { });
         var driver = Assert.Single(fixes);
@@ -2116,7 +3134,7 @@ public class SupportTests : IDisposable
         Support.Append(dir, "MyHotspot password123 aa:bb:cc:00:11:22 192.168.137.23");
         var checks = await Diagnostics.Run(os, new HotspotController(os, new FakeClock()));
         string path = Path.Combine(dir, "bundle.zip");
-        Support.WriteBundle(path, os, checks);
+        Support.WriteBundle(path, os, checks, new string[0]);
         Dictionary<string, string> files;
         using (var zip = new ZipArchive(File.OpenRead(path)))
         {
@@ -2140,6 +3158,33 @@ public class SupportTests : IDisposable
         })
         {
             Assert.DoesNotContain(secret, all);
+        }
+    }
+
+    [Fact]
+    public async Task TheBundleHidesTheNetworksNamedWhenDiagnoseRanThoughTheyreGoneNow()
+    {
+        var os = new FakeWindows { LogDir = dir, InternetId = "{wifi}" };
+        os.SourceList.Add(new SourceInfo
+        {
+            Id = "{wifi}", Name = "HomeNet", Description = "Intel Wi-Fi 6 AX201", IanaType = 71,
+            Hardware = true, Internet = true, Cost = "Unrestricted"
+        });
+        var names = new List<string>();
+        var checks = await Diagnostics.Run(os, new HotspotController(os, new FakeClock()),
+            false, names);
+        Assert.Contains(checks, c => c.Text.Contains("HomeNet"));
+        // The PC moves to another network before the bundle is saved.
+        os.SourceList.RemoveAt(os.SourceList.Count - 1);
+        os.InternetId = "{eth}";
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "bundle.zip");
+        Support.WriteBundle(path, os, checks, names);
+        using (var zip = new ZipArchive(File.OpenRead(path)))
+        {
+            string text = new StreamReader(zip.GetEntry("diagnostics.txt").Open()).ReadToEnd();
+            Assert.DoesNotContain("HomeNet", text);
+            Assert.Contains("[network name]", text);
         }
     }
 }
@@ -2205,6 +3250,7 @@ public class HardwareTests
             output.WriteLine("service " + name + " " + s.Exists + " " + s.StartMode + " running=" +
                 s.Running + " exit=" + s.ExitCode);
         }
+        output.WriteLine("ipnat failed to unload since boot " + os.NatUnloadFailed());
         var p = os.Policies();
         output.WriteLine("policy mdm=" + p.MdmInternetSharing + " gp=" + p.ShowSharedAccessUi);
         output.WriteLine("gateway " + os.IcsGateway() + " dns=" + os.DnsAnswers(os.IcsGateway()));

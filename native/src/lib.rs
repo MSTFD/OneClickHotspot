@@ -32,7 +32,7 @@ unsafe fn input<'a>(data: *const u8, len: u32, limit: u32) -> Result<&'a [u8], i
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oh_abi_version() -> u32 {
-    1
+    2
 }
 
 /// # Safety
@@ -85,6 +85,7 @@ pub unsafe extern "C" fn oh_wifi_payload(
     ssid_len: u32,
     pass: *const u8,
     pass_len: u32,
+    sae: u32,
     output: *mut u8,
     capacity: u32,
 ) -> i32 {
@@ -97,7 +98,12 @@ pub unsafe extern "C" fn oh_wifi_payload(
         let (Ok(ssid), Ok(pass)) = (std::str::from_utf8(ssid), std::str::from_utf8(pass)) else {
             return INVALID;
         };
-        let mut payload = String::from("WIFI:T:WPA;S:");
+        // A WPA3-only network is SAE; WPA covers WPA2 and WPA3 transition mode.
+        let mut payload = String::from(if sae != 0 {
+            "WIFI:T:SAE;S:"
+        } else {
+            "WIFI:T:WPA;S:"
+        });
         escape_wifi(ssid, &mut payload);
         payload.push_str(";P:");
         escape_wifi(pass, &mut payload);
@@ -191,7 +197,7 @@ fn overlaps(cidr: &str, gateway: &str) -> Result<bool, ()> {
     } else {
         u32::MAX << (32 - bits)
     };
-    Ok(address != gateway && u32::from(address) & mask == u32::from(gateway) & mask)
+    Ok(u32::from(address) & mask == u32::from(gateway) & mask)
 }
 
 /// # Safety
