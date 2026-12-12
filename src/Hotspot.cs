@@ -91,6 +91,7 @@ sealed class HotspotForm : Form
         DoubleBuffered = true;
         StartPosition = FormStartPosition.CenterScreen;
         content.Padding = new Padding(18, 16, 18, 16);
+        content.RowCount = 4;
         Controls.Add(content);
 
         header.ColumnCount = 2;
@@ -132,7 +133,7 @@ sealed class HotspotForm : Form
         actions.Controls.Add(diagnose, 0, 0);
         header.Controls.Add(heading, 0, 0);
         header.Controls.Add(actions, 1, 0);
-        content.Controls.Add(header);
+        content.Controls.Add(header, 0, 0);
 
         fields.Padding = new Padding(16, 12, 16, 14);
         fields.Controls.Add(UiLayout.Heading("Network settings", Artwork.Settings));
@@ -216,7 +217,7 @@ sealed class HotspotForm : Form
         network.Controls.Add(fields, 0, 0);
         network.Controls.Add(join, 0, 1);
         network.Margin = new Padding(0, 0, 0, 12);
-        content.Controls.Add(network);
+        content.Controls.Add(network, 0, 1);
 
         options.Padding = new Padding(16, 10, 16, 10);
         options.Margin = new Padding(0, 0, 0, 12);
@@ -240,7 +241,7 @@ sealed class HotspotForm : Form
         signIn.Controls.Add(startupNote);
         options.Controls.Add(idle, 0, 0);
         options.Controls.Add(signIn, 0, 1);
-        content.Controls.Add(options);
+        content.Controls.Add(options, 0, 2);
 
         devices.Padding = new Padding(16, 12, 16, 14);
         devices.Controls.Add(count);
@@ -270,10 +271,21 @@ sealed class HotspotForm : Form
         devices.Dock = DockStyle.Fill;
         devices.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         devices.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        content.Controls.Add(devices);
-        // Only extra height goes to devices. At the minimum height the page scrolls.
-        for (int i = 0; i < 3; i++) { content.RowStyles.Add(new RowStyle(SizeType.AutoSize)); }
+        content.Controls.Add(devices, 0, 3);
+        content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        // Reserve the measured options row before allocating spare space to devices.
+        // On short screens WinForms can otherwise collapse this row during DPI scaling.
+        var optionRow = new RowStyle(SizeType.Absolute);
+        content.RowStyles.Add(optionRow);
         content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        content.Layout += (s, e) =>
+        {
+            int width = content.ClientSize.Width - content.Padding.Horizontal;
+            if (width <= 0) { return; }
+            int height = options.GetPreferredSize(new Size(width, 0)).Height + options.Margin.Vertical;
+            if (optionRow.Height != height) { optionRow.Height = height; }
+        };
         network.SizeChanged += (s, e) => ArrangeNetwork();
         ArrangeNetwork();
 

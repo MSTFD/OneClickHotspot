@@ -463,20 +463,33 @@ public class LayoutTests
     [InlineData(1.25f)]
     [InlineData(1.5f)]
     [InlineData(2f)]
-    public void MainWindowReflowsWithoutClippingAtEachScale(float scale)
+    [InlineData(1.25f, 768)]
+    [InlineData(1.25f, 728)]
+    public void MainWindowReflowsWithoutClippingAtEachScale(float scale, int screenHeight = 0)
     {
         OnUiThread(() =>
         {
             using (var form = new HotspotForm(new FakeWindows(), new FakeClock(), false))
             {
+                if (screenHeight > 0) { form.MaximumSize = new Size(1024, screenHeight); }
                 Scale(form, scale);
+                if (screenHeight > 0) { form.MaximumSize = new Size(1024, screenHeight); }
                 Call(form, "Restyle");
                 Pump((Task)Call(form, "ReadNetwork"));
                 Pump((Task)Call(form, "ReadConnections"));
                 Call(form, "ReadStartup");
                 Pump(Field<HotspotController>(form, "hotspot").Poll());
-                Verify(form, "main-default-" + (int)(scale * 100));
+                Verify(form, "main-default-" + (int)(scale * 100) +
+                    (screenHeight > 0 ? "-" + screenHeight : ""));
+                var options = Field<TableLayoutPanel>(form, "options");
+                Assert.True(options.Height >= options.GetPreferredSize(new Size(options.Width, 0)).Height);
                 Assert.Null(Field<PictureBox>(form, "qr").Image);
+                if (screenHeight > 0)
+                {
+                    Call(form, "ToggleQr");
+                    Verify(form, "main-short-qr-" + screenHeight);
+                    return;
+                }
                 if (scale == 1)
                 {
                     try
