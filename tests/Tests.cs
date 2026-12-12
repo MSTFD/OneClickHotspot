@@ -2632,6 +2632,7 @@ public class ChoiceTests
 }
 
 // The Diagnose window, read through its controls as a user would see them.
+[Collection("WinForms")]
 public class DiagnoseFormTests
 {
     readonly FakeWindows os = new FakeWindows();

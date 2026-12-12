@@ -1127,7 +1127,8 @@ sealed class DiagnoseForm : Form
     readonly Label summary = new BannerLabel();
     readonly ResultList list = new ResultList();
     readonly Button export = new ActionButton(), viewLog = new ActionButton();
-    readonly Button fixAll = new Button(), close = new ActionButton();
+    readonly RepairButton fixAll = new RepairButton();
+    readonly Button close = new ActionButton();
     readonly Button again = new ActionButton(Artwork.Refresh, true);
     internal Func<string, bool, DialogResult> Confirm;
     Font bold;
@@ -1333,7 +1334,7 @@ sealed class DiagnoseForm : Form
             "Found " + Count(problems, "problem") + " and " + Count(warnings, "warning") + ".");
         list.Enabled = again.Enabled = export.Enabled = true;
         fixAll.Enabled = checks.Any(c => c.Problem && c.Fix != null);
-        Shield(fixAll, checks.Any(c => c.Problem && c.FixNeedsAdmin));
+        fixAll.ShowShield = checks.Any(c => c.Problem && c.FixNeedsAdmin);
     }
 
     static string Count(int n, string what) => n + " " + what + (n == 1 ? "" : "s");
@@ -1380,7 +1381,7 @@ sealed class DiagnoseForm : Form
         if (check.Fix != null)
         {
             // The native button draws the system UAC shield when needed.
-            Button fix = check.FixNeedsAdmin ? new Button() : new ActionButton();
+            Button fix = check.FixNeedsAdmin ? (Button)new RepairButton() : new ActionButton();
             UiLayout.Button(fix, check.FixLabel, 110);
             fix.MinimumSize = new Size(0, Font.Height * 7 / 4);
             fix.Margin = new Padding(side + indent, list.Gap, side, side + list.Gap);
@@ -1390,19 +1391,11 @@ sealed class DiagnoseForm : Form
             if (check.FixNeedsAdmin)
             {
                 fix.Padding = new Padding(LogicalToDeviceUnits(26), 0, 0, 0);
-                fix.HandleCreated += (s, e) => Shield(fix, true);
+                ((RepairButton)fix).ShowShield = true;
             }
             fix.Click += async (s, e) => await Fix(check);
             list.Controls.Add(fix);
         }
-    }
-
-    void Shield(Button button, bool show)
-    {
-        // BCM_SETSHIELD and BCM_SETTEXTMARGIN. Leave a gap after the UAC shield.
-        SendMessage(button.Handle, 0x160C, IntPtr.Zero, show ? new IntPtr(1) : IntPtr.Zero);
-        int left = show ? LogicalToDeviceUnits(8) : 1;
-        SendMessage(button.Handle, 0x1604, IntPtr.Zero, new[] { left, 1, 1, 1 });
     }
 
     internal async Task Fix(Check check = null)
@@ -1583,6 +1576,38 @@ sealed class DiagnoseForm : Form
         {
             bold?.Dispose();
         }
+    }
+
+}
+
+// A native button loses its shield settings when Windows recreates or rethemes it.
+sealed class RepairButton : Button
+{
+    bool shield;
+    public bool ShowShield
+    {
+        get => shield;
+        set { shield = value; if (IsHandleCreated) { ApplyShield(); } }
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        ApplyShield();
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        base.WndProc(ref m);
+        if (m.Msg == 0x031A && IsHandleCreated) { ApplyShield(); } // WM_THEMECHANGED
+    }
+
+    void ApplyShield()
+    {
+        // BCM_SETSHIELD, BCM_SETTEXTMARGIN
+        SendMessage(Handle, 0x160C, IntPtr.Zero, shield ? new IntPtr(1) : IntPtr.Zero);
+        int left = shield ? LogicalToDeviceUnits(8) : 1;
+        SendMessage(Handle, 0x1604, IntPtr.Zero, new[] { left, 1, 1, 1 });
     }
 
     [DllImport("user32.dll")]

@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Xunit;
 
+[Collection("WinForms")]
 public class OptimizationTests
 {
     static string TempDir()

@@ -13,8 +13,13 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Xunit;
 
+// WinForms visual styles and the app theme are shared across UI threads.
+[CollectionDefinition("WinForms", DisableParallelization = true)]
+public class WinFormsCollection { }
+
 // Exercise real WinForms measurement and rendering, without opening windows or
 // changing the PC's display settings. Scaling here simulates startup DPI sizing.
+[Collection("WinForms")]
 public class LayoutTests
 {
     static IEnumerable<Control> All(Control parent)
@@ -622,13 +627,21 @@ public class LayoutTests
                     int bottom = actions.Controls.Cast<Control>().Append(close).Max(c =>
                         form.PointToClient(c.PointToScreen(Point.Empty)).Y + c.Height);
                     Assert.Equal(form.ClientSize.Height - side, bottom);
+                    var shield = results.Controls.OfType<RepairButton>().Single();
+                    Assert.True(shield.ShowShield);
+                    Assert.True(Assert.IsType<RepairButton>(fixAll).ShowShield);
                     // Text margins need visual styles, which CI runners turn off.
                     if (!Application.RenderWithVisualStyles)
                     {
                         continue;
                     }
-                    var shield = results.Controls.OfType<Button>()
-                        .Single(c => c.Padding.Left > 0);
+                    // The native handle can change during theme or DPI transitions.
+                    if (width == 480)
+                    {
+                        Call(shield, "RecreateHandle");
+                        Call(fixAll, "RecreateHandle");
+                        Theme.Apply(form);
+                    }
                     var margin = new int[4];
                     // BCM_GETTEXTMARGIN
                     SendMessage(shield.Handle, 0x1605, IntPtr.Zero, margin);
