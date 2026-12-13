@@ -194,7 +194,28 @@ Open **One Click Hotspot** from Start and choose **Turn on** when you're ready t
 2. Click **Turn on**. Choose **Show** to read the password and join from your phone,
    or choose **Show QR code** and scan it.
 3. Left-click its tray icon to turn the hotspot on or off. Right-click for the window,
-   Diagnose, startup setting or Exit. Closing the window leaves the tray icon running.
+   the QR code, **Copy password**, Diagnose, startup setting or Exit. Closing the window
+   leaves the tray icon running.
+
+**Generate** next to the password makes a new random password. It isn't saved until
+you choose **Save**. Saving a new password while devices are connected asks first,
+because they disconnect and must rejoin. To remove every device, generate a new
+password and save. **Turn off automatically** turns the hotspot off 30 minutes to 4
+hours after it comes on. The time counts through sleep, and a warning comes 5
+minutes before. **Alert when a new device joins** is off by default. When it's on, a
+notification says how many devices joined that hadn't connected this session. It
+never names them. The header shows the saved security and band, and suggests WPA3
+when the adapter supports it.
+
+From a terminal or script:
+
+| Command | Does | Exit code |
+|---|---|---|
+| `OneClickHotspot --status` | Prints `state=on clients=1 max=8` | 0 on, 3 off, 1 otherwise |
+| `OneClickHotspot --on`, `--off`, `--toggle` | Asks the running copy, or acts without a window | 0 done, 1 native library or runtime error, 4 metered connection needs a yes in the window, 5 busy or running as administrator, 6 failed |
+
+Anything else prints the usage and exits with 2. The commands never ask a question
+or wait for internet; standalone CLI runs exit once done without maintaining the auto-off timer.
 
 If Windows says **On** and your phone can't see the hotspot, open **Diagnose**,
 find **Wi-Fi band**, and choose **Use 2.4 GHz**. Confirm the brief restart, then
@@ -214,7 +235,7 @@ history or cloud sync, and clears it after 60 seconds or on exit if unchanged.
 Treat the password and QR code like a secret. If Windows can't verify a settings
 change after stopping the hotspot, review the settings and turn it back on manually.
 
-Version 1.3.4 uses an embedded Rust core (ABI 4) for adapter/service/device
+Version 1.3.6 uses an embedded Rust core (ABI 4) for adapter/service/device
 operations, neighbor lookup, VPN route detection, Wi-Fi frequency checks, tri-state
 DNS probes, network validation, source selection and QR pixels. On cache hits, the
 native manifest lets startup verify the cached DLL without decompressing the
@@ -260,9 +281,10 @@ Updates are manual: exit the app and replace the EXE at the same path.
 
 ## Local data and removal
 
-The app keeps its connection choice and metered-data consent for each network under
-`HKCU\Software\OneClickHotspot`, and local logs under
-`%LOCALAPPDATA%\OneClickHotspot`. On first use, the EXE extracts its matching Rust
+The app keeps its connection choice, metered-data consent for each network, auto-off
+time and new-device alert choice under `HKCU\Software\OneClickHotspot`, and local logs
+under `%LOCALAPPDATA%\OneClickHotspot`. A copy running as administrator logs under
+Program Files; if either folder isn't on a local drive, nothing is logged. On first use, the EXE extracts its matching Rust
 library to a hash-verified `native` cache inside that folder. Elevated runs use
 `OneClickHotspot\native` under the process's Program Files folder. You can delete
 that cache with administrator rights after exiting. No separate DLL, Rust
@@ -306,7 +328,7 @@ GitHub release.
 
 ## Code signing policy
 
-Version 1.3.4 is unsigned. The workflow supports optional two-stage signing (embedded
+Version 1.3.6 is unsigned. The workflow supports optional two-stage signing (embedded
 native DLLs and the final EXE) through
 [SignPath.io](https://about.signpath.io) and [SignPath Foundation](https://signpath.org)
 when the project has been approved and configured.

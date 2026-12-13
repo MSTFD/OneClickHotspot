@@ -8,9 +8,12 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Remoting.Messaging;
+using System.Runtime.Remoting.Proxies;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Xml.Linq;
 using Xunit;
 
 // WinForms visual styles and the app theme are shared across UI threads.
@@ -190,6 +193,296 @@ public class LayoutTests
         Name = "Phone " + n, Address = "192.168.137." + (20 + n), Mac = "02:00:00:00:00:2" + n
     };
 
+    // NotifyIcon.ShowBalloonTip doesn't retain its arguments. Intercept just that call
+    // in-process on .NET Framework, leaving the real (hidden) icon and menu in use.
+    sealed class BalloonRecorder : RealProxy
+    {
+        readonly NotifyIcon icon;
+        public readonly List<string> Messages = new List<string>();
+
+        public BalloonRecorder(HotspotForm form) : base(typeof(NotifyIcon))
+        {
+            icon = Field<NotifyIcon>(form, "tray");
+            Assert.False(icon.Visible);
+            Set(form, "tray", GetTransparentProxy());
+            form.AcceptsNotifications = () => true;
+        }
+
+        public override IMessage Invoke(IMessage message)
+        {
+            var call = (IMethodCallMessage)message;
+            object result = null;
+            if (call.MethodName == nameof(NotifyIcon.ShowBalloonTip))
+            {
+                Assert.Equal("One Click Hotspot", call.Args[1]);
+                Messages.Add((string)call.Args[2]);
+            }
+            else { result = call.MethodBase.Invoke(icon, call.Args); }
+            return new ReturnMessage(result, null, 0, call.LogicalCallContext, call);
+        }
+    }
+
+    static FakeClipboard UseFakeClipboard(HotspotForm form)
+    {
+        var clipboard = new FakeClipboard();
+        Set(form, "clipboard", new PrivateClipboard(clipboard));
+        return clipboard;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GenerateMasksBeforeReplacingThePasswordAndLeavesWpa3Unchanged(bool revealed)
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            os.Ap.Security = "Wpa3";
+            os.Ap.Securities = new[] { "Wpa2", "Wpa3" };
+            os.Ap.Band = "FiveGigahertz";
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                Pump(Run(form, "ReadNetwork"));
+                var password = Field<SecretTextBox>(form, "password");
+                var generate = Field<Button>(form, "generate");
+                var qr = Field<PictureBox>(form, "qr");
+                Assert.True(generate.Enabled);
+                Assert.Equal("&Generate", generate.Text);
+                if (revealed) { Raise(Field<Button>(form, "reveal"), "OnClick", EventArgs.Empty); }
+                Assert.Equal(!revealed, password.UseSystemPasswordChar);
+                Call(form, "ToggleQr");
+                Assert.NotNull(qr.Image);
+                bool exposed = false;
+                password.TextChanged += (s, e) => exposed |= !password.UseSystemPasswordChar;
+                Raise(generate, "OnClick", EventArgs.Empty);
+                Assert.Matches(@"^[abcdefghjkmnpqrstuvwxyz23456789]{4}(-[abcdefghjkmnpqrstuvwxyz23456789]{4}){3}$",
+                    password.Text);
+                Assert.Null(HotspotController.NetworkProblem(os.Ap.Ssid, password.Text));
+                Assert.Null(qr.Image);
+                Assert.True(Field<Button>(form, "save").Enabled);
+                Assert.Equal("Wpa3", ((Choice)Field<ComboBox>(form, "security").SelectedItem).Id);
+                Assert.Equal("FiveGigahertz", ((Choice)Field<ComboBox>(form, "band").SelectedItem).Id);
+                Assert.Equal("password123", os.Ap.Passphrase);
+                Assert.Empty(os.Calls);
+                Assert.True(password.UseSystemPasswordChar);
+                Assert.False(exposed);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void SavingARotatedPasswordRequiresConsentAndClearsTheOldCopyOnlyOnSuccess(int count)
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            os.TetherNow.Clients = count;
+            os.ClientList.AddRange(Enumerable.Range(1, count).Select(Device));
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                var clipboard = UseFakeClipboard(form);
+                var hotspot = Field<HotspotController>(form, "hotspot");
+                Pump(hotspot.TurnOn());
+                Pump(hotspot.Poll());
+                Pump(Run(form, "ReadNetwork"));
+                Assert.Equal(count, hotspot.DeviceCount);
+                Call(form, "CopyPassword");
+                uint original = Field<uint>(form, "copied");
+                Assert.NotEqual(0u, original);
+                Raise(Field<Button>(form, "generate"), "OnClick", EventArgs.Empty);
+                string next = Field<TextBox>(form, "password").Text;
+                var prompts = new List<string>();
+                hotspot.Ask = prompt =>
+                {
+                    prompts.Add(prompt);
+                    return Task.FromResult(prompts.Count == 2);
+                };
+                Pump(Run(form, "SaveSettings"));
+                Assert.Contains(count + (count == 1 ? " connected device will disconnect" :
+                    " connected devices will disconnect"), Assert.Single(prompts));
+                Assert.DoesNotContain(next, prompts[0]);
+                Assert.Equal(new[] { "start {eth}" }, os.Calls);
+                Assert.Equal(TetherState.On, os.TetherNow.State);
+                Assert.Equal("password123", os.Ap.Passphrase);
+                Assert.Equal(next, Field<TextBox>(form, "password").Text);
+                Assert.Equal(original, Field<uint>(form, "copied"));
+                Assert.Equal(os.Ap.Passphrase, clipboard.Text);
+                Pump(Run(form, "SaveSettings"));
+                Assert.Equal(2, prompts.Count);
+                Assert.Equal(prompts[0], prompts[1]);
+                Assert.Equal(new[] { "start {eth}", "stop", "write-ap MyHotspot Auto Wpa2",
+                    "start {eth}" }, os.Calls);
+                Assert.Equal(TetherState.On, os.TetherNow.State);
+                Assert.Equal(next, os.Ap.Passphrase);
+                Assert.Equal(next, Field<AccessPoint>(form, "saved").Passphrase);
+                Assert.False(Field<Button>(form, "save").Enabled);
+                Assert.Null(clipboard.Text);
+                Assert.Equal(0u, Field<uint>(form, "copied"));
+                Assert.False(Field<System.Windows.Forms.Timer>(form, "clipboardTimer").Enabled);
+            }
+        });
+    }
+
+    [Fact]
+    public void VerifiedPasswordChangeClearsTheOldCopyEvenIfRestartFails()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                var clipboard = UseFakeClipboard(form);
+                var hotspot = Field<HotspotController>(form, "hotspot");
+                Pump(hotspot.TurnOn());
+                Pump(Run(form, "ReadNetwork"));
+                Call(form, "CopyPassword");
+                Assert.Equal(os.Ap.Passphrase, clipboard.Text);
+                Field<TextBox>(form, "password").Text = "updated-password";
+                os.StartStatus = "RadioRestriction";
+                Pump(Run(form, "SaveSettings"));
+                Assert.Equal("updated-password", os.Ap.Passphrase);
+                Assert.Equal(HotspotStatus.Error, hotspot.Status);
+                Assert.Null(clipboard.Text);
+                Assert.Equal(0u, Field<uint>(form, "copied"));
+            }
+        });
+    }
+
+    [Fact]
+    public void SuspendCancelsTrayCopyStillWaitingForWindows()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows { ReadGate = new TaskCompletionSource<bool>() };
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                var clipboard = UseFakeClipboard(form);
+                clipboard.CopyElsewhere("unrelated");
+                var copy = Run(form, "CopyPasswordFromTray");
+                Assert.False(copy.IsCompleted);
+                Call(form, "PowerSuspending");
+                Call(form, "PowerResumed");
+                os.ReadGate.SetResult(true);
+                Pump(copy);
+                Assert.Equal("unrelated", clipboard.Text);
+                Assert.Equal(0u, Field<uint>(form, "copied"));
+            }
+        });
+    }
+
+    [Fact]
+    public void ThePasswordEditHandlesCopyAndCutWithoutDispatchingToTheNativeEdit()
+    {
+        OnUiThread(() =>
+        {
+            using (var box = new SecretTextBox { Text = "private text" })
+            {
+                box.SelectAll();
+                var windows = new FakeClipboard();
+                var clipboard = new PrivateClipboard(windows);
+                int copies = 0;
+                box.OnCopy = () =>
+                {
+                    copies++;
+                    clipboard.Copy(IntPtr.Zero, box.Text, secret: true);
+                };
+                void Send(int id)
+                {
+                    // No target HWND, even if a regression were to forward the message.
+                    // DefWndProc would replace the sentinel result on a native dispatch.
+                    var message = Message.Create(IntPtr.Zero, id, IntPtr.Zero, IntPtr.Zero);
+                    message.Result = (IntPtr)123;
+                    var args = new object[] { message };
+                    Members.Call(box, "WndProc", args);
+                    Assert.Equal((IntPtr)123, ((Message)args[0]).Result);
+                }
+                Send(0x0301);
+                Assert.Equal(1, copies);
+                Assert.Equal("private text", windows.Text);
+                ClipboardTests.AssertSecretFormats(windows);
+                windows.CopyElsewhere("unrelated");
+                uint before = windows.Sequence;
+                Send(0x0300);
+                Assert.Equal("private text", box.Text);
+                Assert.Equal("unrelated", windows.Text);
+                Assert.Equal(before, windows.Sequence);
+                Assert.Equal(1, copies);
+            }
+        });
+    }
+
+    [Fact]
+    public void SuspendHidesBothSecretsAndClearsThePrivateClipboard()
+    {
+        OnUiThread(() =>
+        {
+            using (var form = new HotspotForm(new FakeWindows(), new FakeClock(), false))
+            {
+                var clipboard = UseFakeClipboard(form);
+                Pump(Run(form, "ReadNetwork"));
+                var password = Field<SecretTextBox>(form, "password");
+                Members.Call(form, "SetPasswordVisible", true);
+                Call(form, "ToggleQr");
+                password.OnCopy();
+                Assert.False(password.UseSystemPasswordChar);
+                Assert.NotNull(Field<PictureBox>(form, "qr").Image);
+                Assert.Equal(password.Text, clipboard.Text);
+                Assert.Equal(clipboard.Sequence, Field<uint>(form, "copied"));
+                Call(form, "PowerSuspending");
+                Assert.True(password.UseSystemPasswordChar);
+                Assert.Null(Field<PictureBox>(form, "qr").Image);
+                Assert.Null(clipboard.Text);
+                Assert.Empty(clipboard.Formats);
+                Assert.Equal(0u, Field<uint>(form, "copied"));
+                Assert.False(Field<System.Windows.Forms.Timer>(form, "secretTimer").Enabled);
+                Assert.False(Field<System.Windows.Forms.Timer>(form, "clipboardTimer").Enabled);
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedNetworkRefreshHidesSecretsAndPreservesOnlyUnsavedEdits(bool editing)
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                Pump(Run(form, "ReadNetwork"));
+                var password = Field<TextBox>(form, "password");
+                if (editing) { password.Text = "unsaved-password"; }
+                Members.Call(form, "SetPasswordVisible", true);
+                Call(form, "ToggleQr");
+                Assert.NotNull(Field<PictureBox>(form, "qr").Image);
+                os.ReadError = new TimeoutException();
+                Pump(Run(form, "ReadNetwork"));
+                Assert.True(password.UseSystemPasswordChar);
+                Assert.Null(Field<PictureBox>(form, "qr").Image);
+                Assert.Equal(editing, (bool)Call(form, "NetworkEdited"));
+                Assert.Equal(editing, Field<Button>(form, "save").Enabled);
+                if (!editing)
+                {
+                    Assert.Null(Field<AccessPoint>(form, "saved"));
+                    Assert.False(Field<Button>(form, "qrToggle").Enabled);
+                    Assert.False(Field<Button>(form, "copyPassword").Enabled);
+                    Assert.False(password.Enabled);
+                    Assert.Empty(password.Text);
+                }
+                else { Assert.Equal("unsaved-password", password.Text); }
+                os.ReadError = null;
+                os.Ap.Passphrase = "updated-password";
+                Pump(Run(form, "ReadNetwork"));
+                Assert.True(Field<Button>(form, "qrToggle").Enabled);
+                Assert.True(Field<Button>(form, "copyPassword").Enabled);
+                Assert.Equal(editing ? "unsaved-password" : os.Ap.Passphrase, password.Text);
+            }
+        });
+    }
+
     [Fact]
     public void PasswordVisibilityResetsWhenWindowHides()
     {
@@ -329,6 +622,7 @@ public class LayoutTests
         OnUiThread(() =>
         {
             var os = new FakeWindows();
+            os.Ap.Band = "FiveGigahertz";
             os.TetherNow.State = TetherState.On;
             os.TetherNow.Clients = 1;
             os.ClientList.Add(Device(1));
@@ -367,13 +661,16 @@ public class LayoutTests
                 var clients = Field<ListView>(form, "clients");
                 Assert.Empty(clients.Items);
                 Assert.Equal("Connected devices: 1 of 8", Field<Label>(form, "count").Text);
-                Assert.Equal("Hotspot is on, 1 device", Field<NotifyIcon>(form, "tray").Text);
+                Assert.Equal("Hotspot on · 1/8", Field<NotifyIcon>(form, "tray").Text);
                 Assert.Equal("", Field<TextBox>(form, "ssid").Text);
+                Assert.Null(Field<AccessPoint>(form, "saved"));
                 typeof(Form).GetMethod("OnActivated", BindingFlags.NonPublic |
                     BindingFlags.Instance).Invoke(form, new object[] { EventArgs.Empty });
                 Application.DoEvents();
                 Assert.Single(clients.Items);
                 Assert.Equal("MyHotspot", Field<TextBox>(form, "ssid").Text);
+                Assert.Equal("FiveGigahertz", Field<AccessPoint>(form, "saved").Band);
+                Assert.Equal("Hotspot on · 5 GHz WPA2 · 1/8", Field<NotifyIcon>(form, "tray").Text);
                 // Hidden, a change in progress, as from the tray, is watched closely.
                 Assert.Equal(15000, timer.Interval);
                 var hotspot = Field<HotspotController>(form, "hotspot");
@@ -487,6 +784,379 @@ public class LayoutTests
         });
     }
 
+    [Fact]
+    public void ManifestRequestsPerMonitorV2WithLegacyFallback()
+    {
+        var manifest = XDocument.Load(Path.Combine(ReleaseMetadataTests.RepositoryRoot(),
+            "src", "app.manifest"));
+        XNamespace assembly = "urn:schemas-microsoft-com:asm.v3";
+        XNamespace legacy = "http://schemas.microsoft.com/SMI/2005/WindowsSettings";
+        XNamespace modern = "http://schemas.microsoft.com/SMI/2016/WindowsSettings";
+        var settings = manifest.Root.Element(assembly + "application").Element(assembly + "windowsSettings");
+        Assert.Equal("true/pm", settings.Element(legacy + "dpiAware").Value.Trim());
+        var modes = settings.Element(modern + "dpiAwareness").Value.Split(',');
+        Assert.Equal("PerMonitorV2", modes[0].Trim());
+    }
+
+    static Font[] Typefaces(UiLayout.FontSet fonts) =>
+        new[] { fonts.Body, fonts.Strong, fonts.Title, fonts.Subtitle, fonts.Caption };
+
+    static void AssertLive(Font font)
+    {
+        Assert.True(font.Height > 0);
+        Assert.False(string.IsNullOrEmpty(font.Name));
+    }
+
+    // GDI+ returns InvalidParameter when asked to measure a disposed Font.
+    static void AssertReleased(Font font) => Assert.Throws<ArgumentException>(() => font.Height);
+
+    static void MoveToDpi(DpiForm form, int dpi, string step)
+    {
+        var prior = form.Fonts;
+        var bold = form is DiagnoseForm ? Field<Font>(form, "bold") : null;
+        form.ApplyDpi(dpi, null);
+        Verify(form, step + "-" + dpi);
+        Assert.Equal(dpi, form.CurrentDpi);
+        Assert.Equal(dpi, form.Fonts.Dpi);
+        Assert.Same(form.Fonts.Body, form.Font);
+        Assert.Equal(dpi != UiLayout.SystemDpi, form.Fonts.OwnsFonts);
+        if (dpi == UiLayout.SystemDpi) { Assert.Same(UiLayout.FontSet.Shared, form.Fonts); }
+        else { Assert.NotSame(UiLayout.FontSet.Shared, form.Fonts); }
+        Assert.All(Typefaces(form.Fonts), AssertLive);
+        Assert.All(All(form), control => AssertLive(control.Font));
+        foreach (var heading in All(form).OfType<HeadingLabel>())
+        {
+            Assert.Equal(UiLayout.ScalePixels(28, dpi), heading.Padding.Left);
+        }
+        if (prior.Dpi == dpi) { Assert.Same(prior, form.Fonts); }
+        else
+        {
+            if (prior.OwnsFonts) { Assert.All(Typefaces(prior), AssertReleased); }
+            if (bold != null) { AssertReleased(bold); }
+        }
+        Assert.All(Typefaces(UiLayout.FontSet.Shared), AssertLive);
+    }
+
+    [Theory]
+    [InlineData(144, 192)]
+    [InlineData(192, 120)]
+    public void HotspotDpiRoundTripShrinksAndRedrawsTheVisibleQr(int first, int second)
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                // Create the HWND first so the real monitor's initial DPI is already applied.
+                _ = form.Handle;
+                // Leave room for both dimensions to grow even on a 1024x768 runner.
+                // Both starting dimensions must be below the 200% minimum.
+                form.Size = new Size(UiLayout.ScalePixels(500, form.CurrentDpi),
+                    UiLayout.ScalePixels(400, form.CurrentDpi));
+                Pump(Run(form, "ReadNetwork"));
+                Pump(Run(form, "ReadConnections"));
+                Call(form, "ToggleQr");
+                var qr = Field<PictureBox>(form, "qr");
+                var content = Field<TableLayoutPanel>(form, "content");
+                Size initial = Size.Empty, large = Size.Empty;
+                int originalPixels = 0, index = 0;
+                foreach (int dpi in new[] { 96, first, second, 96 })
+                {
+                    var previous = qr.Image;
+                    MoveToDpi(form, dpi, "main-move-" + first + "-" + index++);
+                    Assert.Equal(new Size(UiLayout.ScalePixels(460, dpi),
+                        UiLayout.ScalePixels(380, dpi)), form.MinimumSize);
+                    Assert.Equal(new Size(0, form.ClientSize.Height), content.MinimumSize);
+                    int side = UiLayout.ScalePixels(204, dpi);
+                    Assert.Equal(new Size(side, side), qr.ClientSize);
+                    Assert.NotNull(qr.Image);
+                    Assert.Equal(qr.Image.Width, qr.Image.Height);
+                    Assert.InRange(qr.Image.Width, 1, side);
+                    if (initial.IsEmpty)
+                    {
+                        initial = form.Size;
+                        originalPixels = qr.Image.Width;
+                        continue;
+                    }
+                    Assert.NotSame(previous, qr.Image);
+                    Assert.Throws<ArgumentException>(() => previous.Width);
+                    if (dpi > 96) { Assert.True(qr.Image.Width > originalPixels); }
+                    if (dpi == 192)
+                    {
+                        large = form.Size;
+                        Assert.True(large.Width > initial.Width && large.Height > initial.Height);
+                    }
+                    if (dpi == 96)
+                    {
+                        Assert.Equal(originalPixels, qr.Image.Width);
+                        Assert.True(form.Width < large.Width && form.Height < large.Height);
+                        // A small desktop can cap the 200% size. Rounding may add one pixel.
+                        Assert.InRange(form.Width, form.MinimumSize.Width, initial.Width + 1);
+                        Assert.InRange(form.Height, form.MinimumSize.Height, initial.Height + 1);
+                    }
+                }
+            }
+        });
+    }
+
+    [Fact]
+    public void PostureRefreshesWhenOnlyTheAdaptersSecuritySupportChanges()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                var label = Field<Label>(form, "posture");
+                Pump(Run(form, "ReadNetwork"));
+                Assert.DoesNotContain("WPA3 available", label.Text);
+                os.Ap.Securities = new[] { "Wpa2", "Wpa3TransitionMode" };
+                Pump(Run(form, "ReadNetwork"));
+                Assert.EndsWith(" · WPA3 available", label.Text);
+                Assert.True(Field<ComboBox>(form, "security").Enabled);
+            }
+        });
+    }
+
+    [Fact]
+    public void PostureUsesSavedSecurityAndTheSelectedAutoOffTimeWhileRunning()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            var clock = new FakeClock { UtcAhead = new DateTime(2026, 12, 12, 15, 0, 0,
+                DateTimeKind.Utc).Ticks / TimeSpan.TicksPerMillisecond };
+            os.Ap.Band = "FiveGigahertz";
+            os.Ap.Security = "Wpa3";
+            os.Ap.Securities = new[] { "Wpa2", "Wpa3" };
+            using (var form = new HotspotForm(os, clock, false))
+            {
+                var label = Field<Label>(form, "posture");
+                var box = Field<ComboBox>(form, "autoOff");
+                var hotspot = Field<HotspotController>(form, "hotspot");
+                Assert.False(Listed(label));
+                Assert.Equal(0, box.SelectedIndex);
+                Assert.Equal(new[] { "", "30", "60", "120", "240" },
+                    box.Items.Cast<Choice>().Select(choice => choice.Id));
+                box.SelectedIndex = 2;
+                Assert.Equal(60, hotspot.AutoOffMinutes);
+                Assert.Equal("60", os.Settings["autoOff"]);
+                Assert.False(Listed(label));
+                Pump(hotspot.TurnOn());
+                string time = "Turns off at " + hotspot.AutoOffAt.Value.ToLocalTime().ToShortTimeString();
+                Assert.True(Listed(label));
+                Assert.Equal(time, label.Text);
+                Pump(Run(form, "ReadNetwork"));
+                Assert.Equal("WPA3 · 5 GHz · " + time, label.Text);
+                os.Ap.Security = "Wpa2";
+                Pump(Run(form, "ReadNetwork"));
+                Assert.Equal("WPA2 · 5 GHz · WPA3 available · " + time, label.Text);
+                Pump(hotspot.TurnOff());
+                Assert.Equal("WPA2 · 5 GHz · WPA3 available", label.Text);
+                box.SelectedIndex = 0;
+                Assert.Equal(0, hotspot.AutoOffMinutes);
+                Assert.Null(os.ReadSetting("autoOff"));
+                os.ReadError = new TimeoutException();
+                Pump(Run(form, "ReadNetwork"));
+                Assert.False(Listed(label));
+                Assert.Empty(label.Text);
+            }
+        });
+    }
+
+    static void AssertButtonMetrics(Button button, int dpi, int width, int height)
+    {
+        int Scale(int pixels) => UiLayout.ScalePixels(pixels, dpi);
+        Assert.Equal(new Size(Scale(width), Scale(height)), button.MinimumSize);
+        Assert.Equal(new Padding(Scale(10), Scale(1), Scale(10), Scale(1)), button.Padding);
+    }
+
+    [Fact]
+    public void HotspotOptionsAndAllSevenButtonsFitAcrossSuccessiveDpiChanges()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            os.Ap.Band = "FiveGigahertz";
+            os.Ap.Securities = new[] { "Wpa2", "Wpa3" };
+            os.Settings["autoOff"] = "30";
+            os.TetherNow.State = TetherState.On;
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                _ = form.Handle;
+                Pump(Run(form, "ReadNetwork"));
+                Pump(Run(form, "ReadConnections"));
+                Pump(Field<HotspotController>(form, "hotspot").Poll());
+                var autoOff = Field<ComboBox>(form, "autoOff");
+                Assert.Equal("30 minutes", autoOff.Text);
+                int step = 0;
+                foreach (int dpi in new[] { 96, 120, 144, 192, 96 })
+                {
+                    MoveToDpi(form, dpi, "options-" + step++);
+                    ButtonsFit(form);
+                    foreach (var name in new[] { "generate", "autoOff", "notifyJoin", "posture" })
+                    {
+                        var control = Field<Control>(form, name);
+                        Assert.True(Listed(control), name + " hidden at " + dpi);
+                        Assert.True(control.Parent.ClientRectangle.Contains(control.Bounds),
+                            name + " outside its panel at " + dpi + ": " + control.Bounds);
+                    }
+                    Assert.True(autoOff.Height >= autoOff.ItemHeight);
+                    foreach (Choice item in autoOff.Items)
+                    {
+                        var width = TextRenderer.MeasureText(item.Text, autoOff.Font, Size.Empty,
+                            TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+                        Assert.True(width <= autoOff.Width - 2 * autoOff.Font.Height,
+                            "Clipped auto-off choice at " + dpi + ": " + item.Text);
+                    }
+                    AssertButtonMetrics(Field<Button>(form, "toggle"), dpi, 140, 40);
+                    AssertButtonMetrics(Field<Button>(form, "diagnose"), dpi, 128, 40);
+                    AssertButtonMetrics(Field<Button>(form, "save"), dpi, 150, 32);
+                    AssertButtonMetrics(Field<Button>(form, "reveal"), dpi, 72, 32);
+                    AssertButtonMetrics(Field<Button>(form, "copyPassword"), dpi, 64, 32);
+                    AssertButtonMetrics(Field<Button>(form, "generate"), dpi, 88, 24);
+                    AssertButtonMetrics(Field<Button>(form, "qrToggle"), dpi, 148, 32);
+                }
+            }
+        });
+    }
+
+    [Fact]
+    public void RepairDialogButtonsKeepExactPaddingAndMinimumSizeAcrossDpiChanges()
+    {
+        OnUiThread(() =>
+        {
+            using (var owner = WithAdminRepairs())
+            using (var dialog = (DpiForm)owner.RepairDialog("Review repairs.", out _))
+            {
+                _ = dialog.Handle;
+                var buttons = All(dialog).OfType<Button>().ToArray();
+                Assert.Equal(new[] { "&Apply", "Cancel" }, buttons.Select(b => b.Text));
+                int step = 0;
+                foreach (int dpi in new[] { 96, 120, 144, 192, 96 })
+                {
+                    MoveToDpi(dialog, dpi, "repair-buttons-" + step++);
+                    ButtonsFit(dialog);
+                    Assert.All(buttons, button => AssertButtonMetrics(button, dpi, 112, 32));
+                }
+            }
+        });
+    }
+
+    static DiagnoseForm WithAdminRepairs()
+    {
+        var os = new FakeWindows { PowerSavingOn = true };
+        os.Services["icssvc"].StartMode = "disabled";
+        return new DiagnoseForm(os, new HotspotController(os, new FakeClock()));
+    }
+
+    [Theory]
+    [InlineData(144, 192)]
+    [InlineData(192, 120)]
+    public void DiagnoseDpiRoundTripKeepsResultsAndShieldSpacing(int first, int second)
+    {
+        OnUiThread(() =>
+        {
+            using (var form = WithAdminRepairs())
+            {
+                _ = form.Handle;
+                Pump(form.Run(null));
+                var list = Field<ResultList>(form, "list");
+                var fixAll = Field<RepairButton>(form, "fixAll");
+                int index = 0;
+                foreach (int dpi in new[] { 96, first, second, 96 })
+                {
+                    MoveToDpi(form, dpi, "diagnose-move-" + first + "-" + index++);
+                    Assert.False(list.HorizontalScroll.Visible);
+                    var bold = Field<Font>(form, "bold");
+                    Assert.Equal(form.Font.Size, bold.Size);
+                    Assert.Contains(list.Controls.OfType<Label>(), label => label.Font == bold);
+                    Assert.True(fixAll.ShowShield);
+                    var buttonPadding = new Padding(UiLayout.ScalePixels(10, dpi),
+                        UiLayout.ScalePixels(1, dpi), UiLayout.ScalePixels(10, dpi),
+                        UiLayout.ScalePixels(1, dpi));
+                    foreach (var (name, width) in new[] { ("export", 190), ("viewLog", 90),
+                        ("fixAll", 100), ("again", 120), ("close", 90) })
+                    {
+                        var button = Field<Button>(form, name);
+                        Assert.Equal(buttonPadding, button.Padding);
+                        Assert.Equal(new Size(UiLayout.ScalePixels(width, dpi),
+                            UiLayout.ScalePixels(32, dpi)), button.MinimumSize);
+                    }
+                    var repairs = list.Controls.OfType<RepairButton>().ToArray();
+                    Assert.NotEmpty(repairs);
+                    foreach (var repair in repairs)
+                    {
+                        Assert.True(repair.ShowShield);
+                        Assert.Equal(new Padding(UiLayout.ScalePixels(26, dpi), 0, 0, 0), repair.Padding);
+                    }
+                    // Simulating ApplyDpi leaves each native handle on the real monitor.
+                    if (Application.RenderWithVisualStyles)
+                    {
+                        foreach (var button in repairs.Append(fixAll))
+                        {
+                            var margin = new int[4];
+                            SendMessage(button.Handle, 0x1605, IntPtr.Zero, margin);
+                            Assert.Equal(UiLayout.ScalePixels(8, UiLayout.WindowDpi(button.Handle)), margin[0]);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    [Theory]
+    [InlineData(144, 192)]
+    [InlineData(192, 120)]
+    public void RepairDialogDpiRoundTripKeepsDetailsAndActionsInView(int first, int second)
+    {
+        OnUiThread(() =>
+        {
+            using (var owner = WithAdminRepairs())
+            using (var dialog = (DpiForm)owner.RepairDialog("Restart the internet sharing driver." +
+                Environment.NewLine + "Devices may disconnect briefly.", out var restart))
+            {
+                _ = dialog.Handle;
+                int index = 0;
+                foreach (int dpi in new[] { 96, first, second, 96 })
+                {
+                    MoveToDpi(dialog, dpi, "confirm-move-" + first + "-" + index++);
+                    Assert.True(restart.Parent.ClientRectangle.Contains(restart.Bounds));
+                    Assert.True(All(dialog).OfType<TextBox>().Single().Height > 0);
+                    Assert.Same(dialog.CancelButton, dialog.AcceptButton);
+                    ButtonsFit(dialog);
+                }
+            }
+        });
+    }
+
+    [Fact]
+    public void DisposingAtSecondaryDpiReleasesOnlyWindowOwnedFonts()
+    {
+        OnUiThread(() =>
+        {
+            int secondary = UiLayout.SystemDpi == 144 ? 192 : 144;
+            using (var main = new HotspotForm(new FakeWindows(), new FakeClock(), false))
+            using (var diagnose = WithAdminRepairs())
+            using (var dialog = (DpiForm)diagnose.RepairDialog("Review repairs.", out _))
+            {
+                Pump(diagnose.Run(null));
+                foreach (var form in new DpiForm[] { main, dialog, diagnose })
+                {
+                    _ = form.Handle;
+                    MoveToDpi(form, UiLayout.SystemDpi, form.Text + "-system");
+                    MoveToDpi(form, secondary, form.Text + "-secondary");
+                    var owned = Typefaces(form.Fonts);
+                    var bold = form == diagnose ? Field<Font>(diagnose, "bold") : null;
+                    form.Dispose();
+                    Assert.All(owned, AssertReleased);
+                    if (bold != null) { AssertReleased(bold); }
+                    Assert.All(Typefaces(UiLayout.FontSet.Shared), AssertLive);
+                }
+            }
+        });
+    }
+
     [Theory]
     [InlineData(1f)]
     [InlineData(1.25f)]
@@ -530,7 +1200,7 @@ public class LayoutTests
                     finally { Theme.Read(); Call(form, "Restyle"); }
                 }
                 // Windows shrinks a window taller than the screen, as on 1024x768 CI runners.
-                if (form.Height < Screen.PrimaryScreen.WorkingArea.Height)
+                if (form.Height < Screen.FromControl(form).WorkingArea.Height)
                 {
                     Assert.False(form.VerticalScroll.Visible,
                         "The window opens with a scroll bar.");
@@ -555,7 +1225,7 @@ public class LayoutTests
                     Assert.Equal(devices.ClientSize.Width,
                         devices.Columns.Cast<ColumnHeader>().Sum(c => c.Width));
                     // Windows draws a combo box taller than its default size.
-                    foreach (var name in new[] { "band", "security", "source" })
+                    foreach (var name in new[] { "band", "security", "source", "autoOff" })
                     {
                         var box = Field<ComboBox>(form, name);
                         Assert.True(box.Bottom + box.Margin.Bottom <= box.Parent.Height,
@@ -1121,6 +1791,314 @@ public class LayoutTests
     }
 
     [Fact]
+    public void TrayCopyReadsJustOncePerClickAndNeverShowsOrCachesThePassword()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            var clock = new FakeClock();
+            using (var form = new HotspotForm(os, clock, false))
+            {
+                var clipboard = UseFakeClipboard(form);
+                var tray = Field<NotifyIcon>(form, "tray");
+                var copy = tray.ContextMenuStrip.Items.OfType<ToolStripMenuItem>()
+                    .Single(item => item.Text == "Copy &password");
+                var alerts = new BalloonRecorder(form).Messages;
+                var password = Field<TextBox>(form, "password");
+                bool shown = false;
+                form.VisibleChanged += (s, e) => shown |= form.Visible;
+                const string confirmation = "Password copied. It's cleared from the clipboard in 60 seconds.";
+                copy.PerformClick();
+                Assert.Equal(1, os.AccessPointReads);
+                Assert.Equal(os.Ap.Passphrase, clipboard.Text);
+                ClipboardTests.AssertSecretFormats(clipboard);
+                Assert.Equal(clipboard.Sequence, Field<uint>(form, "copied"));
+                Assert.Equal(confirmation, Assert.Single(alerts));
+                os.Ap.Passphrase = "changed-while-hidden";
+                copy.PerformClick();
+                Assert.Equal(2, os.AccessPointReads);
+                Assert.Equal(os.Ap.Passphrase, clipboard.Text);
+                Assert.Single(alerts); // Cooldown.
+                clock.Ms += 10_000;
+                form.AcceptsNotifications = () => false;
+                copy.PerformClick();
+                Assert.Single(alerts);
+                form.AcceptsNotifications = () => true;
+                copy.PerformClick();
+                Assert.Equal(new[] { confirmation, confirmation }, alerts);
+                Assert.Equal(4, os.AccessPointReads);
+                Assert.Null(Field<AccessPoint>(form, "saved"));
+                Assert.Empty(password.Text);
+                Assert.True(password.UseSystemPasswordChar);
+                Assert.False(shown);
+                Assert.False(form.Visible);
+
+                Pump(Run(form, "ReadNetwork"));
+                password.Text = "unsaved-edit";
+                copy.PerformClick();
+                Assert.Equal(5, os.AccessPointReads);
+                Assert.Equal(os.Ap.Passphrase, clipboard.Text);
+                Assert.False(shown);
+            }
+        });
+    }
+
+    [Fact]
+    public void ATrayCopyThatCannotReadWindowsDoesNotUseOrDiscloseAnOldPassword()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                var clipboard = UseFakeClipboard(form);
+                var alerts = new BalloonRecorder(form).Messages;
+                Pump(Run(form, "ReadNetwork"));
+                os.ReadError = new IOException("Private Windows detail: " + os.Ap.Passphrase);
+                Pump(Run(form, "ReadNetwork"));
+                clipboard.CopyElsewhere("unrelated");
+                Pump(Run(form, "CopyPasswordFromTray"));
+                Assert.Equal("unrelated", clipboard.Text);
+                Assert.Equal(0u, Field<uint>(form, "copied"));
+                Assert.Equal("The password wasn't copied. Try again.", Assert.Single(alerts));
+                Assert.False(form.Visible);
+            }
+        });
+    }
+
+    [Fact]
+    public void JoinAlertsOptInPersistAndCountOnlyUnseenCanonicalMacs()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            var clock = new FakeClock();
+            using (var form = new HotspotForm(os, clock, false))
+            {
+                var option = Field<CheckBox>(form, "notifyJoin");
+                var hotspot = Field<HotspotController>(form, "hotspot");
+                Assert.False(option.Checked);
+                Assert.False(hotspot.WatchClients);
+                Assert.Null(os.ReadSetting("notifyJoin"));
+                option.Checked = true;
+                Assert.True(hotspot.WatchClients);
+                Assert.Equal("yes", os.Settings["notifyJoin"]);
+            }
+            using (var form = new HotspotForm(os, clock, false))
+            {
+                var alerts = new BalloonRecorder(form).Messages;
+                var option = Field<CheckBox>(form, "notifyJoin");
+                var hotspot = Field<HotspotController>(form, "hotspot");
+                var clients = Field<DeviceList>(form, "clients");
+                string[] Names() => clients.Items.Cast<ListViewItem>().Select(item => item.Text)
+                    .OrderBy(name => name).ToArray();
+                Assert.True(option.Checked);
+                Assert.True(hotspot.WatchClients);
+                hotspot.ShowsClients = false;
+                os.ClientList.AddRange(new[] { Device(1), Device(2) });
+                os.ClientList[0].Mac = "aA:bb:cc:dd:ee:01";
+                os.TetherNow.Clients = 2;
+                Pump(hotspot.TurnOn());
+                Pump(hotspot.Poll());
+                Assert.True(hotspot.ClientsComplete);
+                Assert.Equal(2, hotspot.DeviceCount);
+                Assert.Empty(alerts);
+                Assert.Equal(new[] { "Phone 1", "Phone 2" }, Names());
+
+                clock.Ms += 10_000;
+                os.ClientList[0].Mac = "AA-BB-CC-DD-EE-01";
+                os.ClientList.AddRange(new[] { Device(3), Device(4) });
+                os.TetherNow.Clients = 4;
+                Pump(hotspot.Poll());
+                Assert.Equal("2 new devices joined your hotspot.", Assert.Single(alerts));
+                Assert.Equal(new[] { "Phone 1", "Phone 2", "Phone 3 (new)", "Phone 4 (new)" }, Names());
+                Assert.DoesNotContain(os.LogLines, line => line.Contains("Phone") ||
+                    os.ClientList.Any(c => line.Contains(c.Mac) || line.Contains(c.Address)));
+                clock.Ms += 10_000;
+                os.ClientList.RemoveAt(3);
+                os.TetherNow.Clients = 3;
+                Pump(hotspot.Poll());
+                os.ClientList.Add(Device(4));
+                os.TetherNow.Clients = 4;
+                Pump(hotspot.Poll());
+                Assert.Single(alerts);
+                option.Checked = false;
+                Assert.Null(os.ReadSetting("notifyJoin"));
+                Assert.False(hotspot.WatchClients);
+                Assert.DoesNotContain(Names(), name => name.EndsWith(" (new)"));
+            }
+        });
+    }
+
+    [Fact]
+    public void OnlyCompleteListsSeedAlertsAndWakeReseedsWithoutNotifying()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            var clock = new FakeClock();
+            using (var form = new HotspotForm(os, clock, false))
+            {
+                var alerts = new BalloonRecorder(form).Messages;
+                var hotspot = Field<HotspotController>(form, "hotspot");
+                Field<CheckBox>(form, "notifyJoin").Checked = true;
+                os.TetherNow.State = TetherState.On;
+                os.TetherNow.Clients = 2;
+                os.ClientList.Add(Device(1));
+                os.ClientsFail = true;
+                Pump(hotspot.Poll());
+                Assert.False(hotspot.ClientsComplete);
+                Assert.Equal(2, hotspot.DeviceCount);
+                os.ClientsFail = false;
+                Pump(hotspot.Poll());
+                Assert.False(hotspot.ClientsComplete);
+                Assert.False(Field<bool>(form, "seenClientsSeeded"));
+                os.ClientList.Add(Device(2));
+                Pump(hotspot.Poll());
+                Assert.True(hotspot.ClientsComplete);
+                Assert.True(Field<bool>(form, "seenClientsSeeded"));
+                Assert.Empty(alerts);
+                os.ClientsFail = true;
+                Pump(hotspot.Poll());
+                Assert.Equal(2, hotspot.DeviceCount);
+                Assert.False(hotspot.ClientsComplete);
+                Assert.Empty(alerts);
+                os.ClientsFail = false;
+                os.ClientList.Add(Device(3));
+                os.TetherNow.Clients++;
+                Pump(hotspot.Poll());
+                Assert.Equal("A new device joined your hotspot.", Assert.Single(alerts));
+                Call(form, "PowerSuspending");
+                clock.Ms += 15_000;
+                Call(form, "PowerResumed");
+                Assert.False(Field<bool>(form, "seenClientsSeeded"));
+                Assert.Empty(Field<HashSet<string>>(form, "recentClientMacs"));
+                os.ClientList.Add(Device(4));
+                os.TetherNow.Clients++;
+                Pump(hotspot.Poll());
+                Assert.True(hotspot.ClientsComplete);
+                Assert.Single(alerts);
+                Assert.Empty(Field<HashSet<string>>(form, "recentClientMacs"));
+                os.ClientList.Add(Device(5));
+                os.TetherNow.Clients++;
+                Pump(hotspot.Poll());
+                Assert.Equal(2, alerts.Count);
+                os.TetherNow.State = TetherState.Off;
+                Pump(hotspot.Poll());
+                Assert.Equal(HotspotStatus.Off, hotspot.Status);
+                Assert.Empty(Field<HashSet<string>>(form, "seenClientMacs"));
+                Assert.Empty(Field<HashSet<string>>(form, "recentClientMacs"));
+                Assert.False(Field<bool>(form, "seenClientsSeeded"));
+            }
+        });
+    }
+
+    [Fact]
+    public void AnIncompleteWindowsListCannotHideConnectedDevicesFromPasswordConfirmation()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                var hotspot = Field<HotspotController>(form, "hotspot");
+                // WindowsPlatform.Clients returns an empty list when enumeration fails.
+                os.TetherNow.State = TetherState.On;
+                os.TetherNow.Clients = 2;
+                Pump(hotspot.Poll());
+                Assert.False(hotspot.ClientsComplete);
+                Pump(Run(form, "ReadNetwork"));
+                Field<TextBox>(form, "password").Text = "changed-password";
+                int prompts = 0;
+                hotspot.Ask = _ => { prompts++; return Task.FromResult(false); };
+                Pump(Run(form, "SaveSettings"));
+                Assert.Equal(1, prompts);
+                Assert.Equal(2, hotspot.DeviceCount);
+                Assert.Empty(os.Calls);
+            }
+        });
+    }
+
+    [Fact]
+    public void FailedStartClearsJoinHistoryAndTheExposureTimer()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                var hotspot = Field<HotspotController>(form, "hotspot");
+                Field<CheckBox>(form, "notifyJoin").Checked = true;
+                hotspot.SetAutoOffMinutes(30);
+                Pump(hotspot.TurnOn());
+                Pump(hotspot.Poll());
+                os.ClientList.Add(Device(1));
+                os.TetherNow.Clients = 1;
+                Pump(hotspot.Poll());
+                Assert.Single(Field<HashSet<string>>(form, "recentClientMacs"));
+                Assert.NotNull(hotspot.AutoOffAt);
+                os.TetherNow.State = TetherState.Off;
+                os.StartStatus = "RadioRestriction";
+                Pump(hotspot.Poll());
+                Assert.Equal(HotspotStatus.Error, hotspot.Status);
+                Assert.False(hotspot.Wanted);
+                Assert.Null(hotspot.AutoOffAt);
+                Assert.Empty(Field<HashSet<string>>(form, "seenClientMacs"));
+                Assert.Empty(Field<HashSet<string>>(form, "recentClientMacs"));
+                Assert.False(Field<bool>(form, "seenClientsSeeded"));
+            }
+        });
+    }
+
+    [Fact]
+    public void RestartNeverSeedsJoinAlertsFromThePreviousSessionsClients()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                var alerts = new BalloonRecorder(form).Messages;
+                var hotspot = Field<HotspotController>(form, "hotspot");
+                Field<CheckBox>(form, "notifyJoin").Checked = true;
+                os.TetherNow.Clients = 1;
+                os.ClientList.Add(Device(1));
+                Pump(hotspot.TurnOn());
+                Pump(hotspot.Poll());
+                Pump(hotspot.TurnOff());
+                os.ClientList = new List<ClientInfo> { Device(2) };
+                Pump(hotspot.TurnOn());
+                Pump(hotspot.Poll());
+                Assert.Empty(alerts);
+                Assert.Empty(Field<HashSet<string>>(form, "recentClientMacs"));
+            }
+        });
+    }
+
+    [Fact]
+    public void HiddenNetworkChangesNeverPutConnectionNamesInBalloons()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            const string network = "PrivateWiFi";
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                var alerts = new BalloonRecorder(form).Messages;
+                var hotspot = Field<HotspotController>(form, "hotspot");
+                Pump(hotspot.TurnOn());
+                os.SourceList[0].Internet = false;
+                os.InternetId = "{wifi}";
+                os.SourceList.Add(new SourceInfo { Id = os.InternetId, Name = network,
+                    IanaType = 71, Hardware = true, Internet = true, Cost = "Unrestricted" });
+                Pump(hotspot.Poll());
+                Assert.Contains("start {wifi}", os.Calls);
+                Assert.DoesNotContain(alerts, text => text.Contains(network));
+            }
+        });
+    }
+
+    [Fact]
     public void TheTrayMenuHasOneAccessKeyPerItemAndShowsTheQrCodeOnceRead()
     {
         OnUiThread(() =>
@@ -1132,7 +2110,7 @@ public class LayoutTests
                 form.Opacity = 0;
                 var items = Field<NotifyIcon>(form, "tray").ContextMenuStrip.Items
                     .OfType<ToolStripMenuItem>().ToArray();
-                Assert.Equal(new[] { "&Show", "&Turn on", "Show &QR code",
+                Assert.Equal(new[] { "&Show", "&Turn on", "Show &QR code", "Copy &password",
                     "Start at sign-&in", "&Diagnose...", "E&xit" },
                     items.Select(i => i.Text));
                 Assert.Equal(items.Length, items.Select(i =>

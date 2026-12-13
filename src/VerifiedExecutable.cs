@@ -12,6 +12,10 @@ internal sealed class VerifiedExecutable
 
     internal VerifiedExecutable(string path)
     {
+        if (!LocalPath.IsLocalRoot(path))
+        {
+            throw new IOException("The application path must be on a local drive.");
+        }
         FileName = Path.GetFullPath(path);
         using (var file = Open())
         using (var sha = new SHA256Cng())
@@ -22,11 +26,23 @@ internal sealed class VerifiedExecutable
 
     FileStream Open()
     {
-        if ((File.GetAttributes(FileName) & FileAttributes.ReparsePoint) != 0)
+        if (!LocalPath.IsLocalRoot(FileName))
         {
-            throw new IOException("The application path is redirected.");
+            throw new IOException("The application path must be on a local drive.");
         }
-        return new FileStream(FileName, FileMode.Open, FileAccess.Read, FileShare.Read);
+        LocalPath.EnsureNoReparseAncestors(FileName);
+        var file = new FileStream(FileName, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            // A drive letter can map to a network share. Check the handle we will hash.
+            LocalPath.GetLocalFinalPath(file.SafeFileHandle);
+            return file;
+        }
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
     }
 
     internal FileStream OpenVerified()

@@ -9,8 +9,10 @@
     <RootNamespace>OneClickHotspot</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>OneClickHotspot.ico</ApplicationIcon>
-    <Version>1.3.4</Version>
+    <Version>1.3.6</Version>
     <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode Condition="'$(GITHUB_ACTIONS)' == 'true'">true</RestoreLockedMode>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <Product>One Click Hotspot</Product>
     <PlatformTarget>AnyCPU</PlatformTarget>

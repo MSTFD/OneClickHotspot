@@ -40,6 +40,7 @@ internal enum DnsProbeResult { Blocked = 0, Answered = 1, UpstreamError = 2 }
 // copies one EXE; Windows loads the matching library from a verified local cache.
 static class NativeCore
 {
+    static string loadedNativeRoot, loadedDigest;
     static readonly IntPtr module = Load();
     static readonly ValidateFn validate = Function<ValidateFn>("oh_validate");
     static readonly PayloadFn payload = Function<PayloadFn>("oh_wifi_payload");
@@ -124,6 +125,8 @@ static class NativeCore
         }
     }
 
+    static bool IsHexDigest(string value) => value != null && value.Length == 64 && value.All(Uri.IsHexDigit);
+
     internal static bool TryParseManifest(string text, string architecture, out string digest, out int length)
     {
         digest = null;
@@ -150,7 +153,7 @@ static class NativeCore
                     return false;
                 }
                 hash = line.Substring(prefix.Length, 64);
-                if (!hash.All(Uri.IsHexDigit)) { return false; }
+                if (!IsHexDigest(hash)) { return false; }
             }
         }
         if (hash == null) { return false; }
@@ -241,7 +244,72 @@ static class NativeCore
             Directory.CreateDirectory(folder);
             CheckCacheEntry(folder);
         }
-        return WithVerifiedCore(folder, architecture, digest, expectedLength, LoadVerifiedCore);
+        var loaded = WithVerifiedCore(folder, architecture, digest, expectedLength, LoadVerifiedCore);
+        loadedNativeRoot = Path.Combine(root, "OneClickHotspot", "native");
+        loadedDigest = digest;
+        return loaded;
+    }
+
+    internal static void PruneUnusedCaches()
+    {
+        if (module == IntPtr.Zero) { return; }
+        PruneOldCaches(loadedNativeRoot, loadedDigest, TimeSpan.FromMinutes(10));
+    }
+
+    internal static void PruneOldCaches(string nativeRoot, string currentDigest) =>
+        PruneOldCaches(nativeRoot, currentDigest, TimeSpan.Zero, null);
+
+    internal static void PruneOldCaches(string nativeRoot, string currentDigest, TimeSpan minAge,
+        DateTime? utcNow = null)
+    {
+        string[] folders;
+        try
+        {
+            if (string.IsNullOrEmpty(nativeRoot) || !LocalRoot(nativeRoot) || !Directory.Exists(nativeRoot) ||
+                (File.GetAttributes(nativeRoot) & FileAttributes.ReparsePoint) != 0)
+            {
+                return;
+            }
+            folders = Directory.GetDirectories(nativeRoot);
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { return; }
+
+        DateTime cutoff = minAge > TimeSpan.Zero ? (utcNow ?? DateTime.UtcNow) - minAge : DateTime.MaxValue;
+        foreach (string sub in folders)
+        {
+            try
+            {
+                string name = Path.GetFileName(sub);
+                if (string.Equals(name, currentDigest, StringComparison.OrdinalIgnoreCase) || !IsHexDigest(name) ||
+                    (File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0 ||
+                    Directory.GetDirectories(sub).Length != 0)
+                {
+                    continue;
+                }
+                string[] files = Directory.GetFiles(sub);
+                if (minAge > TimeSpan.Zero && (Directory.GetLastWriteTimeUtc(sub) > cutoff ||
+                    files.Any(file => File.GetLastWriteTimeUtc(file) > cutoff)))
+                {
+                    continue;
+                }
+                foreach (string file in files)
+                {
+                    string fileName = Path.GetFileName(file);
+                    if ((fileName.Equals("hotspot_core.dll", StringComparison.OrdinalIgnoreCase) ||
+                         fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) &&
+                        (File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0)
+                    {
+                        File.Delete(file);
+                    }
+                }
+                if (!Directory.EnumerateFileSystemEntries(sub).Any())
+                {
+                    Directory.Delete(sub, recursive: false);
+                }
+            }
+            // An older instance may still be using this cache. Retry on a later launch.
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
+        }
     }
 
     internal static T WithVerifiedCore<T>(string folder, string architecture, string digest,

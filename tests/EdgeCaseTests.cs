@@ -6,9 +6,13 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
+using System.Runtime.Serialization.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Xml;
+using System.Xml.Linq;
 using Microsoft.Win32;
 using Xunit;
 
@@ -166,10 +170,13 @@ public class EdgeCaseTests : IDisposable
         Assert.Equal(-1, Admin.Execute(os, new[] { "service:icssvc", "" }));
         Assert.Equal(-1, Admin.Execute(os, new[] { "  ", "service:icssvc" }));
         Assert.Equal(-1, Admin.Execute(os, Enumerable.Repeat("service:icssvc", 31).ToList()));
+        Assert.Equal(-1, Admin.Execute(os, Enumerable.Repeat("service:icssvc", 2).ToList()));
+        Assert.Equal(-1, Admin.Execute(os, Enumerable.Repeat("service:Spooler", 30).ToList()));
+        Assert.Equal(-1, Admin.Execute(os, new[] { "service:icssvc", "service:Spooler" }));
+        Assert.Equal(-1, Admin.Execute(os, new[] { "service:Spooler", "device-restart" }));
         Assert.Empty(os.Calls);
-        // Thirty is the most, each reported in its own bit.
-        Assert.Equal((1 << 30) - 1,
-            Admin.Execute(os, Enumerable.Repeat("service:Spooler", 30).ToList()));
+        Assert.Equal(0, Admin.Execute(os, new[] { "service:icssvc", "device-restart" }));
+        Assert.Equal(new[] { "start-service icssvc", "restart-device" }, os.Calls);
     }
 
     // The helper finds the adapter itself. One Windows reports without a usable id is
@@ -996,7 +1003,8 @@ public class BackendTests
         foreach (var ops in new[]
         {
             null, new string[0], new[] { "device-restart PCI\\VEN_10EC" },
-            new[] { "service:Spooler" }, new[] { "service:icssvc", "x y" }, new[] { (string)null }
+            new[] { "service:Spooler" }, new[] { "service:icssvc", "x y" }, new[] { (string)null },
+            new[] { "device-restart", "device-restart" }, Enumerable.Repeat("service:icssvc", 31).ToArray()
         })
         {
             Assert.Throws<ArgumentException>(() => WindowsPlatform.AdminArguments(ops));
@@ -1037,9 +1045,15 @@ public class BackendTests
         os.DeviceNeedsReboot = true;
         os.Adapter.Problem = 22;
         Assert.Equal(Admin.RebootFlag, Admin.Execute(os, new[] { "device-enable" }));
-        Assert.Contains("Windows needs a restart to finish an adapter change.", os.LogLines);
+        Assert.Empty(os.LogLines);
+        os.VirtualAdapterFails = true;
         Assert.Equal(Admin.RebootFlag | 0b10, Admin.Execute(os, new[] { "device-restart",
-            "service:Spooler" }));
+            "virtual-device-enable" }));
+        Assert.Equal(new[] { "enable-device", "restart-device" }, os.Calls);
+        os.Calls.Clear();
+        Assert.Equal(-1, Admin.Execute(os, new[] { "device-restart", "service:Spooler" }));
+        Assert.Empty(os.Calls);
+        Assert.Empty(os.LogLines);
         os.ExecuteAdmin = true;
         Assert.Equal("Done. Windows needs a PC restart to finish changing the adapter.",
             await Admin.Run(os, new[] { "device-enable" }));
@@ -1526,15 +1540,27 @@ public class BackendTests
     }
 
     [Theory]
-    [InlineData(true, @"C:\Program Files", @"C:\Program Files\OneClickHotspot")]
-    [InlineData(false, @"C:\Program Files", @"C:\Users\me\AppData\Local\OneClickHotspot")]
-    [InlineData(true, @"\\server\share", @"C:\Users\me\AppData\Local\OneClickHotspot")]
-    [InlineData(true, "", @"C:\Users\me\AppData\Local\OneClickHotspot")]
+    [InlineData(true, @"C:\Program Files", @"C:\Local", @"C:\Program Files\OneClickHotspot")]
+    [InlineData(false, @"C:\Program Files", @"C:\Local", @"C:\Local\OneClickHotspot")]
+    [InlineData(true, @"\\server\share", @"C:\Local", null)]
+    [InlineData(true, "", @"C:\Local", null)]
+    [InlineData(false, @"C:\Program Files", @"\\server\share", null)]
+    [InlineData(false, @"C:\Program Files", "", null)]
     public void AnElevatedCopyLogsWhereOnlyAdministratorsCanWrite(bool admin,
-        string programFiles, string folder)
+        string programFiles, string localAppData, string folder)
     {
-        Assert.Equal(folder, WindowsPlatform.LogFolder(admin, programFiles,
-            @"C:\Users\me\AppData\Local"));
+        Assert.Equal(folder, WindowsPlatform.LogFolder(admin, programFiles, localAppData));
+    }
+
+    [Fact]
+    public void OnlyTheExactAutoOffEventIsIncludedInSupportExports()
+    {
+        const string stamp = "2026-12-12 20:30:45  ";
+        const string entry = stamp + "Auto-off: turned the hotspot off.";
+        var log = string.Join("\r\n", stamp + "Old-network old-password", entry,
+            entry + " MyHotspot", "invalid timestamp  Auto-off: turned the hotspot off.");
+        Assert.Equal(entry + Environment.NewLine,
+            (string)Members.CallStatic(typeof(Support), "ExportEvents", log, Array.Empty<Check>()));
     }
 
     [Fact]
@@ -1827,6 +1853,7 @@ sealed class FakeClipboard : IClipboard
     public uint Sequence { get; private set; } = 5;
     public IntPtr Owner { get; private set; }
     public Action OnClose;
+    public Action<byte[]> OnSetText;
     IntPtr opener;
     public string Text;
     public readonly Dictionary<string, byte[]> Formats = new Dictionary<string, byte[]>();
@@ -1873,6 +1900,7 @@ sealed class FakeClipboard : IClipboard
         Assert.True(open);
         if (format == 13)
         {
+            OnSetText?.Invoke(data);
             Assert.Equal(0, data.Length % 2);
             string decoded = System.Text.Encoding.Unicode.GetString(data);
             Assert.EndsWith("\0", decoded, StringComparison.Ordinal);
@@ -1902,12 +1930,29 @@ public class ClipboardTests
     readonly FakeClipboard windows = new FakeClipboard();
     PrivateClipboard Clipboard => new PrivateClipboard(windows);
 
-    [Fact]
-    public void ASecretIsKeptOutOfHistoryTheCloudAndMonitors()
+    [Theory]
+    [InlineData("pa ss")]
+    [InlineData("p\u00e4ss \u6771\U0001f511")]
+    public void ASecretIsKeptOutOfHistoryTheCloudAndMonitors(string secret)
     {
-        uint sequence = Clipboard.Copy(IntPtr.Zero, "pa ss", secret: true);
+        byte[] buffer = null;
+        windows.OnSetText = bytes =>
+        {
+            // At the instant CF_UNICODETEXT is published, all exclusions must be present.
+            AssertSecretFormats(windows);
+            Assert.Equal(System.Text.Encoding.Unicode.GetBytes(secret + "\0"), bytes);
+            buffer = bytes;
+        };
+        uint sequence = Clipboard.Copy(IntPtr.Zero, secret, secret: true);
         Assert.Equal(windows.Sequence, sequence);
-        Assert.Equal("pa ss", windows.Text);
+        Assert.Equal(secret, windows.Text);
+        Assert.NotNull(buffer);
+        Assert.Equal(new byte[buffer.Length], buffer);
+        AssertSecretFormats(windows);
+    }
+
+    internal static void AssertSecretFormats(FakeClipboard windows)
+    {
         Assert.Equal(new[]
         {
             "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard",
@@ -1917,12 +1962,17 @@ public class ClipboardTests
         Assert.All(windows.Formats.Values, value => Assert.Equal(new byte[4], value));
     }
 
-    [Fact]
-    public void ASecretThatCantBeExcludedIsntCopied()
+    [Theory]
+    [InlineData("CanUploadToCloudClipboard")]
+    [InlineData("CanIncludeInClipboardHistory")]
+    [InlineData("ExcludeClipboardContentFromMonitorProcessing")]
+    public void ASecretThatCantBeExcludedIsntCopied(string format)
     {
-        windows.Refuses = "CanUploadToCloudClipboard";
+        windows.Refuses = format;
+        windows.OnSetText = _ => throw new InvalidOperationException("Published before exclusion");
         Assert.Equal(0u, Clipboard.Copy(IntPtr.Zero, "password", secret: true));
         Assert.Null(windows.Text);
+        Assert.Empty(windows.Formats);
     }
 
     [Fact]
@@ -1967,18 +2017,13 @@ public class ClipboardTests
     [Fact]
     public void ReleaseVersionMetadataStaysInSync()
     {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "build.ps1")))
-        {
-            dir = dir.Parent;
-        }
-        Assert.NotNull(dir);
-        string root = dir.FullName;
+        string root = ReleaseMetadataTests.RepositoryRoot();
 
         string csproj = File.ReadAllText(Path.Combine(root, "src", "OneClickHotspot.csproj"));
         var csprojMatch = System.Text.RegularExpressions.Regex.Match(csproj, @"<Version>(\d+\.\d+\.\d+)</Version>");
         Assert.True(csprojMatch.Success);
         string expected = csprojMatch.Groups[1].Value;
+        Assert.Equal(expected + ".0", typeof(HotspotForm).Assembly.GetName().Version.ToString());
 
         string manifest = File.ReadAllText(Path.Combine(root, "src", "app.manifest"));
         var manifestMatch = System.Text.RegularExpressions.Regex.Match(manifest, @"version=""(\d+\.\d+\.\d+)\.0""");
@@ -1997,5 +2042,75 @@ public class ClipboardTests
 
         string noticesFirstLine = File.ReadLines(Path.Combine(root, "docs", "THIRD-PARTY-NOTICES.txt")).First();
         Assert.StartsWith("One Click Hotspot " + expected + " ", noticesFirstLine, StringComparison.Ordinal);
+    }
+}
+
+public class ReleaseMetadataTests
+{
+    internal static string RepositoryRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "build.ps1")))
+        {
+            dir = dir.Parent;
+        }
+        Assert.NotNull(dir);
+        return dir.FullName;
+    }
+
+    [Fact]
+    public void ReleasePinsArtifactDownloadsAndLocksBuildInputs()
+    {
+        string root = RepositoryRoot();
+        string workflow = File.ReadAllText(Path.Combine(root, ".github", "workflows", "release.yml"));
+        const string pin = "9000827ccba6bdab643e8b6fd33ac0654aef8333";
+        var downloads = Regex.Matches(workflow,
+            @"(?m)^[ \t]*(?:-[ \t]+)?uses:[ \t]+actions/download-artifact@([^\s#]+)");
+        Assert.Equal(new[] { pin, pin }, downloads.Cast<Match>().Select(m => m.Groups[1].Value));
+        Assert.DoesNotContain("634f93cb2916e3fdff6788551b99b062d0335ce0", workflow);
+        Assert.Matches(@"(?m)^[ \t]*- name: Verify deterministic build[ \t]*\r?$", workflow);
+
+        string global = Path.Combine(root, "global.json");
+        Assert.True(File.Exists(global), global);
+        using (var reader = JsonReaderWriterFactory.CreateJsonReader(File.ReadAllBytes(global),
+            XmlDictionaryReaderQuotas.Max))
+        {
+            var sdk = XDocument.Load(reader).Root.Element("sdk");
+            Assert.NotNull(sdk);
+            Assert.True(Version.TryParse((string)sdk.Element("version"), out _));
+        }
+        foreach (string project in new[] { "src", "tests" })
+        {
+            string path = Path.Combine(root, project, "packages.lock.json");
+            Assert.True(File.Exists(path), path);
+        }
+    }
+
+    static string[] WorkflowLines() => File.ReadAllLines(
+        Path.Combine(RepositoryRoot(), ".github", "workflows", "release.yml"));
+
+    [Fact]
+    public void ReleaseRunsTheNativeBuildOnlyUnderWindowsPowerShell()
+    {
+        var calls = WorkflowLines()
+            .Where(line => Regex.IsMatch(line, @"native[\\/]build\.ps1"))
+            .ToArray();
+        Assert.Equal(2, calls.Length);
+        Assert.All(calls, line => Assert.Matches(@"^[ \t]*(run:[ \t]+)?powershell -NoProfile " +
+            @"-ExecutionPolicy Bypass -File \./native/build\.ps1( |$)", line));
+    }
+
+    // A child process that fails doesn't stop a pwsh step; only its exit code says so.
+    [Fact]
+    public void ReleaseStopsWhenTheNativeBuildFails()
+    {
+        var lines = WorkflowLines();
+        for (int i = 0; i < lines.Length; i++)
+        {
+            if (Regex.IsMatch(lines[i], @"-File \./native/build\.ps1"))
+            {
+                Assert.Matches(@"\$LASTEXITCODE -ne 0.*\bthrow\b", lines[i + 1]);
+            }
+        }
     }
 }

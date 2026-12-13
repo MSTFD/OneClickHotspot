@@ -1,6 +1,6 @@
 [package]
 name = "hotspot-core"
-version = "1.3.4"
+version = "1.3.6"
 edition = "2024"
 publish = false
 
@@ -17,14 +17,13 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinSock",
-    "Win32_Security",
     "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_Time",
 ] }
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"

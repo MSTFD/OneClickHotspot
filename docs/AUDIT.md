@@ -1,5 +1,78 @@
 # Freeware implementation notes
 
+## Version 1.3.6 review
+
+- **Fail-closed logging (`WindowsPlatform.LogFolder`, `Support.Append`, `Support.ReadLog`,
+  `DiagnoseForm.ViewLog`):** the log folder is `null` unless its root is a local drive
+  (`LocalPath.IsLocalRoot`), and an elevated copy never falls back to `%LOCALAPPDATA%`.
+  Logging no longer touches `NativeCore`, so it can't load the native library.
+- **Elevated helper (`Admin.ValidBatch`, `Admin.Execute`, `WindowsPlatform.AdminArguments`):** a
+  command line is checked whole before anything runs: 1 to 30 allowlisted verbs, no repeats.
+  Otherwise `Execute` returns -1 with no Windows call. The helper writes no log.
+- **Clipboard (`PrivateClipboard.Copy`, `WindowsClipboard.Set`, `SecretTextBox`):** the password
+  is encoded once into a buffer that's wiped afterwards. Global memory that wasn't handed to the
+  clipboard is zeroed before it's freed. The password box sends its own copy through the private
+  clipboard and ignores cut. Sleep and a saved new password clear a copied password, and sleep
+  also hides the password and QR code.
+- **Stale settings (`HotspotForm.ReadNetwork`):** a failed read hides the secrets and, unless the
+  user is editing, drops the saved network so QR and Copy stay off until a fresh read succeeds.
+- **Device names (`WindowsPlatform.Clients`):** names from the hotspot and `hosts.ics` pass
+  through `ClientSanitizer.SanitizeDisplayName`.
+- **Command line and IPC (`HotspotForm.Main`, `HotspotForm.RunCommand`,
+  `HotspotController.RunHeadlessCommand`):** `CliCommand.Parse` decides the path. `--status` reads
+  only the tether state, with no mutex, native library or window. `--on`, `--off` and `--toggle`
+  go to the running copy over `LocalCommandPipe`, or run once without a window, with no questions
+  and no internet wait. Only a start loads the native library. The single-instance mutex
+  (`UserMutex`) is owned by the current user, and a second launch no longer calls
+  `AllowSetForegroundWindow(-1)`. Only an unelevated tray instance listens on the pipe, and a
+  failed listener doesn't stop startup.
+- **Password rotation (`HotspotForm.GeneratePassword`):** **Generate** fills in a
+  `PasswordGenerator` password without saving it, showing it, or changing the band or security.
+  Saving a changed password while devices are connected asks first.
+- **Auto-off (`HotspotController.AutoOffMinutes`, `SetAutoOffMinutes`, `AdvanceAutoOff`):** the
+  `autoOff` setting is allowlisted to 30, 60, 120 or 240 minutes. The countdown takes the larger
+  forward step of the monotonic and wall clocks, so neither sleep nor a clock set back extends
+  it. It survives restarts to switch connections, save settings or repair, and is cleared by
+  Turn off, by a terminal failure and by an external stop. A wake after the time ran out cancels
+  recovery, and the next poll stops a radio that's still on. Polls are fast in the last 20 s.
+- **Tray and notifications (`TrayTooltip.Format`, `HotspotForm.ShowBalloon`,
+  `NotificationGate.BalloonLimiter`):** the tray tip holds no network name or password. All
+  balloons go through one gate that respects Windows' notification state, with a 10 s cooldown
+  for anything but errors. **Copy password** in the tray copies the saved password, or one read
+  for that copy only, without showing the window.
+- **New-device alert (`HotspotController.WatchClients`, `ClientsComplete`,
+  `HotspotForm.WatchJoins`):** opt-in. It compares MAC addresses held in memory for the session,
+  but only after a complete device list. The first list after enabling, after turning on or after
+  a wake is the silent baseline, and several joins make one alert with a count only.
+- **Window size:** the client area is 808 x 824 at 96 DPI (with compact card padding and
+  the self-explanatory auto-off label without a separate helper note, leaving comfortable headroom
+  above 812 px content height at 100% and 125% text scales). `MinimumSize` stays 460 x 380.
+
+## Version 1.3.5 review
+
+- **Per-Monitor DPI v2 (`src/app.manifest`, `src/Layout.cs`, `src/Hotspot.cs`):** Upgraded the
+  manifest to `true/pm` and `PerMonitorV2, PerMonitor, System`, and added `DpiForm`, `FontSet`,
+  and `HeadingLabel` so `HotspotForm`, `DiagnoseForm`, and `RepairDialog` rescale cleanly on
+  secondary-monitor launch and `WM_DPICHANGED` moves without requiring an external `.exe.config`
+  file. `DpiForm.ApplyDpi` remaps all descendant fonts before disposing prior non-shared font
+  sets, resets `MinimumSize` and `content.MinimumSize` before scaling down, re-renders visible QR
+  codes at the target DPI, and rescales tray icon bitmaps and `RepairButton` UAC shield margins.
+- **Epoch- & TTL-cached adapter metadata (`AdapterMetadataCache` in `src/Hotspot.cs`):**
+  `WindowsPlatform.Sources(bool diagnostic)` and `InternetSource()` reuse cached
+  `NativeCore.AdapterKinds()` and NIC descriptions within the same `NetworkStatusChanged` epoch and
+  a 60 s TTL while always bypassing the cache when `diagnostic == true` (`Diagnose`) and rejecting
+  both cross-epoch and same-epoch stale overwrites via monotonic version guards.
+- **Compact native core & safe cache pruning (`native/`, `src/NativeCore.cs`):** Switched Rust
+  release builds to `opt-level = "z"` and `lto = "fat"` (preserving unwinding and static CRT),
+  replaced the last runtime `format!` allocations in `native/src/windows.rs` with fixed ASCII
+  buffers (`guid_text`, `format_driver_date`), and added `NativeCore.PruneOldCaches` (invoked
+  only on the single-instance GUI startup path via `PruneUnusedCaches()` with a 10-minute age
+  grace window, strict 64-hex naming checks, reparse-point skips, and locked-file tolerance).
+- **CI & supply-chain hardening:** Upgraded `actions/download-artifact` to `v8.0.2` (Node 24
+  clean), added `global.json`, enabled NuGet `packages.lock.json` locked restores in CI, and added
+  a two-build byte determinism check in `.github/workflows/release.yml` using Windows PowerShell
+  for consistent `native/build.ps1` gzip packaging.
+
 ## Version 1.3.4 review
 
 - Native core bumped to **ABI 4**: `oh_adapter_kinds` classifies adapters into Physical, Tethered,

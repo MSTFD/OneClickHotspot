@@ -25,14 +25,16 @@ using Windows.Networking.Connectivity;
 using Windows.Networking.NetworkOperators;
 using NetworkInformation = Windows.Networking.Connectivity.NetworkInformation;
 
-sealed class HotspotForm : Form
+sealed class HotspotForm : DpiForm
 {
-    readonly Label status = new Label(), message = new Label();
+    readonly Label status = new Label(), message = new Label(), posture = new Label();
     readonly Label count = UiLayout.Heading("Connected devices", Artwork.Devices);
     readonly Label startupNote = new Label(), keepNote = new Label(), scan = new Label();
+    readonly Label notifyJoinNote = new Label();
     readonly Button toggle = new ActionButton(Artwork.Power, true);
     readonly Button save = new ActionButton(Artwork.Save), diagnose = new ActionButton(Artwork.Diagnose);
     readonly Button reveal = new ActionButton(), copyPassword = new ActionButton();
+    readonly Button generate = new ActionButton();
     readonly Label validationNote = new Label(), removeNote = new Label();
     readonly Timer clipboardTimer = new Timer { Interval = ClipboardMs };
     PrivateClipboard clipboard = new PrivateClipboard(new WindowsClipboard());
@@ -46,9 +48,22 @@ sealed class HotspotForm : Form
     bool keepHadFocus;
     // The fields are being filled from Windows, so they aren't checked yet.
     bool filling;
-    readonly TextBox ssid = new TextBox(), password = new TextBox();
+    readonly TextBox ssid = new TextBox();
+    readonly SecretTextBox password = new SecretTextBox();
     readonly ComboBox band = new ChoiceBox(), security = new ChoiceBox(), source = new ChoiceBox();
-    readonly CheckBox keep = new CheckBox(), startup = new CheckBox();
+    readonly ChoiceBox autoOff = new ChoiceBox();
+    readonly CheckBox keep = new CheckBox(), startup = new CheckBox(), notifyJoin = new CheckBox();
+    // This session's devices, by MAC address, while the hotspot is on: every one seen and
+    // those that joined since the alert started watching. Never logged or shown in alerts.
+    readonly HashSet<string> seenClientMacs = new HashSet<string>(StringComparer.Ordinal);
+    readonly HashSet<string> recentClientMacs = new HashSet<string>(StringComparer.Ordinal);
+    bool seenClientsSeeded;
+    // Notifications only while Windows would show them, and not more than one each 10 s.
+    readonly NotificationGate.BalloonLimiter balloons;
+    // Tests replace whether Windows accepts notifications now.
+    internal Func<bool> AcceptsNotifications;
+    // Commands from another copy, as from the command line; null when not listening.
+    LocalCommandPipe commandPipe;
     readonly PictureBox qr = new PictureBox();
     readonly Button qrToggle = new ActionButton();
     readonly Timer secretTimer = new Timer { Interval = 30000 };
@@ -57,7 +72,7 @@ sealed class HotspotForm : Form
     readonly ToolStripMenuItem trayToggle = new ToolStripMenuItem();
     readonly ToolStripMenuItem trayStartup = new ToolStripMenuItem("Start at sign-&in");
     readonly Timer timer = new Timer { Interval = 3000 };
-    readonly Icon grey = DrawIcon(HotspotStatus.Off);
+    Icon grey = DrawIcon(HotspotStatus.Off, UiLayout.SmallIconSize(UiLayout.SystemDpi));
     Icon green, red;
     readonly IWindows os;
     readonly TableLayoutPanel content = UiLayout.Column();
@@ -97,7 +112,7 @@ sealed class HotspotForm : Form
     Verdict shown = Verdict.Skipped;
     // The latest reads of the saved network, the connections and power saving; older
     // ones lose.
-    int networkReads, sourceReads, keepReads;
+    int networkReads, sourceReads, keepReads, trayCopyGeneration;
     // The poll and reads shown when the window comes into sight, which later asks join.
     Task visibleRefresh;
     // Suspend, resume and power setting registrations for this window's handle.
@@ -110,25 +125,29 @@ sealed class HotspotForm : Form
     {
         SuspendLayout();
         os = platform ?? new WindowsPlatform();
-        hotspot = new HotspotController(os, clock ?? new SystemClock());
+        clock = clock ?? new SystemClock();
+        hotspot = new HotspotController(os, clock);
+        balloons = new NotificationGate.BalloonLimiter(clock,
+            () => (AcceptsNotifications ?? NotificationGate.AcceptsNotifications)());
         Text = "One Click Hotspot";
         Font = UiLayout.Body;
         // Laid out at 96 DPI, then scaled to the display's.
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(808, 760);
+        ClientSize = new Size(808, 824);
         MinimumSize = new Size(460, 380);
+        LogicalMinimumSize = MinimumSize;
         AutoScroll = true;
         DoubleBuffered = true;
         StartPosition = FormStartPosition.CenterScreen;
-        content.Padding = new Padding(18, 16, 18, 16);
+        content.Padding = new Padding(18, 10, 18, 10);
         content.RowCount = 4;
         Controls.Add(content);
 
         header.ColumnCount = 2;
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        header.Padding = new Padding(16, 12, 16, 12);
-        header.Margin = new Padding(0, 0, 0, 12);
+        header.Padding = new Padding(16, 10, 16, 10);
+        header.Margin = new Padding(0, 0, 0, 8);
         heading.ColumnCount = 2;
         heading.ColumnStyles[0].SizeType = SizeType.AutoSize;
         heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -145,10 +164,16 @@ sealed class HotspotForm : Form
         // Messages may name a page such as Network & internet.
         message.UseMnemonic = false;
         message.LiveSetting = AutomationLiveSetting.Polite;
+        // The saved security and band, and when auto-off is due: no network name.
+        UiLayout.Text(posture, "");
+        posture.Font = UiLayout.Caption;
+        posture.UseMnemonic = false;
+        posture.Visible = false;
         heading.Controls.Add(beacon, 0, 0);
-        heading.SetRowSpan(beacon, 2);
+        heading.SetRowSpan(beacon, 3);
         heading.Controls.Add(status, 1, 0);
         heading.Controls.Add(message, 1, 1);
+        heading.Controls.Add(posture, 1, 2);
         UiLayout.Button(toggle, "&Turn on", 140);
         UiLayout.Button(diagnose, "&Diagnose...", 128);
         toggle.Font = UiLayout.Strong;
@@ -171,9 +196,18 @@ sealed class HotspotForm : Form
         header.Controls.Add(actions, 1, 0);
         content.Controls.Add(header, 0, 0);
 
-        fields.Padding = new Padding(16, 12, 16, 14);
+        fields.Padding = new Padding(16, 10, 16, 12);
         fields.Controls.Add(UiLayout.Heading("Network settings", Artwork.Settings));
-        foreach (var box in new[] { band, security, source })
+        Fill(autoOff, new List<Choice>
+        {
+            new Choice { Id = "", Text = "Never" },
+            new Choice { Id = "30", Text = "30 minutes" },
+            new Choice { Id = "60", Text = "1 hour" },
+            new Choice { Id = "120", Text = "2 hours" },
+            new Choice { Id = "240", Text = "4 hours" }
+        }, hotspot.AutoOffMinutes > 0 ?
+            hotspot.AutoOffMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture) : "");
+        foreach (var box in new ComboBox[] { band, security, source, autoOff })
         {
             box.FormattingEnabled = true;
             box.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -194,8 +228,18 @@ sealed class HotspotForm : Form
         passwordField.ColumnCount = 3;
         passwordField.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         passwordField.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        passwordField.SetColumnSpan(passwordField.Controls[0], 3);
+        passwordField.SetColumnSpan(passwordField.Controls[0], 2);
+        passwordField.SetCellPosition(passwordField.Controls[1],
+            new TableLayoutPanelCellPosition(0, 1));
+        UiLayout.Button(generate, "&Generate", 88);
+        generate.MinimumSize = new Size(88, 24);
+        generate.Margin = new Padding(6, 0, 0, 4);
+        generate.Anchor = AnchorStyles.Right | AnchorStyles.Bottom;
+        generate.AccessibleName = "Generate a new password";
+        generate.Click += (s, e) => GeneratePassword();
+        passwordField.Controls.Add(generate, 2, 0);
         password.UseSystemPasswordChar = true;
+        password.OnCopy = CopyPassword;
         UiLayout.Button(reveal, "Show", 72);
         reveal.AccessibleName = "Show password";
         reveal.Margin = new Padding(8, 0, 0, 6);
@@ -248,7 +292,7 @@ sealed class HotspotForm : Form
         save.Margin = new Padding(0, 4, 0, 0);
         fields.Controls.Add(save);
 
-        join.Padding = new Padding(16, 12, 16, 14);
+        join.Padding = new Padding(16, 10, 16, 12);
         join.Dock = DockStyle.Fill;
         join.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         join.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -280,34 +324,42 @@ sealed class HotspotForm : Form
         join.Controls.Add(scan);
         network.Controls.Add(fields, 0, 0);
         network.Controls.Add(join, 0, 1);
-        network.Margin = new Padding(0, 0, 0, 12);
+        network.Margin = new Padding(0, 0, 0, 8);
         content.Controls.Add(network, 0, 1);
 
-        options.Padding = new Padding(16, 10, 16, 10);
-        options.Margin = new Padding(0, 0, 0, 12);
+        options.Padding = new Padding(16, 8, 16, 8);
+        options.Margin = new Padding(0, 0, 0, 8);
         var idle = UiLayout.Column();
         keep.Text = "&Keep hotspot on with no devices";
         startup.Text = "Start at sign-&in and turn the hotspot on";
-        foreach (var option in new[] { keep, startup })
+        notifyJoin.Text = "&Alert when a new device joins";
+        foreach (var option in new[] { keep, startup, notifyJoin })
         {
             option.Font = UiLayout.Strong;
             option.AutoSize = true;
             option.Dock = DockStyle.Fill;
-            option.Margin = new Padding(0, 0, 0, 2);
+            option.Margin = new Padding(0, option == notifyJoin ? 6 : 0, 0, 2);
         }
         UiLayout.Text(keepNote, "Prevent Windows from turning it off when idle.");
         UiLayout.Text(startupNote, "Requires signing in to Windows.");
-        startupNote.Font = keepNote.Font = UiLayout.Caption;
-        startupNote.Margin = keepNote.Margin = new Padding(20, 0, 0, 0);
+        UiLayout.Text(notifyJoinNote, "Shows a notification when an unseen device connects.");
+        startupNote.Font = keepNote.Font = notifyJoinNote.Font = UiLayout.Caption;
+        startupNote.Margin = keepNote.Margin = notifyJoinNote.Margin = new Padding(20, 0, 0, 0);
+        var autoOffField = UiLayout.Field("Turn &off automatically", autoOff);
+        autoOffField.Margin = new Padding(0, 6, 0, 0);
+        autoOff.Margin = Padding.Empty;
         idle.Controls.Add(keep);
         idle.Controls.Add(keepNote);
+        idle.Controls.Add(autoOffField);
         signIn.Controls.Add(startup);
         signIn.Controls.Add(startupNote);
+        signIn.Controls.Add(notifyJoin);
+        signIn.Controls.Add(notifyJoinNote);
         options.Controls.Add(idle, 0, 0);
         options.Controls.Add(signIn, 0, 1);
         content.Controls.Add(options, 0, 2);
 
-        devices.Padding = new Padding(16, 12, 16, 14);
+        devices.Padding = new Padding(16, 8, 16, 10);
         devices.Controls.Add(count);
         clients.View = View.Details;
         clients.FullRowSelect = true;
@@ -316,7 +368,7 @@ sealed class HotspotForm : Form
         clients.Columns.Add("IP address");
         clients.Columns.Add("MAC address");
         clients.Dock = DockStyle.Fill;
-        clients.Height = (int)(84 * UiLayout.Scale);
+        clients.Height = (int)(74 * UiLayout.Scale);
         clients.MinimumSize = new Size(0, clients.Height);
         clients.Margin = Padding.Empty;
         clients.AccessibleDescription = DeviceList.Note;
@@ -349,9 +401,9 @@ sealed class HotspotForm : Form
             }
         };
         devices.Controls.Add(clients);
-        UiLayout.Text(removeNote, "To remove a device, change the password and save.");
+        UiLayout.Text(removeNote, "To remove every device, generate a new password and save.");
         removeNote.Font = UiLayout.Caption;
-        removeNote.Margin = new Padding(0, 6, 0, 0);
+        removeNote.Margin = new Padding(0, 4, 0, 0);
         devices.Controls.Add(removeNote);
         devices.Dock = DockStyle.Fill;
         devices.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -380,6 +432,7 @@ sealed class HotspotForm : Form
         trayToggle.Text = toggle.Text;
         menu.Items.Add(trayToggle);
         menu.Items.Add("Show &QR code", null, async (s, e) => await ShowQr());
+        menu.Items.Add("Copy &password", null, async (s, e) => await CopyPasswordFromTray());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(trayStartup);
         menu.Items.Add("&Diagnose...", null, (s, e) => ShowDiagnose());
@@ -413,6 +466,15 @@ sealed class HotspotForm : Form
         password.TextChanged += (s, e) => Buttons();
         keep.Click += async (s, e) => await SetKeep();
         startup.Click += (s, e) => SetStartup(startup.Checked);
+        autoOff.SelectedIndexChanged += (s, e) =>
+        {
+            int.TryParse(Selected(autoOff), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out int minutes);
+            if (minutes != hotspot.AutoOffMinutes) { hotspot.SetAutoOffMinutes(minutes); }
+        };
+        notifyJoin.Checked = os.ReadSetting("notifyJoin") == "yes";
+        hotspot.WatchClients = notifyJoin.Checked;
+        notifyJoin.CheckedChanged += (s, e) => SetNotifyJoin(notifyJoin.Checked);
         trayStartup.Click += (s, e) => SetStartup(!trayStartup.Checked);
         timer.Tick += async (s, e) =>
         {
@@ -462,7 +524,50 @@ sealed class HotspotForm : Form
         Microsoft.Win32.SystemEvents.PowerModeChanged += Woke;
         Microsoft.Win32.SystemEvents.UserPreferenceChanged += Rethemed;
         Buttons();
+        // Only the app's own tray copy listens, never tests or an elevated copy: a command
+        // from an unelevated process must not drive an administrator's instance.
+        if (showTray && !os.IsAdmin())
+        {
+            try
+            {
+                commandPipe = LocalCommandPipe.Start(LocalCommandPipe.DefaultPipeName(),
+                    HandlePipeCommandAsync);
+            }
+            catch (Exception ex) when (ex is Win32Exception || ex is IOException)
+            {
+                // Another copy may own the name; the window works without it.
+            }
+        }
         ResumeLayout(true);
+    }
+
+    // On the pipe's thread: the command runs on the window's, and the reply waits for it.
+    Task<byte> HandlePipeCommandAsync(byte cmd)
+    {
+        if (!IsHandleCreated || IsDisposed) { return Task.FromResult(LocalCommandPipe.ReplyBusy); }
+        var done = new TaskCompletionSource<byte>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            BeginInvoke((Action)(async () =>
+            {
+                try
+                {
+                    done.TrySetResult(IsDisposed || exiting || saving || hotspot.Busy ?
+                        LocalCommandPipe.ReplyBusy : await hotspot.RunHeadlessCommand(cmd));
+                }
+                catch (Exception)
+                {
+                    // The caller is told it failed rather than left waiting.
+                    done.TrySetResult(LocalCommandPipe.ReplyFailed);
+                }
+            }));
+        }
+        catch (Exception ex) when (ex is ObjectDisposedException || ex is InvalidOperationException)
+        {
+            return Task.FromResult(LocalCommandPipe.ReplyBusy);
+        }
+        return done.Task;
     }
 
     // The fallback for the window's own power messages, raised on another thread.
@@ -492,6 +597,10 @@ sealed class HotspotForm : Form
     {
         // Even a short second sleep needs its own resume.
         resumedMs = -10000;
+        trayCopyGeneration++;
+        // Nothing secret stays on screen or on the clipboard through the lock screen.
+        HideSecrets();
+        ClearCopiedPassword();
         hotspot.Suspending();
     }
 
@@ -502,6 +611,9 @@ sealed class HotspotForm : Form
         long now = powerWatch.ElapsedMilliseconds;
         if (now - resumedMs < 2000) { return; }
         resumedMs = now;
+        // Devices rejoin after a wake; the next complete list is the new baseline.
+        seenClientsSeeded = false;
+        recentClientMacs.Clear();
         hotspot.Resumed();
         Pace();
     }
@@ -633,7 +745,8 @@ sealed class HotspotForm : Form
         fields.BackColor = join.BackColor = devices.BackColor = options.BackColor = Theme.Surface;
         clients.BorderStyle = Theme.HighContrast ? BorderStyle.FixedSingle : BorderStyle.None;
         header.BackColor = Theme.Tint(shown);
-        foreach (var note in new[] { message, scan, startupNote, keepNote, removeNote })
+        foreach (var note in new[] { message, posture, scan, startupNote, keepNote, removeNote,
+            notifyJoinNote })
         {
             note.ForeColor = Theme.Secondary;
         }
@@ -651,11 +764,19 @@ sealed class HotspotForm : Form
             return;
         }
         errorShown = true;
+        ShowBalloon(true, "Something went wrong inside One Click Hotspot. " +
+            "It's still running; Diagnose, then View log, shows what happened.",
+            ToolTipIcon.Error);
+    }
+
+    // Every notification goes through here. They never name a network, device or address,
+    // as Windows can show them on the lock screen.
+    void ShowBalloon(bool isError, string text, ToolTipIcon icon)
+    {
+        if (exiting || string.IsNullOrEmpty(text) || !balloons.Allow(isError)) { return; }
         try
         {
-            tray.ShowBalloonTip(10000, Text, "Something went wrong inside One Click Hotspot. " +
-                "It's still running; Diagnose, then View log, shows what happened.",
-                ToolTipIcon.Error);
+            tray.ShowBalloonTip(isError ? 10000 : 5000, Text, text, icon);
         }
         catch (ObjectDisposedException)
         {
@@ -678,6 +799,65 @@ sealed class HotspotForm : Form
             content.MinimumSize = new Size(0, ClientSize.Height);
         }
         base.OnLayout(e);
+    }
+
+    protected override void BeforeDpiScale(int newDpi)
+    {
+        // OnLayout sets it again from the scaled client height.
+        content.MinimumSize = Size.Empty;
+    }
+
+    // Sizes from their 96 DPI values, so moving between monitors doesn't add up rounding.
+    protected override void AfterDpiScale(int newDpi)
+    {
+        Size At(int width, int height) => new Size(UiLayout.ScalePixels(width, newDpi),
+            UiLayout.ScalePixels(height, newDpi));
+        beacon.Size = At(56, 56);
+        int list = UiLayout.ScalePixels((int)(74 * UiLayout.Scale), newDpi);
+        clients.Height = list;
+        clients.MinimumSize = new Size(0, list);
+        toggle.MinimumSize = At(140, 40);
+        diagnose.MinimumSize = At(128, 40);
+        save.MinimumSize = At(150, 32);
+        reveal.MinimumSize = At(72, 32);
+        copyPassword.MinimumSize = At(64, 32);
+        generate.MinimumSize = At(88, 24);
+        qrToggle.MinimumSize = At(148, 32);
+        var buttonPadding = new Padding(UiLayout.ScalePixels(10, newDpi),
+            UiLayout.ScalePixels(1, newDpi), UiLayout.ScalePixels(10, newDpi),
+            UiLayout.ScalePixels(1, newDpi));
+        foreach (var button in new[] { toggle, diagnose, save, reveal, copyPassword, generate,
+            qrToggle })
+        {
+            button.Padding = buttonPadding;
+        }
+        startupNote.Margin = keepNote.Margin = notifyJoinNote.Margin =
+            new Padding(UiLayout.ScalePixels(20, newDpi), 0, 0, 0);
+        // A shown code is drawn again at the new size, sharp at this DPI.
+        var code = At(204, 204);
+        if (qr.Size != code) { qr.Size = code; }
+        else if (qr.Image != null) { RenderQr(); }
+        stacked = null;
+        ArrangeNetwork();
+        SizeColumns();
+        RedrawIcons(UiLayout.SmallIconSize(newDpi));
+    }
+
+    // The tray and window icons at a new size; the old ones go once nothing shows them.
+    void RedrawIcons(int size)
+    {
+        if (grey.Width == size) { return; }
+        Icon oldGrey = grey, oldGreen = green, oldRed = red;
+        var state = tray.Icon == oldGreen ? HotspotStatus.On :
+            tray.Icon == oldRed ? HotspotStatus.Error : HotspotStatus.Off;
+        bool windowIcon = Icon == tray.Icon;
+        grey = DrawIcon(HotspotStatus.Off, size);
+        green = red = null;
+        tray.Icon = StateIcon(state);
+        if (windowIcon) { Icon = tray.Icon; }
+        oldGrey.Dispose();
+        oldGreen?.Dispose();
+        oldRed?.Dispose();
     }
 
     // As it's shown, each panel lays out the whole window again; held, it's laid out once.
@@ -869,22 +1049,69 @@ sealed class HotspotForm : Form
     // Kept out of clipboard history and the cloud clipboard, and taken back after a minute.
     void CopyPassword()
     {
-        uint sequence = clipboard.Copy(Handle, password.Text, secret: true);
-        if (sequence == 0)
+        if (CopySecret(password.Text))
         {
-            scan.Text = "The password wasn't copied: the clipboard is busy. Try again.";
+            scan.Text = "Password copied. It's cleared from the clipboard in 60 seconds.";
         }
         else
         {
-            copied = sequence;
-            clipboardTimer.Stop();
-            clipboardTimer.Interval = ClipboardMs;
-            clipboardTimer.Start();
-            scan.Text = "Password copied. It's cleared from the clipboard in 60 seconds.";
+            scan.Text = "The password wasn't copied: the clipboard is busy. Try again.";
         }
         copyPassword.AccessibilityObject.RaiseAutomationNotification(
             AutomationNotificationKind.ActionCompleted,
             AutomationNotificationProcessing.MostRecent, scan.Text);
+    }
+
+    bool CopySecret(string secret)
+    {
+        uint sequence = clipboard.Copy(Handle, secret, secret: true);
+        if (sequence == 0) { return false; }
+        copied = sequence;
+        clipboardTimer.Stop();
+        clipboardTimer.Interval = ClipboardMs;
+        clipboardTimer.Start();
+        return true;
+    }
+
+    // From the tray, without showing the window or the password: the saved one, or one
+    // read for this copy only.
+    async Task CopyPasswordFromTray()
+    {
+        int generation = ++trayCopyGeneration;
+        string secret = saved?.Passphrase;
+        if (string.IsNullOrEmpty(secret))
+        {
+            try
+            {
+                secret = (await os.ReadAsync(() => os.ReadAccessPoint(null))).Passphrase;
+            }
+            catch (Exception)
+            {
+                // Windows didn't answer; said below.
+                secret = null;
+            }
+        }
+        if (IsDisposed || generation != trayCopyGeneration) { return; }
+        if (!string.IsNullOrEmpty(secret) && CopySecret(secret))
+        {
+            ShowBalloon(false, "Password copied. It's cleared from the clipboard in 60 seconds.",
+                ToolTipIcon.Info);
+        }
+        else
+        {
+            ShowBalloon(true, "The password wasn't copied. Try again.", ToolTipIcon.Warning);
+        }
+    }
+
+    // A new random password in the box, not saved, shown or used by the code until saved.
+    void GeneratePassword()
+    {
+        HideSecrets();
+        password.Text = PasswordGenerator.Create();
+        password.ClearUndo();
+        generate.AccessibilityObject.RaiseAutomationNotification(
+            AutomationNotificationKind.ActionCompleted,
+            AutomationNotificationProcessing.MostRecent, "New password generated. Not saved yet.");
     }
 
     // Unless something else was copied since. While another program holds the clipboard,
@@ -1048,8 +1275,21 @@ sealed class HotspotForm : Form
         }
         catch (Exception)
         {
-            // No connection to read it through yet; the next tick tries again.
-            if (read == networkReads && !IsDisposed) { HideSecrets(); }
+            // No connection to read it through yet; the next tick tries again. The code
+            // and copy, from settings that may be stale, wait for it; edits stay.
+            if (read == networkReads && !IsDisposed)
+            {
+                HideSecrets();
+                if (!NetworkEdited())
+                {
+                    saved = null;
+                    filling = true;
+                    password.Text = "";
+                    password.ClearUndo();
+                    filling = false;
+                    Buttons();
+                }
+            }
             return;
         }
         // A newer read, such as the one after a save, wins.
@@ -1058,7 +1298,9 @@ sealed class HotspotForm : Form
             return;
         }
         if (saved != null && ap.Ssid == saved.Ssid && ap.Passphrase == saved.Passphrase &&
-            ap.Band == saved.Band && ap.Security == saved.Security)
+            ap.Band == saved.Band && ap.Security == saved.Security &&
+            (ap.Bands ?? Array.Empty<string>()).SequenceEqual(saved.Bands ?? Array.Empty<string>()) &&
+            (ap.Securities ?? Array.Empty<string>()).SequenceEqual(saved.Securities ?? Array.Empty<string>()))
         {
             return;
         }
@@ -1119,11 +1361,20 @@ sealed class HotspotForm : Form
 
     async Task SaveSettings()
     {
+        bool saveNetwork = NetworkEdited();
+        bool passwordChanged = saveNetwork && password.Text != (saved.Passphrase ?? "");
+        int devices = hotspot.DeviceCount;
+        if (passwordChanged && hotspot.Status == HotspotStatus.On && devices > 0 &&
+            hotspot.Ask != null && !await hotspot.Ask("Save the new password? " + devices +
+                (devices == 1 ? " connected device" : " connected devices") +
+                " will disconnect and must rejoin with the new password."))
+        {
+            return;
+        }
         // Disabling the fields would hand focus to whatever is next, so it waits on the
         // main button and comes back to the name.
         bool typing = fields.Contains(ActiveControl);
         if (typing) { ActiveControl = toggle; }
-        bool saveNetwork = NetworkEdited();
         try
         {
             saving = true;
@@ -1146,10 +1397,12 @@ sealed class HotspotForm : Form
                 saving = false;
                 Buttons();
             }
-            if (problem == null)
+            if (problem == null || saveNetwork && hotspot.LastNetworkWriteVerified)
             {
                 // Shows what Windows has now, such as WPA2 where WPA3 wasn't supported.
                 saved = null;
+                // A copied old password no longer joins.
+                if (passwordChanged) { ClearCopiedPassword(); }
             }
             await ReadNetwork();
             await ReadSources();
@@ -1170,7 +1423,9 @@ sealed class HotspotForm : Form
     void Buttons()
     {
         ssid.Enabled = password.Enabled = band.Enabled = saved != null && !saving;
-        reveal.Enabled = copyPassword.Enabled = qrToggle.Enabled = password.Enabled;
+        reveal.Enabled = copyPassword.Enabled = qrToggle.Enabled = generate.Enabled =
+            password.Enabled;
+        Posture();
         if (saving) { HideSecrets(); }
         security.Enabled = ssid.Enabled && security.Items.Count > 1;
         source.Enabled = !saving && source.Items.Count > 1;
@@ -1186,8 +1441,13 @@ sealed class HotspotForm : Form
         {
             validationNote.Text = invalid ?? "";
             validationNote.Visible = invalid != null;
+            if (clients.Height > clients.MinimumSize.Height)
+            {
+                clients.Height = clients.MinimumSize.Height;
+            }
         }
         SaveLabel();
+        UpdateTrayText();
         bool canSave = !saving && !filling && invalid == null && (editing || SourceEdited());
         // As in SaveSettings, focus mustn't fall to the next control.
         if (!canSave && ActiveControl == save) { ActiveControl = ssid.Enabled ? (Control)ssid : toggle; }
@@ -1294,9 +1554,9 @@ sealed class HotspotForm : Form
             header.BackColor = Theme.Tint(shown);
             beacon.Invalidate();
         }
-        int devices = hotspot.DeviceCount;
-        tray.Text = status.Text + (now != HotspotStatus.On ? "" :
-            ", " + devices + (devices == 1 ? " device" : " devices"));
+        // The saved band and security only, as read while the window was shown: no network
+        // name or password, and no read just for this.
+        UpdateTrayText();
         // Once per change of state, not at each step of the countdown.
         string state = hotspot.WaitSeconds > 0 ? "Waiting" : status.Text;
         if (state != announced)
@@ -1314,10 +1574,11 @@ sealed class HotspotForm : Form
                 // The time last, so screen readers say what happened first.
                 message.Text = shownMessage + " (" + DateTime.Now.ToShortTimeString() + ")";
             }
-            // Only when the message changes, so a repeated problem doesn't nag.
+            // Only when the message changes, so a repeated problem doesn't nag. Notifications
+            // leave out connection names, as Windows can show them on the lock screen.
             if (!Visible && !exiting && shownMessage.Length > 0)
             {
-                tray.ShowBalloonTip(5000, Text, shownMessage,
+                ShowBalloon(now == HotspotStatus.Error, BalloonText(shownMessage),
                     now == HotspotStatus.Error ? ToolTipIcon.Warning : ToolTipIcon.Info);
             }
         }
@@ -1331,9 +1592,118 @@ sealed class HotspotForm : Form
                 now == HotspotStatus.Stopping ? "Disconnecting nearby devices." :
                 "Share this PC’s internet connection over Wi-Fi.";
         }
+        Posture();
+        WatchJoins();
         SetRows();
         // A click, a change in progress or a wake needs a quick look.
         Pace();
+    }
+
+    void UpdateTrayText()
+    {
+        string tip = TrayTooltip.Format(hotspot.Status,
+            saved == null ? null : Diagnostics.BandName(saved.Band),
+            saved?.Security == null ? null : Diagnostics.SecurityName(saved.Security),
+            hotspot.DeviceCount, hotspot.MaxClients,
+            hotspot.AutoOffAt?.ToLocalTime().ToShortTimeString());
+        if (tray.Text != tip) { tray.Text = tip; }
+    }
+
+    static string BalloonText(string text) =>
+        text.StartsWith("The internet connection changed, so the hotspot now shares ", StringComparison.Ordinal) ?
+            "The internet connection changed, so the hotspot switched connections." :
+        text.StartsWith("The hotspot stayed off, so it won't use ", StringComparison.Ordinal) ?
+            "The hotspot stayed off so it won't use a metered connection." :
+        text.StartsWith("The hotspot didn't turn on.", StringComparison.Ordinal) ?
+            "The hotspot didn't turn on. Open One Click Hotspot for details." :
+        text;
+
+    // Under the status: the saved security and band, a stronger security the adapter
+    // offers, and when auto-off is due. Hidden until the settings are read.
+    void Posture()
+    {
+        var parts = new List<string>();
+        if (saved != null)
+        {
+            if (saved.Security != null) { parts.Add(Diagnostics.SecurityName(saved.Security)); }
+            string band = Diagnostics.BandName(saved.Band);
+            parts.Add(char.ToUpperInvariant(band[0]) + band.Substring(1));
+            if (saved.Security == "Wpa2" &&
+                saved.Securities.Any(s => s == "Wpa3" || s == "Wpa3TransitionMode"))
+            {
+                parts.Add("WPA3 available");
+            }
+        }
+        if (hotspot.Status == HotspotStatus.On && hotspot.AutoOffAt is DateTime at)
+        {
+            parts.Add("Turns off at " + at.ToLocalTime().ToShortTimeString());
+        }
+        string text = string.Join(" · ", parts);
+        // Only on a change, so unchanged polls don't lay out the header.
+        if (posture.Text != text)
+        {
+            posture.Text = text;
+            posture.Visible = posture.Text.Length > 0;
+            if (clients.Height > clients.MinimumSize.Height)
+            {
+                clients.Height = clients.MinimumSize.Height;
+            }
+        }
+    }
+
+    // The new-device alert, for this session only. The first complete list after it's
+    // turned on, the hotspot comes on or the PC wakes is taken as known, silently; later
+    // arrivals make one alert together that says how many, never which.
+    void WatchJoins()
+    {
+        if (hotspot.Status != HotspotStatus.On)
+        {
+            seenClientMacs.Clear();
+            recentClientMacs.Clear();
+            seenClientsSeeded = false;
+            return;
+        }
+        if (!notifyJoin.Checked || !hotspot.ClientsComplete) { return; }
+        var macs = hotspot.Clients.Select(c => ClientSanitizer.CanonicalMac(c.Mac))
+            .Where(mac => mac != null).ToList();
+        if (!seenClientsSeeded)
+        {
+            seenClientMacs.UnionWith(macs);
+            seenClientsSeeded = true;
+            return;
+        }
+        int joined = 0;
+        foreach (string mac in macs)
+        {
+            if (seenClientMacs.Add(mac))
+            {
+                recentClientMacs.Add(mac);
+                joined++;
+            }
+        }
+        if (joined > 0)
+        {
+            ShowBalloon(false, joined == 1 ? "A new device joined your hotspot." :
+                joined + " new devices joined your hotspot.", ToolTipIcon.Info);
+        }
+    }
+
+    void SetNotifyJoin(bool on)
+    {
+        try
+        {
+            os.WriteSetting("notifyJoin", on ? "yes" : null);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException ||
+            ex is System.Security.SecurityException)
+        {
+            // Kept for this session; Windows didn't let it be saved.
+        }
+        hotspot.WatchClients = on;
+        // The devices on now are known, not new.
+        seenClientsSeeded = false;
+        recentClientMacs.Clear();
+        SetRows();
     }
 
     void SetRows()
@@ -1342,12 +1712,14 @@ sealed class HotspotForm : Form
         count.Text = "Connected devices: " + hotspot.DeviceCount +
             (hotspot.MaxClients > 0 ? " of " + hotspot.MaxClients : "");
         string Shown(string value) => value.Length == 0 ? "Unknown" : value;
+        string NameCell(ClientInfo c) => Shown(c.Name) +
+            (recentClientMacs.Contains(ClientSanitizer.CanonicalMac(c.Mac) ?? "") ? " (new)" : "");
         // Most polls change nothing: compare before making any rows.
         var sorted = list.Count == 0 ? list : list.OrderBy(c => c.Mac).ToList();
         bool same = sorted.Count * 3 == clientRows.Length;
         for (int i = 0; same && i < sorted.Count; i++)
         {
-            same = clientRows[3 * i] == Shown(sorted[i].Name) &&
+            same = clientRows[3 * i] == NameCell(sorted[i]) &&
                 clientRows[3 * i + 1] == Shown(sorted[i].Address) &&
                 clientRows[3 * i + 2] == sorted[i].Mac;
         }
@@ -1355,7 +1727,7 @@ sealed class HotspotForm : Form
         {
             return;
         }
-        var rows = sorted.Select(c => new[] { Shown(c.Name), Shown(c.Address), c.Mac })
+        var rows = sorted.Select(c => new[] { NameCell(c), Shown(c.Address), c.Mac })
             .ToArray();
         clientRows = rows.Length == 0 ? Array.Empty<string>() :
             rows.SelectMany(row => row).ToArray();
@@ -1432,6 +1804,7 @@ sealed class HotspotForm : Form
             timer.Stop();
             tray.Visible = false;
             ClearCopiedPassword();
+            commandPipe?.Dispose();
         }
         base.OnFormClosing(e);
     }
@@ -1444,6 +1817,7 @@ sealed class HotspotForm : Form
             Microsoft.Win32.SystemEvents.PowerModeChanged -= Woke;
             Microsoft.Win32.SystemEvents.UserPreferenceChanged -= Rethemed;
             os.NetworkChanged -= NetworkMoved;
+            commandPipe?.Dispose();
             UnregisterPower();
             if (diagnoseForm != null && !diagnoseForm.IsDisposed)
             {
@@ -1483,8 +1857,6 @@ sealed class HotspotForm : Form
     [DllImport("user32.dll")]
     static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll")]
-    static extern bool AllowSetForegroundWindow(int processId);
-    [DllImport("user32.dll")]
     static extern IntPtr RegisterSuspendResumeNotification(IntPtr recipient, int flags);
     [DllImport("user32.dll")]
     static extern bool UnregisterSuspendResumeNotification(IntPtr handle);
@@ -1496,19 +1868,19 @@ sealed class HotspotForm : Form
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool SetDefaultDllDirectories(uint flags);
 
-    // Green and red are made the first time they're shown.
+    // Green and red are made the first time they're shown, at grey's size.
     Icon StateIcon(HotspotStatus state) =>
-        state == HotspotStatus.On ? green ?? (green = DrawIcon(state)) :
-        state == HotspotStatus.Error ? red ?? (red = DrawIcon(state)) : grey;
+        state == HotspotStatus.On ? green ?? (green = DrawIcon(state, grey.Width)) :
+        state == HotspotStatus.Error ? red ?? (red = DrawIcon(state, grey.Width)) : grey;
 
-    static Icon DrawIcon(HotspotStatus state)
+    internal static Icon DrawIcon(HotspotStatus state, int size)
     {
         var color = state == HotspotStatus.On ? Color.ForestGreen :
             state == HotspotStatus.Error ? Color.Firebrick : Color.Gray;
-        using (var bitmap = new Bitmap(32, 32))
+        using (var bitmap = new Bitmap(size, size))
         using (var graphics = Graphics.FromImage(bitmap))
         {
-            Artwork.Beacon(graphics, new Rectangle(0, 0, 32, 32), color, Color.White, state);
+            Artwork.Beacon(graphics, new Rectangle(0, 0, size, size), color, Color.White, state);
             var handle = bitmap.GetHicon();
             try
             {
@@ -1559,13 +1931,28 @@ sealed class HotspotForm : Form
         {
             if (!(key?.GetValue("Release") is int release && release >= 528040))
             {
-                MessageBox.Show("One Click Hotspot needs .NET Framework 4.8. You can download " +
-                    "it from https://dotnet.microsoft.com/download/dotnet-framework/net48",
-                    "One Click Hotspot", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                const string needs = "One Click Hotspot needs .NET Framework 4.8. You can " +
+                    "download it from https://dotnet.microsoft.com/download/dotnet-framework/net48";
+                var early = CliCommand.Parse(args);
+                if (early == CliAction.Gui || early == CliAction.Tray)
+                {
+                    MessageBox.Show(needs, "One Click Hotspot", MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                }
+                else
+                {
+                    CliConsole.WriteErr(needs);
+                }
                 return 1;
             }
         }
-        if (args.Length > 0 && args[0] == "--admin")
+        CliAction action = CliCommand.Parse(args);
+        if (action == CliAction.Invalid)
+        {
+            CliConsole.WriteErr("Usage: OneClickHotspot [--tray | --status | --on | --off | --toggle]");
+            return CliExit.InvalidArgs;
+        }
+        if (action == CliAction.Admin)
         {
             try
             {
@@ -1581,14 +1968,31 @@ sealed class HotspotForm : Form
                 return -1;
             }
         }
-        // Started at sign-in, by the Run entry's --tray: stay in the tray and turn the
-        // hotspot on.
-        bool atLogin = args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
+        if (action == CliAction.Status)
+        {
+            try
+            {
+                // A read only: no single-instance mutex, native library or window.
+                var info = new WindowsPlatform().Tether(null);
+                var status = info.State == TetherState.On ? HotspotStatus.On :
+                    info.State == TetherState.Off ? HotspotStatus.Off :
+                    info.State == TetherState.Transition ? HotspotStatus.Starting :
+                    HotspotStatus.Checking;
+                CliConsole.WriteOut(CliCommand.FormatStatus(status, info.Clients, info.MaxClients));
+                return status == HotspotStatus.On ? CliExit.Ok :
+                    status == HotspotStatus.Off ? CliExit.Off : CliExit.Error;
+            }
+            catch (Exception ex)
+            {
+                CliConsole.WriteErr("Couldn't read hotspot status: " + ex.Message);
+                return CliExit.Error;
+            }
+        }
         bool first;
         System.Threading.Mutex instance;
         try
         {
-            instance = new System.Threading.Mutex(true, @"Local\OneClickHotspot", out first);
+            instance = UserMutex.CreateCurrentUser(@"Local\OneClickHotspot", out first);
         }
         catch (UnauthorizedAccessException)
         {
@@ -1597,15 +2001,21 @@ sealed class HotspotForm : Form
         }
         using (instance)
         {
+            if (action == CliAction.On || action == CliAction.Off || action == CliAction.Toggle)
+            {
+                return RunCommand(action, first);
+            }
+            // Started at sign-in, by the Run entry's --tray: stay in the tray and turn the
+            // hotspot on.
+            bool atLogin = action == CliAction.Tray;
             if (!first)
             {
                 if (!atLogin)
                 {
-                    // ASFW_ANY, so the running copy can bring its window to the front.
-                    AllowSetForegroundWindow(-1);
+                    // The running copy shows its window. It isn't let take the foreground.
                     PostMessage(new IntPtr(0xffff), showMessage, IntPtr.Zero, IntPtr.Zero);
                 }
-                return 0;
+                return CliExit.Ok;
             }
             Application.EnableVisualStyles();
             // Now, so a missing or blocked library is one clear message, not errors
@@ -1613,6 +2023,7 @@ sealed class HotspotForm : Form
             try
             {
                 RuntimeHelpers.RunClassConstructor(typeof(NativeCore).TypeHandle);
+                NativeCore.PruneUnusedCaches();
             }
             catch (TypeInitializationException ex)
             {
@@ -1636,6 +2047,65 @@ sealed class HotspotForm : Form
         }
         return 0;
     }
+
+    // --on, --off or --toggle: the running copy carries it out, or, with none running,
+    // this one does without a window, a question or a wait for internet.
+    static int RunCommand(CliAction action, bool first)
+    {
+        byte cmd = action == CliAction.On ? LocalCommandPipe.CmdOn :
+            action == CliAction.Off ? LocalCommandPipe.CmdOff : LocalCommandPipe.CmdToggle;
+        byte reply;
+        string reason = null;
+        if (!first)
+        {
+            reply = LocalCommandPipe.Send(LocalCommandPipe.DefaultPipeName(), cmd, 30000);
+        }
+        else
+        {
+            try
+            {
+                var platform = new WindowsPlatform();
+                // Only a start needs the native library, to choose what to share.
+                if (action == CliAction.On ||
+                    action == CliAction.Toggle && platform.Tether(null).State != TetherState.On)
+                {
+                    RuntimeHelpers.RunClassConstructor(typeof(NativeCore).TypeHandle);
+                }
+                var controller = new HotspotController(platform, new SystemClock())
+                {
+                    Interactive = false
+                };
+                reply = Task.Run(() => controller.RunHeadlessCommand(cmd)).GetAwaiter().GetResult();
+                reason = controller.Message;
+            }
+            catch (TypeInitializationException ex)
+            {
+                CliConsole.WriteErr(NativeLoadMessage(ex.InnerException));
+                return CliExit.Error;
+            }
+            catch (Exception ex)
+            {
+                reply = LocalCommandPipe.ReplyFailed;
+                reason = ex.Message;
+            }
+        }
+        switch (reply)
+        {
+            case LocalCommandPipe.ReplyOk:
+                return CliExit.Ok;
+            case LocalCommandPipe.ReplyMetered:
+                CliConsole.WriteErr("Turn on in the app window to confirm data cost on a " +
+                    "metered connection.");
+                return CliExit.MeteredConsentRequired;
+            case LocalCommandPipe.ReplyBusy:
+                CliConsole.WriteErr("The hotspot is busy or controlled by an elevated instance.");
+                return CliExit.BusyOrElevated;
+            default:
+                CliConsole.WriteErr(string.IsNullOrEmpty(reason) ? "The hotspot command failed." :
+                    reason);
+                return CliExit.Failed;
+        }
+    }
 }
 
 // An item of a drop-down list: the value the app uses, and the text the user sees.
@@ -1647,7 +2117,7 @@ sealed class Choice
 }
 
 // Each check with its verdict, repair button and the result of the last repair.
-sealed class DiagnoseForm : Form
+sealed class DiagnoseForm : DpiForm
 {
     internal static readonly Dictionary<Verdict, string> Words = new Dictionary<Verdict, string>
     {
@@ -1685,6 +2155,7 @@ sealed class DiagnoseForm : Form
         ClientSize = new Size(760, 640);
         // Wide enough for the longest button and Close at larger text sizes.
         MinimumSize = new Size((int)(460 * UiLayout.Scale), 360);
+        LogicalMinimumSize = MinimumSize;
         StartPosition = FormStartPosition.CenterScreen;
         var content = UiLayout.Column();
         content.AutoSize = false;
@@ -1796,6 +2267,15 @@ sealed class DiagnoseForm : Form
         summary.Invalidate();
     }
 
+    // Let the table shrink the list back down to its minimum height when the header grows.
+    public override Size GetPreferredSize(Size proposedSize) => MinimumSize;
+
+    protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
+    {
+        base.ScaleControl(factor, specified);
+        Height = MinimumSize.Height;
+    }
+
     protected override void OnFontChanged(EventArgs e)
     {
         base.OnFontChanged(e);
@@ -1816,6 +2296,32 @@ sealed class DiagnoseForm : Form
         Restyle();
         base.OnLoad(e);
         UiLayout.FitToScreen(this);
+    }
+
+    // The bold headings follow the font in OnFontChanged; these sizes come from their
+    // 96 DPI values, and the results wrap again at the new width.
+    protected override void AfterDpiScale(int newDpi)
+    {
+        summary.Padding = new Padding(UiLayout.ScalePixels((int)(48 * UiLayout.Scale), newDpi),
+            UiLayout.ScalePixels(14, newDpi), UiLayout.ScalePixels(16, newDpi),
+            UiLayout.ScalePixels(14, newDpi));
+        var buttonPadding = new Padding(UiLayout.ScalePixels(10, newDpi),
+            UiLayout.ScalePixels(1, newDpi), UiLayout.ScalePixels(10, newDpi),
+            UiLayout.ScalePixels(1, newDpi));
+        int buttonHeight = UiLayout.ScalePixels(32, newDpi);
+        foreach (var (button, width) in new (Button button, int width)[]
+        {
+            (export, 190), (viewLog, 90), (fixAll, 100), (again, 120), (close, 90)
+        })
+        {
+            button.Padding = buttonPadding;
+            button.MinimumSize = new Size(UiLayout.ScalePixels(width, newDpi), buttonHeight);
+        }
+        foreach (var fix in list.Controls.OfType<RepairButton>())
+        {
+            fix.Padding = new Padding(UiLayout.ScalePixels(26, newDpi), 0, 0, 0);
+        }
+        list.Reflow();
     }
 
     // The theme as last read, and each check's text in the secondary color.
@@ -1960,7 +2466,7 @@ sealed class DiagnoseForm : Form
             fix.AccessibleDescription = check.Name + ": " + check.Text;
             if (check.FixNeedsAdmin)
             {
-                fix.Padding = new Padding(LogicalToDeviceUnits(26), 0, 0, 0);
+                fix.Padding = new Padding(UiLayout.ScalePixels(26, CurrentDpi), 0, 0, 0);
                 ((RepairButton)fix).ShowShield = true;
             }
             fix.Click += async (s, e) => await Fix(check);
@@ -2051,16 +2557,18 @@ sealed class DiagnoseForm : Form
 
     internal Form RepairDialog(string message, out CheckBox restart)
     {
-        var dialog = new Form();
-        // Laid out at 96 DPI and scaled once, when it's complete.
+        var dialog = new DpiForm();
+        // Laid out at 96 DPI and scaled once, when it's complete; then to its monitor's DPI
+        // from the system's, so it starts with the shared fonts.
         dialog.SuspendLayout();
         dialog.Text = "Confirm repairs";
-        dialog.Font = Font;
+        dialog.Font = UiLayout.Body;
         dialog.ShowIcon = false;
         dialog.StartPosition = FormStartPosition.CenterParent;
         // Room for larger text; FitToScreen keeps it on the screen.
         dialog.ClientSize = new Size((int)(540 * UiLayout.Scale), (int)(332 * UiLayout.Scale));
         dialog.MinimumSize = new Size(460, 300);
+        dialog.LogicalMinimumSize = dialog.MinimumSize;
         dialog.AutoScaleDimensions = new SizeF(96, 96);
         dialog.AutoScaleMode = AutoScaleMode.Dpi;
         var panel = UiLayout.Column();
@@ -2103,6 +2611,14 @@ sealed class DiagnoseForm : Form
         dialog.AcceptButton = cancel;
         dialog.CancelButton = cancel;
         dialog.Load += (s, e) => { Theme.Apply(dialog); UiLayout.FitToScreen(dialog); };
+        dialog.Rescaled = dpi =>
+        {
+            var pad = new Padding(UiLayout.ScalePixels(10, dpi), UiLayout.ScalePixels(1, dpi),
+                UiLayout.ScalePixels(10, dpi), UiLayout.ScalePixels(1, dpi));
+            var min = new Size(UiLayout.ScalePixels(112, dpi), UiLayout.ScalePixels(32, dpi));
+            apply.Padding = cancel.Padding = pad;
+            apply.MinimumSize = cancel.MinimumSize = min;
+        };
         dialog.ResumeLayout(true);
         // Screen readers start on what will be done, without it all selected.
         dialog.ActiveControl = details;
@@ -2195,9 +2711,15 @@ sealed class DiagnoseForm : Form
 
     void ViewLog()
     {
+        string folder = os.LogFolder();
+        if (string.IsNullOrEmpty(folder))
+        {
+            Report(Verdict.Warn, "The log didn't open: the log folder isn't available.");
+            return;
+        }
         try
         {
-            os.Open(Path.Combine(os.LogFolder(), Support.LogName));
+            os.Open(Path.Combine(folder, Support.LogName));
         }
         catch (Exception ex) when (ex is Win32Exception || ex is InvalidOperationException ||
             ex is FileNotFoundException || ex is ArgumentException)
@@ -2237,14 +2759,15 @@ sealed class RepairButton : Button
     protected override void WndProc(ref Message m)
     {
         base.WndProc(ref m);
-        if (m.Msg == 0x031A && IsHandleCreated) { ApplyShield(); } // WM_THEMECHANGED
+        // WM_THEMECHANGED, WM_DPICHANGED_AFTERPARENT
+        if ((m.Msg == 0x031A || m.Msg == 0x02E3) && IsHandleCreated) { ApplyShield(); }
     }
 
     void ApplyShield()
     {
         // BCM_SETSHIELD, BCM_SETTEXTMARGIN
         SendMessage(Handle, 0x160C, IntPtr.Zero, shield ? new IntPtr(1) : IntPtr.Zero);
-        int left = shield ? LogicalToDeviceUnits(8) : 1;
+        int left = shield ? UiLayout.ScalePixels(8, UiLayout.WindowDpi(Handle)) : 1;
         SendMessage(Handle, 0x1604, IntPtr.Zero, new[] { left, 1, 1, 1 });
     }
 
@@ -2308,7 +2831,7 @@ sealed class ResultList : FlowLayoutPanel
         Fit(e.Control);
     }
 
-    void Reflow()
+    internal void Reflow()
     {
         if (reflowing)
         {
@@ -2392,6 +2915,15 @@ sealed class DeviceList : ListView
         };
     }
 
+    // Let the table shrink the list back down to its minimum height when the header grows.
+    public override Size GetPreferredSize(Size proposedSize) => MinimumSize;
+
+    protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
+    {
+        base.ScaleControl(factor, specified);
+        Height = MinimumSize.Height;
+    }
+
     protected override void OnFontChanged(EventArgs e)
     {
         base.OnFontChanged(e);
@@ -2448,6 +2980,25 @@ sealed class DeviceList : ListView
     static extern bool GetClientRect(IntPtr window, int[] rect);
 }
 
+// The password box. Its own copy goes through the private clipboard, and cutting is
+// off, so the native edit never puts the password on the clipboard unexcluded.
+internal sealed class SecretTextBox : TextBox
+{
+    const int WM_CUT = 0x0300, WM_COPY = 0x0301;
+    internal Action OnCopy;
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_COPY)
+        {
+            OnCopy?.Invoke();
+            return;
+        }
+        if (m.Msg == WM_CUT) { return; }
+        base.WndProc(ref m);
+    }
+}
+
 // The Windows clipboard, or a test's stand-in for it.
 interface IClipboard
 {
@@ -2476,6 +3027,10 @@ sealed class PrivateClipboard
     public uint Copy(IntPtr owner, string text, bool secret)
     {
         if (!Open(owner)) { return 0; }
+        // The text and its terminating null, encoded once into a buffer that's wiped
+        // after, with no extra copy of the string.
+        string value = text ?? "";
+        var bytes = new byte[Encoding.Unicode.GetByteCount(value) + 2];
         try
         {
             if (!clipboard.Empty()) { return 0; }
@@ -2485,8 +3040,9 @@ sealed class PrivateClipboard
                 "ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory",
                 "CanUploadToCloudClipboard"
             }.All(name => clipboard.Set(clipboard.Register(name), new byte[4]));
+            Encoding.Unicode.GetBytes(value, 0, value.Length, bytes, 0);
             // CF_UNICODETEXT
-            if (!excluded || !clipboard.Set(13, Encoding.Unicode.GetBytes(text + "\0")))
+            if (!excluded || !clipboard.Set(13, bytes))
             {
                 clipboard.Empty();
                 return 0;
@@ -2494,6 +3050,7 @@ sealed class PrivateClipboard
         }
         finally
         {
+            Array.Clear(bytes, 0, bytes.Length);
             clipboard.Close();
         }
         // Closing can add formats. A new owner can also race us after Close, so
@@ -2558,7 +3115,17 @@ sealed class WindowsClipboard : IClipboard
         }
         finally
         {
-            if (memory != IntPtr.Zero) { GlobalFree(memory); }
+            // Not handed to the clipboard: wiped before it's freed.
+            if (memory != IntPtr.Zero)
+            {
+                var pointer = GlobalLock(memory);
+                if (pointer != IntPtr.Zero)
+                {
+                    for (int i = 0; i < data.Length; i++) { Marshal.WriteByte(pointer, i, 0); }
+                    GlobalUnlock(memory);
+                }
+                GlobalFree(memory);
+            }
         }
     }
 
@@ -2824,6 +3391,7 @@ static class Support
     // Appends a line, first moving a full log to the old file.
     public static void Append(string folder, string text)
     {
+        if (string.IsNullOrEmpty(folder) || !LocalPath.IsLocalRoot(folder)) { return; }
         try
         {
             Directory.CreateDirectory(folder);
@@ -2896,6 +3464,7 @@ static class Support
     // the final line. Keep an oversized, locked or redirected log out of a ZIP.
     static string ReadLog(string folder, string name)
     {
+        if (string.IsNullOrEmpty(folder) || !LocalPath.IsLocalRoot(folder)) { return null; }
         try
         {
             string path = Path.Combine(folder, name);
@@ -2918,7 +3487,8 @@ static class Support
     {
         var events = new HashSet<string>(StringComparer.Ordinal)
         {
-            "The PC woke from sleep or hibernation.", "Diagnose: no problems."
+            "The PC woke from sleep or hibernation.", "Diagnose: no problems.",
+            "Auto-off: turned the hotspot off."
         };
         var results = new HashSet<string>(StringComparer.Ordinal);
         foreach (var state in Enum.GetNames(typeof(HotspotStatus))) { events.Add("Status: " + state); }
@@ -3116,8 +3686,12 @@ sealed class HotspotController
     // more than 20 s ahead of the poll clock is a wake nothing reported.
     const int WakeSettleMs = 3000, WakeSettleStepMs = 2000, WakeSettleMaxMs = 10000;
     const int DriftMs = 20000;
-    const string Busy = "Wait until the hotspot has finished turning on or off, saving " +
+    const string BusyText = "Wait until the hotspot has finished turning on or off, saving " +
         "settings or repairing.";
+    // Auto-off warns 5 minutes before, and polls quickly in its last 20 seconds.
+    const long AutoOffWarnMs = 300000, AutoOffFastMs = 20000;
+    const string AutoOffLog = "Auto-off: turned the hotspot off.";
+    static readonly string[] AutoOffChoices = { "30", "60", "120", "240" };
     readonly IWindows os;
     readonly IClock clock;
     readonly Queue<long> drops = new Queue<long>();
@@ -3172,12 +3746,182 @@ sealed class HotspotController
         get => displayOff;
         set { displayOff = value; offSincePoll |= value; }
     }
+    // The auto-off countdown: what was left at the last look, both clocks then, and
+    // whether it warned. Expired marks a sleep it ran out in, to stop the radio after.
+    bool autoOffActive, autoOffWarned, autoOffExpired;
+    long autoOffRemainingMs, autoOffPrevMs, autoOffPrevUtc;
 
     public HotspotController(IWindows os, IClock clock)
     {
         this.os = os;
         this.clock = clock;
         os.NetworkChanged += () => System.Threading.Interlocked.Increment(ref networkChanges);
+        AutoOffMinutes = ParseAutoOff(os.ReadSetting("autoOff"));
+    }
+
+    public bool Busy => busy;
+
+    // False for a command from the command line: no questions and no wait for internet.
+    public bool Interactive { get; set; } = true;
+
+    // The last start stayed off because a metered connection needed a yes nobody could give.
+    public bool MeteredBlocked { get; private set; }
+
+    // Whether polls also list the devices while hidden, for the new-device alert.
+    public bool WatchClients { get; set; }
+
+    // The last poll listed every device Windows counted on a running hotspot.
+    public bool ClientsComplete { get; private set; }
+
+    internal bool LastNetworkWriteVerified { get; private set; }
+
+    // Minutes until the hotspot turns itself off after it comes on; 0 for never.
+    public int AutoOffMinutes { get; private set; }
+
+    internal static int ParseAutoOff(string value) =>
+        Array.IndexOf(AutoOffChoices, value) >= 0 ?
+            int.Parse(value, System.Globalization.CultureInfo.InvariantCulture) : 0;
+
+    public void SetAutoOffMinutes(int minutes)
+    {
+        string value = minutes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        minutes = ParseAutoOff(value);
+        try
+        {
+            os.WriteSetting("autoOff", minutes > 0 ? value : null);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException ||
+            ex is System.Security.SecurityException)
+        {
+            Message = "Turn off automatically applies until the app closes; Windows didn't " +
+                "let it be saved.";
+        }
+        AutoOffMinutes = minutes;
+        ClearAutoOff();
+        if (minutes > 0 && (Wanted || Status == HotspotStatus.On))
+        {
+            ArmAutoOff();
+        }
+        Update();
+    }
+
+    public long AutoOffRemainingMs => autoOffActive ?
+        Math.Max(0, CurrentAutoOffRemainingMs(clock.Ms, clock.UtcMs)) : 0;
+
+    // In UTC, from the injected clock, so tests get the same time each run.
+    public DateTime? AutoOffAt => autoOffActive ?
+        new DateTime(clock.UtcMs * TimeSpan.TicksPerMillisecond +
+            AutoOffRemainingMs * TimeSpan.TicksPerMillisecond, DateTimeKind.Utc) :
+        (DateTime?)null;
+
+    // Sleep can stop the monotonic clock and a time sync can move the wall clock back, so
+    // the larger forward step of the two counts.
+    long CurrentAutoOffRemainingMs(long now, long utc) => autoOffRemainingMs -
+        Math.Max(Math.Max(0, now - autoOffPrevMs), Math.Max(0, utc - autoOffPrevUtc));
+
+    void ArmAutoOff()
+    {
+        autoOffActive = AutoOffMinutes > 0;
+        autoOffRemainingMs = AutoOffMinutes * 60000L;
+        autoOffPrevMs = clock.Ms;
+        autoOffPrevUtc = clock.UtcMs;
+        autoOffWarned = autoOffExpired = false;
+    }
+
+    void ClearAutoOff()
+    {
+        autoOffActive = autoOffWarned = false;
+        autoOffRemainingMs = 0;
+    }
+
+    // Moves the countdown on; true once it has run out. Warns once, 5 minutes before.
+    bool AdvanceAutoOff(long now, long utc)
+    {
+        if (!autoOffActive) { return false; }
+        autoOffRemainingMs = CurrentAutoOffRemainingMs(now, utc);
+        autoOffPrevMs = now;
+        autoOffPrevUtc = utc;
+        if (autoOffRemainingMs <= 0)
+        {
+            autoOffRemainingMs = 0;
+            return true;
+        }
+        if (autoOffRemainingMs <= AutoOffWarnMs && !autoOffWarned)
+        {
+            autoOffWarned = true;
+            Message = "Auto-off will turn the hotspot off in 5 minutes.";
+        }
+        return false;
+    }
+
+    // As if the user turned it off. Logs success only once the radio is confirmed off,
+    // and keeps the expired state across failures so the next poll retries instead of rearming.
+    async Task ExpireAutoOff()
+    {
+        await TurnOff();
+        if (state == TetherState.Off && !failed)
+        {
+            autoOffExpired = false;
+            os.Log(AutoOffLog);
+            Message = "Auto-off turned the hotspot off.";
+            Update();
+        }
+        else if (!Wanted)
+        {
+            autoOffExpired = true;
+        }
+    }
+
+    bool AutoOffExpiredBeforeStart()
+    {
+        if (!AdvanceAutoOff(clock.Ms, clock.UtcMs)) { return false; }
+        Wanted = automatic = armed = false;
+        ClearAutoOff();
+        autoOffExpired = false;
+        os.Log(AutoOffLog);
+        Message = "Auto-off turned the hotspot off.";
+        return true;
+    }
+
+    void ClearClients()
+    {
+        Clients = Array.Empty<ClientInfo>();
+        DeviceCount = 0;
+        ClientsComplete = false;
+    }
+
+    // A command from another copy or the command line, answered with a pipe reply byte.
+    public async Task<byte> RunHeadlessCommand(byte cmd)
+    {
+        if (cmd != LocalCommandPipe.CmdOn && cmd != LocalCommandPipe.CmdOff &&
+            cmd != LocalCommandPipe.CmdToggle)
+        {
+            return LocalCommandPipe.ReplyFailed;
+        }
+        if (busy) { return LocalCommandPipe.ReplyBusy; }
+        bool on = cmd == LocalCommandPipe.CmdOn || cmd == LocalCommandPipe.CmdToggle &&
+            !(TurnsOff || os.Tether(null).State == TetherState.On);
+        // No one is there to answer a question or watch a 2 minute wait.
+        var ask = Ask;
+        bool interactive = Interactive;
+        Ask = null;
+        Interactive = false;
+        try
+        {
+            if (on)
+            {
+                await TurnOn();
+                return MeteredBlocked ? LocalCommandPipe.ReplyMetered :
+                    Wanted && !failed ? LocalCommandPipe.ReplyOk : LocalCommandPipe.ReplyFailed;
+            }
+            await TurnOff();
+            return !Wanted && !failed ? LocalCommandPipe.ReplyOk : LocalCommandPipe.ReplyFailed;
+        }
+        finally
+        {
+            Ask = ask;
+            Interactive = interactive;
+        }
     }
 
     public event Action Changed;
@@ -3229,7 +3973,8 @@ sealed class HotspotController
             return !busy && !started && !armed && drops.Count == 0 && now >= graceUntil &&
                 now >= lateUntil && now >= settleUntil && changes == seenChanges &&
                 (state == TetherState.On && (!Wanted || sharing == null ||
-                    changes == followedChanges) || state == TetherState.Off && !Wanted);
+                    changes == followedChanges) || state == TetherState.Off && !Wanted) &&
+                (!autoOffActive || CurrentAutoOffRemainingMs(now, clock.UtcMs) > AutoOffFastMs);
         }
     }
 
@@ -3246,9 +3991,12 @@ sealed class HotspotController
         this.automatic = automatic;
         armed = false;
         Wanted = true;
-        failed = StartFailed = false;
+        failed = StartFailed = MeteredBlocked = false;
         Message = "";
         drops.Clear();
+        // A fresh start counts down from the beginning.
+        ClearAutoOff();
+        autoOffExpired = false;
         return Apply();
     }
 
@@ -3262,6 +4010,8 @@ sealed class HotspotController
         failed = StartFailed = false;
         Message = "";
         drops.Clear();
+        ClearAutoOff();
+        autoOffExpired = false;
         return Apply();
     }
 
@@ -3282,6 +4032,16 @@ sealed class HotspotController
     public void Resumed()
     {
         revision++;
+        // Time up while asleep: no recovery, and the next poll stops a radio that's still on.
+        if (AdvanceAutoOff(clock.Ms, clock.UtcMs))
+        {
+            Wanted = false;
+            automatic = armed = false;
+            autoOffActive = false;
+            autoOffRemainingMs = 0;
+            autoOffExpired = true;
+            Update();
+        }
         os.Log("The PC woke from sleep or hibernation.");
         suspending = false;
         drops.Clear();
@@ -3351,18 +4111,27 @@ sealed class HotspotController
             now - armedMs >= FollowMs);
         string followed = followedInternet;
         bool list = ShowsClients;
+        bool watch = WatchClients;
         // Without an answer in time, it's as if Windows can't say.
         var snapshot = (Info: new TetherInfo(),
             Clients: (IReadOnlyList<ClientInfo>)Array.Empty<ClientInfo>(), Internet: (string)null,
             Sources: (IReadOnlyList<SourceInfo>)null, Health: (string)null, Wedged: (string)null,
-            IdledOff: false);
+            IdledOff: false, ReadClients: false, ClientsFailed: false);
         try
         {
             snapshot = await os.ReadAsync(() =>
             {
                 var current = os.Tether(null);
-                var clients = current.State == TetherState.On && list ? os.Clients(null) :
-                    Array.Empty<ClientInfo>();
+                bool readClients = current.State == TetherState.On &&
+                    (list || watch && current.Clients > 0);
+                bool clientsFailed = false;
+                IReadOnlyList<ClientInfo> clients = Array.Empty<ClientInfo>();
+                if (readClients)
+                {
+                    // The state and count still stand when the list can't be read.
+                    try { clients = os.Clients(null); }
+                    catch (Exception) { clientsFailed = true; }
+                }
                 bool readInternet = retry || follow && current.State == TetherState.On;
                 string internet = readInternet ? os.InternetSourceId() : null;
                 var sources = retry || follow && current.State == TetherState.On &&
@@ -3374,7 +4143,8 @@ sealed class HotspotController
                 bool off = wanted && current.State == TetherState.Off;
                 string wedged = off && NatWedged() ? Diagnostics.WedgedText(os) : null;
                 bool idledOff = off && idle && os.PowerSaving() == true;
-                return (current, clients, internet, sources, health, wedged, idledOff);
+                return (current, clients, internet, sources, health, wedged, idledOff,
+                    readClients, clientsFailed);
             });
         }
         catch (Exception)
@@ -3385,6 +4155,7 @@ sealed class HotspotController
         if (busy || revision != version) { return; }
         var info = snapshot.Info;
         state = info.State;
+        ClientsComplete = false;
         if (state == TetherState.On || state == TetherState.Off)
         {
             // It was on, or had just been started, and now is off. A 3 s poll can miss a
@@ -3407,6 +4178,32 @@ sealed class HotspotController
         while (drops.Count > 0 && now - drops.Peek() > DropWindowMs)
         {
             drops.Dequeue();
+        }
+        // Auto-off comes before any recovery: a radio still on after an expired sleep or
+        // failed turn-off is stopped instead of rearming, and success logs only when off.
+        if (autoOffExpired)
+        {
+            if (state == TetherState.On)
+            {
+                await ExpireAutoOff();
+                return;
+            }
+            if (state == TetherState.Off)
+            {
+                autoOffExpired = false;
+                os.Log(AutoOffLog);
+                Message = "Auto-off turned the hotspot off.";
+            }
+        }
+        else
+        {
+            if (!Wanted && state == TetherState.Off) { ClearAutoOff(); }
+            else if (state == TetherState.On && AutoOffMinutes > 0 && !autoOffActive) { ArmAutoOff(); }
+            if (AdvanceAutoOff(now, utc))
+            {
+                await ExpireAutoOff();
+                return;
+            }
         }
         bool stuck = transitionSince >= 0 && now - transitionSince > StuckMs;
         // Windows stopped saying whether the hotspot is on: it's turned on again once.
@@ -3483,8 +4280,11 @@ sealed class HotspotController
         }
         MaxClients = info.MaxClients;
         Clients = snapshot.Clients;
-        DeviceCount = state != TetherState.On ? 0 : list ? Clients.Count :
-            Math.Max(0, info.Clients);
+        DeviceCount = state != TetherState.On ? 0 : list && !snapshot.ClientsFailed ?
+            Math.Max(Clients.Count, Math.Max(0, info.Clients)) : Math.Max(0, info.Clients);
+        ClientsComplete = state == TetherState.On && (snapshot.ReadClients ?
+            !snapshot.ClientsFailed && (info.Clients < 0 || Clients.Count >= info.Clients) :
+            info.Clients == 0 && (list || watch));
         if (DeviceCount > 0)
         {
             activeMs = now;
@@ -3638,7 +4438,7 @@ sealed class HotspotController
     {
         if (busy)
         {
-            Message = Busy;
+            Message = BusyText;
             Update();
             return Message;
         }
@@ -3671,6 +4471,19 @@ sealed class HotspotController
             {
                 // Turned on, or found on: idle time and health count from now.
                 activeMs = checkedMs = clock.Ms;
+            }
+            else
+            {
+                ClearClients();
+                if (state == TetherState.Off)
+                {
+                    sharing = null;
+                    if (!Wanted)
+                    {
+                        // Off for good, as after a failure: nothing left to count down.
+                        ClearAutoOff();
+                    }
+                }
             }
             Update();
         }
@@ -3731,7 +4544,7 @@ sealed class HotspotController
     {
         if (busy)
         {
-            foreach (var fix in fixes) { fix.Error = Busy; }
+            foreach (var fix in fixes) { fix.Error = BusyText; }
             return;
         }
         await Exclusive(async () =>
@@ -3917,6 +4730,7 @@ sealed class HotspotController
     async Task<string> WriteNetwork(string ssid, string passphrase, string band,
         string security, AccessPoint current = null)
     {
+        LastNetworkWriteVerified = false;
         string problem = NetworkProblem(ssid, passphrase);
         if (problem != null)
         {
@@ -3986,6 +4800,7 @@ sealed class HotspotController
             error = kept.Ssid != ssid || kept.Passphrase != passphrase || kept.Band != band ||
                 kept.Security != security ? "Windows didn't keep the new hotspot settings." :
                 null;
+            if (error == null) { LastNetworkWriteVerified = true; }
             Message = error ?? (unsupported == null ? "Saved the hotspot settings." :
                 "Saved the hotspot settings with WPA2 security, because this Wi-Fi adapter " +
                 "doesn't support " + Diagnostics.SecurityName(unsupported) + ".");
@@ -4121,7 +4936,8 @@ sealed class HotspotController
     async Task Start()
     {
         long asked = intent;
-        sharing = null;
+        // A restart or recovery after the time ran out stays off.
+        if (AutoOffExpiredBeforeStart()) { return; }
         try
         {
             var radio = await os.WifiRadio();
@@ -4137,8 +4953,11 @@ sealed class HotspotController
         if (os.Tether(null).State == TetherState.On)
         {
             started = true;
+            if (!autoOffActive) { ArmAutoOff(); }
             return;
         }
+        sharing = null;
+        ClearClients();
         var result = new TetherResult();
         for (int attempt = 1; attempt <= StartAttempts && Wanted; attempt++)
         {
@@ -4146,7 +4965,7 @@ sealed class HotspotController
             // the user is reading the data-cost prompt.
             var source = await Source();
             if (source == null || asked != intent || !await Consent(source) ||
-                !Wanted || asked != intent)
+                !Wanted || asked != intent || AutoOffExpiredBeforeStart())
             {
                 return;
             }
@@ -4163,6 +4982,8 @@ sealed class HotspotController
                 sharing = source;
                 followedInternet = os.InternetSourceId();
                 followedMs = clock.Ms;
+                // A restart to switch connections or save settings keeps the countdown.
+                if (!autoOffActive) { ArmAutoOff(); }
                 return;
             }
             if (attempt < StartAttempts && Wanted)
@@ -4183,10 +5004,12 @@ sealed class HotspotController
     // reconnecting. Null when none came, or the user turned the hotspot off meanwhile.
     async Task<SourceInfo> Source()
     {
-        long end = clock.Ms + InternetWaitMs;
+        long end = clock.Ms + (Interactive ? InternetWaitMs : 0);
         while (true)
         {
+            if (AutoOffExpiredBeforeStart()) { return null; }
             var (sources, source) = await ReadSources();
+            if (AutoOffExpiredBeforeStart()) { return null; }
             if (source != null || !Wanted || clock.Ms >= end)
             {
                 WaitSeconds = 0;
@@ -4281,6 +5104,7 @@ sealed class HotspotController
         if (intent != requested || !Wanted) { return false; }
         if (!allowed)
         {
+            MeteredBlocked = !repairing && Ask == null;
             Wanted = false;
             Message = "The hotspot stayed off, so it won't use " + source.Label + "'s data.";
             return false;
@@ -4325,11 +5149,15 @@ sealed class HotspotController
         {
             if (os.Tether(null).State == TetherState.Off)
             {
+                sharing = null;
+                ClearClients();
                 return true;
             }
             result = await os.Stop(null);
             if (result.Ok)
             {
+                sharing = null;
+                ClearClients();
                 return true;
             }
             if (attempt < StopAttempts)
@@ -4339,6 +5167,8 @@ sealed class HotspotController
         }
         if (os.Tether(null).State == TetherState.Off)
         {
+            sharing = null;
+            ClearClients();
             return true;
         }
         Fail("Windows didn't confirm that the hotspot is off. " + Explain(result) +
@@ -4406,6 +5236,12 @@ static class Admin
     // Only these words, so a crafted command line can't turn the helper into a general
     // admin tool.
     internal static bool Valid(string op) => op != null && Verbs.Contains(op);
+
+    // A whole command line is checked before any of it runs: 1 to 30 known words, each
+    // at most once.
+    internal static bool ValidBatch(IList<string> ops) =>
+        ops != null && ops.Count > 0 && ops.Count <= MaxOps && ops.All(Valid) &&
+        new HashSet<string>(ops, StringComparer.Ordinal).Count == ops.Count;
 
     // App side. Returns null when every operation worked, else what to tell the user.
     public static async Task<string> Run(IWindows os, IList<string> ops)
@@ -4496,11 +5332,11 @@ static class Admin
     }
 
     // Helper side, elevated. Returns a bit per failed operation, and RebootFlag when
-    // Windows needs a restart to finish a device change.
+    // Windows needs a restart to finish a device change; -1, with nothing run, for a
+    // command line the app wouldn't write. It writes no log as administrator.
     public static int Execute(IWindows os, IList<string> ops)
     {
-        if (ops == null || ops.Count == 0 || ops.Count > MaxOps ||
-            ops.Any(string.IsNullOrWhiteSpace))
+        if (!ValidBatch(ops))
         {
             return -1;
         }
@@ -4510,20 +5346,12 @@ static class Admin
         {
             try
             {
-                if (!Valid(ops[i]))
-                {
-                    throw new ArgumentException(ops[i]);
-                }
                 reboot |= Apply(os, ops[i]);
             }
             catch (Exception)
             {
                 failed |= 1 << i;
             }
-        }
-        if (reboot)
-        {
-            os.Log("Windows needs a restart to finish an adapter change.");
         }
         return failed | (reboot ? RebootFlag : 0);
     }
@@ -5773,6 +6601,98 @@ static class Wait
     }
 }
 
+// Adapter kinds and descriptions change only with the adapters, so connection lists read
+// them at most once a minute and again after the connections change. Kinds and
+// descriptions are kept apart, so a read of kinds alone never drops descriptions.
+internal sealed class AdapterMetadataCache
+{
+    readonly object gate = new object();
+    readonly IClock clock;
+    readonly long ttlMs;
+    long nextRead, kindsApplied, descriptionsApplied;
+    Entry<Dictionary<string, NativeAdapterKind>> kinds;
+    Entry<Dictionary<string, string>> descriptions;
+
+    sealed class Entry<T>
+    {
+        public long Epoch, CapturedMs;
+        public T Value;
+    }
+
+    internal AdapterMetadataCache(IClock clock, long ttlMs = 60000)
+    {
+        this.clock = clock;
+        this.ttlMs = ttlMs;
+    }
+
+    // Descriptions are read and returned only when readDescriptions is given, else null.
+    // Windows is asked outside the lock; a read overtaken by a later start or Clear()
+    // is returned to its caller without overwriting newer cached state.
+    internal (Dictionary<string, NativeAdapterKind> Kinds, Dictionary<string, string> Descriptions)
+        Get(long currentEpoch, Func<long> readEpoch, bool forceRefresh,
+            Func<Dictionary<string, NativeAdapterKind>> readKinds,
+            Func<Dictionary<string, string>> readDescriptions)
+    {
+        Dictionary<string, NativeAdapterKind> cachedKinds = null;
+        Dictionary<string, string> cachedDescriptions = null;
+        long readId;
+        lock (gate)
+        {
+            if (!forceRefresh)
+            {
+                cachedKinds = Fresh(kinds, currentEpoch);
+                cachedDescriptions = readDescriptions == null ? null :
+                    Fresh(descriptions, currentEpoch);
+                if (cachedKinds != null && (readDescriptions == null || cachedDescriptions != null))
+                {
+                    return (cachedKinds, cachedDescriptions);
+                }
+            }
+            readId = ++nextRead;
+        }
+        var readKindsNow = cachedKinds == null ? readKinds() : null;
+        var readDescriptionsNow = readDescriptions != null && cachedDescriptions == null ?
+            readDescriptions() : null;
+        lock (gate)
+        {
+            if (readEpoch() == currentEpoch)
+            {
+                long now = clock.Ms;
+                if (readKindsNow != null && readId > kindsApplied)
+                {
+                    kinds = Keep(readKindsNow, currentEpoch, now);
+                    kindsApplied = readId;
+                }
+                if (readDescriptionsNow != null && readId > descriptionsApplied)
+                {
+                    descriptions = Keep(readDescriptionsNow, currentEpoch, now);
+                    descriptionsApplied = readId;
+                }
+            }
+        }
+        return (cachedKinds ?? readKindsNow, cachedDescriptions ?? readDescriptionsNow);
+    }
+
+    T Fresh<T>(Entry<T> entry, long epoch) where T : class =>
+        entry != null && entry.Epoch == epoch && clock.Ms - entry.CapturedMs < ttlMs ?
+            entry.Value : null;
+
+    static Entry<T> Keep<T>(T value, long epoch, long now) =>
+        new Entry<T> { Epoch = epoch, CapturedMs = now, Value = value };
+
+    internal void Clear()
+    {
+        lock (gate)
+        {
+            long clearId = ++nextRead;
+            kinds = null;
+            descriptions = null;
+            kindsApplied = clearId;
+            descriptionsApplied = clearId;
+        }
+    }
+}
+
 sealed class WindowsPlatform : IWindows
 {
     VerifiedExecutable executable;
@@ -5805,11 +6725,42 @@ sealed class WindowsPlatform : IWindows
     long managerEpoch;
     bool watching;
     Action networkChanged;
+    readonly AdapterMetadataCache adapterCache = new AdapterMetadataCache(new SystemClock());
 
+    // Watched first, so a change to the connections moves the epoch on.
+    long CurrentEpoch()
+    {
+        Watch();
+        return Epoch();
+    }
+
+    long Epoch()
+    {
+        lock (managers)
+        {
+            return managerEpoch;
+        }
+    }
+
+    // Each adapter's description by its GUID, the first listed for a GUID winning.
+    static Dictionary<string, string> Descriptions()
+    {
+        var descriptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (Guid.TryParse(nic.Id, out var id) && !descriptions.ContainsKey(id.ToString("B")))
+            {
+                descriptions.Add(id.ToString("B"), nic.Description);
+            }
+        }
+        return descriptions;
+    }
+
+    // A diagnosis reads the adapters again.
     public IReadOnlyList<SourceInfo> Sources(bool diagnostic = false)
     {
-        var kinds = NativeCore.AdapterKinds();
-        var nics = NetworkInterface.GetAllNetworkInterfaces();
+        var (kinds, descriptions) = adapterCache.Get(CurrentEpoch(), Epoch, diagnostic,
+            NativeCore.AdapterKinds, Descriptions);
         var sources = new List<SourceInfo>();
         var profiles = NetworkInformation.GetConnectionProfiles()
             .Where(p => p.NetworkAdapter != null)
@@ -5821,10 +6772,9 @@ sealed class WindowsPlatform : IWindows
             {
                 continue;
             }
-            var nic = nics.FirstOrDefault(n =>
-                SameAdapter(n.Id, profile.NetworkAdapter.NetworkAdapterId));
             var source = Describe(profile, level, diagnostic);
-            source.Description = nic == null ? "" : nic.Description;
+            source.Description = descriptions.TryGetValue(source.Id, out var description) ?
+                description : "";
             Classify(source, kinds);
             sources.Add(source);
         }
@@ -5861,7 +6811,8 @@ sealed class WindowsPlatform : IWindows
         var source = Describe(profile, profile.GetNetworkConnectivityLevel(), false);
         try
         {
-            Classify(source, NativeCore.AdapterKinds());
+            Classify(source, adapterCache.Get(CurrentEpoch(), Epoch, false,
+                NativeCore.AdapterKinds, null).Kinds);
         }
         catch (Win32Exception)
         {
@@ -5912,12 +6863,6 @@ sealed class WindowsPlatform : IWindows
         {
             return "";
         }
-    }
-
-    static bool SameAdapter(string nicId, Guid adapterId)
-    {
-        Guid parsed;
-        return Guid.TryParse(nicId, out parsed) && parsed == adapterId;
     }
 
     static string Capability(ConnectionProfile profile)
@@ -6034,6 +6979,8 @@ sealed class WindowsPlatform : IWindows
             managerEpoch++;
             managers.Clear();
         }
+        // Outside the managers lock: the cache takes its own, then reads the epoch.
+        adapterCache.Clear();
     }
 
     public TetherInfo Tether(string sourceId)
@@ -6220,8 +7167,10 @@ sealed class WindowsPlatform : IWindows
             clients.Add(new ClientInfo
             {
                 Mac = mac,
-                Name = names.Where(h => h.Type == HostNameType.DomainName)
-                    .Select(h => h.DisplayName).FirstOrDefault() ?? "",
+                // A device names itself, so its name is cleaned before it's shown.
+                Name = ClientSanitizer.SanitizeDisplayName(names
+                    .Where(h => h.Type == HostNameType.DomainName)
+                    .Select(h => h.DisplayName).FirstOrDefault()),
                 Address = address ?? ""
             });
         }
@@ -6236,7 +7185,10 @@ sealed class WindowsPlatform : IWindows
                 if (!Diagnostics.FromHotspot(client.Address, gateway)) { continue; }
                 named = ParseHostsIcs(ReadHostsIcs(), gateway);
             }
-            if (named.TryGetValue(client.Address, out var name)) { client.Name = name; }
+            if (named.TryGetValue(client.Address, out var name))
+            {
+                client.Name = ClientSanitizer.SanitizeDisplayName(name);
+            }
         }
         return clients;
     }
@@ -6635,9 +7587,14 @@ sealed class WindowsPlatform : IWindows
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)));
 
-    internal static string LogFolder(bool admin, string programFiles, string localAppData) =>
-        Path.Combine(admin && NativeCore.LocalRoot(programFiles) ? programFiles : localAppData,
-            "OneClickHotspot");
+    // Null, so nothing is logged, when that folder isn't on a local drive. An elevated
+    // copy never falls back to the user's folder. NativeCore isn't asked, so logging
+    // never loads the native library.
+    internal static string LogFolder(bool admin, string programFiles, string localAppData)
+    {
+        string root = admin ? programFiles : localAppData;
+        return LocalPath.IsLocalRoot(root) ? Path.Combine(root, "OneClickHotspot") : null;
+    }
 
     public void Open(string target)
     {
@@ -6762,7 +7719,7 @@ sealed class WindowsPlatform : IWindows
     // The helper's command line: each operation a word from Admin's list, nothing else.
     internal static string AdminArguments(IList<string> ops)
     {
-        if (ops == null || ops.Count == 0 || !ops.All(Admin.Valid))
+        if (!Admin.ValidBatch(ops))
         {
             throw new ArgumentException("Only the app's own repairs can run as administrator.");
         }

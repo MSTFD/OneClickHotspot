@@ -194,8 +194,11 @@ sealed class FakeWindows : IWindows
         return new TetherResult { Status = StopStatus };
     }
 
+    public int AccessPointReads;
+
     public AccessPoint ReadAccessPoint(string sourceId)
     {
+        System.Threading.Interlocked.Increment(ref AccessPointReads);
         if (ApGate != null)
         {
             ApEntered?.Set();
@@ -529,6 +532,306 @@ public class ControllerTests
     }
 
     int Starts => os.Calls.Count(c => c.StartsWith("start"));
+
+    const long HalfHour = 30 * 60_000L;
+    const string AutoOffEvent = "Auto-off: turned the hotspot off.";
+
+    [Theory]
+    [InlineData(0, null)]
+    [InlineData(30, "30")]
+    [InlineData(60, "60")]
+    [InlineData(120, "120")]
+    [InlineData(240, "240")]
+    [InlineData(-30, null)]
+    [InlineData(1, null)]
+    [InlineData(90, null)]
+    [InlineData(int.MaxValue, null)]
+    public void AutoOffPersistsOnlySupportedDurations(int minutes, string stored)
+    {
+        Assert.Equal(0, hotspot.AutoOffMinutes);
+        hotspot.SetAutoOffMinutes(60);
+        hotspot.SetAutoOffMinutes(minutes);
+        Assert.Equal(stored, os.ReadSetting("autoOff"));
+        Assert.Equal(stored == null ? 0 : minutes, hotspot.AutoOffMinutes);
+        Assert.Equal(hotspot.AutoOffMinutes, new HotspotController(os, clock).AutoOffMinutes);
+        Assert.Null(hotspot.AutoOffAt);
+        Assert.Empty(os.Calls);
+    }
+
+    [Fact]
+    public async Task InvalidSavedDurationsAreIgnoredAndDeniedWritesApplyForThisSessionOnly()
+    {
+        foreach (string value in new[] { "030", "30 ", "+30", "60.0", "15", "99999999999" })
+        {
+            os.Settings["autoOff"] = value;
+            Assert.Equal(0, new HotspotController(os, clock).AutoOffMinutes);
+        }
+        os.Settings.Clear();
+        os.SettingsFail = true;
+        await hotspot.TurnOn();
+        hotspot.SetAutoOffMinutes(30);
+        Assert.Equal(HalfHour, hotspot.AutoOffRemainingMs);
+        Assert.Contains("until the app closes", hotspot.Message);
+        Assert.Empty(os.Settings);
+        hotspot.SetAutoOffMinutes(0);
+        Assert.Null(hotspot.AutoOffAt);
+        Assert.True(hotspot.Wanted);
+    }
+
+    [Fact]
+    public async Task AutoOffStartsWhenAnExistingHotspotIsFoundAndClearsOnExternalStop()
+    {
+        hotspot.SetAutoOffMinutes(30);
+        clock.Ms = 42_000;
+        os.TetherNow.State = TetherState.On;
+        await hotspot.Poll();
+        Assert.Equal(HalfHour, hotspot.AutoOffRemainingMs);
+        Assert.False(hotspot.Wanted);
+        clock.Ms += 1_000;
+        os.TetherNow.State = TetherState.Off;
+        await hotspot.Poll();
+        Assert.Null(hotspot.AutoOffAt);
+        Assert.Equal(0, hotspot.AutoOffRemainingMs);
+        Assert.Empty(os.Calls);
+        await hotspot.TurnOn();
+        Assert.Equal(HalfHour, hotspot.AutoOffRemainingMs);
+        await hotspot.TurnOff();
+        Assert.Null(hotspot.AutoOffAt);
+        Assert.Equal("30", os.Settings["autoOff"]);
+    }
+
+    [Fact]
+    public async Task EachAutoOffStepCountsTheLargerForwardClockDelta()
+    {
+        var origin = new DateTime(2026, 12, 12, 8, 0, 0, DateTimeKind.Utc);
+        clock.UtcAhead = origin.Ticks / TimeSpan.TicksPerMillisecond;
+        hotspot.SetAutoOffMinutes(30);
+        await hotspot.TurnOn();
+        Assert.Equal(origin.AddMinutes(30), hotspot.AutoOffAt);
+        await hotspot.Poll();
+        hotspot.Suspending();
+        clock.Ms += 2_000;
+        clock.UtcAhead += 598_000;
+        hotspot.Resumed();
+        Assert.Equal(1_200_000, hotspot.AutoOffRemainingMs);
+        Assert.Equal(origin.AddMinutes(30), hotspot.AutoOffAt);
+        clock.Ms += 60_000;
+        clock.UtcAhead -= 180_000;
+        await hotspot.Poll();
+        Assert.Equal(1_140_000, hotspot.AutoOffRemainingMs);
+        Assert.Equal(origin.AddMinutes(27), hotspot.AutoOffAt);
+        clock.Ms += 1_000;
+        clock.UtcAhead += 2_000;
+        await hotspot.Poll();
+        Assert.Equal(1_137_000, hotspot.AutoOffRemainingMs);
+        Assert.Equal(origin.AddMinutes(27), hotspot.AutoOffAt);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SleepingThroughExpiryCancelsRecoveryBeforeTheFirstWakePoll(bool stillOn)
+    {
+        hotspot.SetAutoOffMinutes(30);
+        await hotspot.TurnOn();
+        await hotspot.Poll();
+        hotspot.Suspending();
+        if (!stillOn) { os.TetherNow.State = TetherState.Off; }
+        clock.UtcAhead += HalfHour + 1;
+        hotspot.Resumed();
+        Assert.False(hotspot.Wanted);
+        Assert.Null(hotspot.AutoOffAt);
+        Assert.Equal(new[] { "start {eth}" }, os.Calls);
+        await hotspot.Poll();
+        Assert.Equal(TetherState.Off, os.TetherNow.State);
+        os.ChangeNetwork();
+        await Run(66);
+        Assert.Equal(HotspotStatus.Off, hotspot.Status);
+        Assert.Equal(stillOn ? new[] { "start {eth}", "stop" } : new[] { "start {eth}" }, os.Calls);
+        Assert.Single(os.LogLines, line => line == AutoOffEvent);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExpiryAtThePollBoundaryBeatsIdleRecoveryAndSwitchesToFastPolling(bool idle)
+    {
+        hotspot.SetAutoOffMinutes(30);
+        await hotspot.TurnOn();
+        await hotspot.Poll();
+        clock.Ms = HalfHour - 20_001;
+        await hotspot.Poll();
+        Assert.True(hotspot.Steady);
+        clock.Ms++;
+        Assert.False(hotspot.Steady);
+        clock.Ms = HalfHour - 1;
+        await hotspot.Poll();
+        Assert.False(hotspot.Steady);
+        Assert.True(hotspot.Wanted);
+        if (idle)
+        {
+            os.PowerSavingOn = true;
+            os.TetherNow.State = TetherState.Off;
+        }
+        clock.Ms++;
+        await hotspot.Poll();
+        Assert.False(hotspot.Wanted);
+        Assert.Null(hotspot.AutoOffAt);
+        Assert.Equal(HotspotStatus.Off, hotspot.Status);
+        await Run(66);
+        Assert.Equal(idle ? new[] { "start {eth}" } : new[] { "start {eth}", "stop" }, os.Calls);
+        Assert.Single(os.LogLines, line => line == AutoOffEvent);
+    }
+
+    [Fact]
+    public async Task SourceChangesAndNetworkSavesKeepTheDeadlineAndWarnOnlyOnce()
+    {
+        AddWifi();
+        hotspot.SetAutoOffMinutes(30);
+        await hotspot.TurnOn();
+        var deadline = hotspot.AutoOffAt;
+        clock.Ms = 60_000;
+        Assert.Null(await hotspot.ChooseSource("{wifi}")); // Cycle
+        Assert.Equal(deadline, hotspot.AutoOffAt);
+        clock.Ms += 60_000;
+        os.SourceList[1].Internet = false;
+        await hotspot.Poll(); // Follow the fallback to Ethernet.
+        Assert.Equal(deadline, hotspot.AutoOffAt);
+        Assert.Equal(new[] { "start {eth}", "stop", "start {wifi}", "stop", "start {eth}" },
+            os.Calls);
+        const string warning = "Auto-off will turn the hotspot off in 5 minutes.";
+        clock.Ms = HalfHour - 300_001;
+        await hotspot.Poll();
+        Assert.NotEqual(warning, hotspot.Message);
+        clock.Ms++;
+        await hotspot.Poll();
+        Assert.Equal(warning, hotspot.Message);
+        clock.Ms++;
+        Assert.Null(await hotspot.SaveNetwork("Changed", "new-password"));
+        Assert.Equal(3, os.Calls.Count(c => c == "stop"));
+        Assert.Equal(4, Starts);
+        Assert.Equal(deadline, hotspot.AutoOffAt);
+        Assert.Equal(299_999, hotspot.AutoOffRemainingMs);
+        Assert.Equal("Saved the hotspot settings.", hotspot.Message);
+        await Run(30);
+        Assert.Equal("Saved the hotspot settings.", hotspot.Message);
+        Assert.Equal(deadline, hotspot.AutoOffAt);
+    }
+
+    [Fact]
+    public async Task ExpiryWhileStoppingForACyclePreventsTheRestart()
+    {
+        hotspot.SetAutoOffMinutes(30);
+        await hotspot.TurnOn();
+        os.StopGate = new TaskCompletionSource<bool>();
+        var changing = hotspot.ChooseSource("{eth}");
+        Assert.False(changing.IsCompleted);
+        clock.Ms = HalfHour;
+        os.StopGate.SetResult(true);
+        await changing;
+        await hotspot.Poll();
+        Assert.False(hotspot.Wanted);
+        Assert.Equal(HotspotStatus.Off, hotspot.Status);
+        Assert.Equal(new[] { "start {eth}", "stop" }, os.Calls);
+        Assert.Single(os.LogLines, line => line == AutoOffEvent);
+    }
+
+    [Fact]
+    public async Task RecoveryWaitingForInternetDoesNotRestartAfterTheDeadline()
+    {
+        hotspot.SetAutoOffMinutes(30);
+        await hotspot.TurnOn();
+        await hotspot.Poll();
+        clock.Ms = HalfHour - 1_000;
+        os.TetherNow.State = TetherState.Off;
+        os.SourceList[0].Internet = false;
+        clock.Tick = () => os.SourceList[0].Internet = true;
+        await hotspot.Poll();
+        Assert.True(clock.Ms >= HalfHour);
+        Assert.Equal(new[] { "start {eth}" }, os.Calls);
+        Assert.False(hotspot.Wanted);
+        Assert.Equal(TetherState.Off, os.TetherNow.State);
+    }
+
+    [Fact]
+    public async Task AFailedAutoOffDoesNotLogSuccessOrGiveTheRadioAnotherHalfHour()
+    {
+        hotspot.SetAutoOffMinutes(30);
+        await hotspot.TurnOn();
+        clock.Ms = HalfHour;
+        os.StopStatus = "OperationInProgress";
+        await hotspot.Poll();
+        Assert.False(hotspot.Wanted);
+        Assert.Equal(TetherState.On, os.TetherNow.State);
+        bool loggedSuccess = os.LogLines.Contains(AutoOffEvent);
+        os.StopStatus = "Success";
+        await hotspot.Poll();
+        Assert.False(loggedSuccess, "Logged a successful auto-off while the radio was still on.");
+        Assert.Equal(TetherState.Off, os.TetherNow.State);
+        Assert.Single(os.LogLines, line => line == AutoOffEvent);
+    }
+
+    [Fact]
+    public async Task HeadlessOnOffAndToggleActOnTheActualHotspot()
+    {
+        async Task Command(byte command, bool on)
+        {
+            Assert.Equal(LocalCommandPipe.ReplyOk, await hotspot.RunHeadlessCommand(command));
+            Assert.Equal(on, hotspot.Wanted);
+            Assert.Equal(on ? HotspotStatus.On : HotspotStatus.Off, hotspot.Status);
+            Assert.Equal(on ? TetherState.On : TetherState.Off, os.TetherNow.State);
+        }
+        await Command(LocalCommandPipe.CmdOn, true);
+        await Command(LocalCommandPipe.CmdOff, false);
+        await Command(LocalCommandPipe.CmdToggle, true);
+        await Command(LocalCommandPipe.CmdToggle, false);
+        os.TetherNow.State = TetherState.On; // Started elsewhere, before the next poll.
+        await Command(LocalCommandPipe.CmdToggle, false);
+        Assert.Equal(new[] { "start {eth}", "stop", "start {eth}", "stop", "stop" }, os.Calls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HeadlessStartsNeverPromptOrWaitForInternet(bool interactive)
+    {
+        int prompts = 0;
+        var ask = hotspot.Ask = _ => { prompts++; return Task.FromResult(true); };
+        hotspot.Interactive = interactive;
+        os.SourceList[0].Cost = "Fixed";
+        Assert.Equal(LocalCommandPipe.ReplyMetered,
+            await hotspot.RunHeadlessCommand(LocalCommandPipe.CmdOn));
+        Assert.True(hotspot.MeteredBlocked);
+        Assert.False(hotspot.Wanted);
+        Assert.Empty(os.Settings);
+        os.SourceList.Clear();
+        os.InternetId = null;
+        Assert.Equal(LocalCommandPipe.ReplyFailed,
+            await hotspot.RunHeadlessCommand(LocalCommandPipe.CmdToggle));
+        Assert.False(hotspot.MeteredBlocked);
+        Assert.False(hotspot.Wanted);
+        Assert.Empty(os.Calls);
+        Assert.Equal(0, clock.Ms);
+        Assert.Equal(0, prompts);
+        Assert.Same(ask, hotspot.Ask);
+        Assert.Equal(interactive, hotspot.Interactive);
+    }
+
+    [Fact]
+    public async Task AHeadlessCommandCannotQueueBehindABusyStart()
+    {
+        Assert.Equal(LocalCommandPipe.ReplyFailed, await hotspot.RunHeadlessCommand(0xff));
+        Assert.Empty(os.Calls);
+        os.StartGate = new TaskCompletionSource<bool>();
+        var start = hotspot.TurnOn();
+        Assert.True(hotspot.Busy);
+        Assert.Equal(LocalCommandPipe.ReplyBusy,
+            await hotspot.RunHeadlessCommand(LocalCommandPipe.CmdOff));
+        os.StartGate.SetResult(true);
+        await start;
+        Assert.True(hotspot.Wanted);
+        Assert.Equal(new[] { "start {eth}" }, os.Calls);
+    }
 
     [Fact]
     public async Task TurnOnStartsTheHotspot()
@@ -1695,8 +1998,10 @@ public class AdminTests
     {
         int failed = Admin.Execute(os, new[] { @"device-restart USB\OTHER", "service:Spooler",
             "device-restart" });
-        Assert.Equal(0b011, failed);
-        Assert.Equal(new[] { "restart-device" }, os.Calls);
+        Assert.Equal(-1, failed);
+        Assert.Equal(-1, Admin.Execute(os, new[] { "device-restart", "service:icssvc",
+            "device-restart" }));
+        Assert.Empty(os.Calls);
     }
 
     [Fact]
@@ -1708,7 +2013,13 @@ public class AdminTests
             "service-stop:ipnat", "service-stop:SharedAccess", "device-restart ",
             "driver-restart ipnat", "service icssvc", "Service:icssvc", "service:icssvc ",
             "device-restart " + os.Adapter.InstanceId };
-        Assert.Equal((1 << ops.Length) - 1, Admin.Execute(os, ops));
+        Assert.Equal(-1, Admin.Execute(os, ops));
+        // Check every spelling independently, including after a valid first operation.
+        foreach (var verb in ops)
+        {
+            Assert.Equal(-1, Admin.Execute(os, new[] { "driver-restart:ipnat", verb }));
+        }
+        Assert.Equal(-1, Admin.Execute(os, new[] { "driver-restart:ipnat", "driver-restart:ipnat" }));
         Assert.Empty(os.Calls);
     }
 

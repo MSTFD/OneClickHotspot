@@ -828,3 +828,67 @@ fn neighbor_selection_prefers_subnet_then_reachability_and_deduplicates_mac() {
         rows.reverse();
     }
 }
+
+#[test]
+fn guid_text_is_36_lowercase_hex_characters_in_field_order() {
+    use crate::windows::guid_text;
+    use windows_sys::core::GUID;
+    for (data1, data2, data3, data4, expected) in [
+        (0, 0, 0, [0; 8], "00000000-0000-0000-0000-000000000000"),
+        (
+            u32::MAX,
+            u16::MAX,
+            u16::MAX,
+            [0xff; 8],
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        ),
+        (
+            0x0123_4567,
+            0x89ab,
+            0xcdef,
+            [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe],
+            "01234567-89ab-cdef-1032-547698badcfe",
+        ),
+        // Small values keep their leading zeros in every field.
+        (
+            1,
+            2,
+            3,
+            [4, 5, 6, 7, 8, 9, 10, 11],
+            "00000001-0002-0003-0405-060708090a0b",
+        ),
+    ] {
+        let text = guid_text(&GUID {
+            data1,
+            data2,
+            data3,
+            data4,
+        });
+        assert_eq!(text, expected);
+        assert_eq!(text.len(), 36);
+    }
+}
+
+#[test]
+fn driver_date_is_zero_padded_or_empty_when_too_wide() {
+    use crate::windows::format_driver_date;
+    for (year, month, day, expected) in [
+        (2026, 1, 2, "2026-01-02"),
+        (2026, 12, 31, "2026-12-31"),
+        (0, 0, 0, "0000-00-00"),
+        (1999, 9, 9, "1999-09-09"),
+        (9999, 99, 99, "9999-99-99"),
+        (10000, 1, 1, ""),
+        (2026, 100, 1, ""),
+        (2026, 1, 100, ""),
+        (u16::MAX, 1, 1, ""),
+        (2026, u16::MAX, 1, ""),
+        (2026, 1, u16::MAX, ""),
+    ] {
+        assert_eq!(
+            format_driver_date(year, month, day),
+            expected,
+            "{year} {month} {day}"
+        );
+    }
+}

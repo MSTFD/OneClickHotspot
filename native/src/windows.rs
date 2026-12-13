@@ -46,21 +46,23 @@ pub(crate) fn copy_text<const N: usize>(destination: &mut [u16; N], value: &str)
     }
     destination[pos] = 0;
 }
-fn guid_text(g: &GUID) -> String {
-    format!(
-        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        g.data1,
-        g.data2,
-        g.data3,
-        g.data4[0],
-        g.data4[1],
-        g.data4[2],
-        g.data4[3],
-        g.data4[4],
-        g.data4[5],
-        g.data4[6],
-        g.data4[7]
-    )
+pub(crate) fn guid_text(g: &GUID) -> String {
+    fn hex(out: &mut [u8], bytes: &[u8]) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let (pairs, _) = out.as_chunks_mut::<2>();
+        for (pair, &byte) in pairs.iter_mut().zip(bytes) {
+            pair[0] = HEX[(byte >> 4) as usize];
+            pair[1] = HEX[(byte & 15) as usize];
+        }
+    }
+
+    let mut text = [b'-'; 36];
+    hex(&mut text[..8], &g.data1.to_be_bytes());
+    hex(&mut text[9..13], &g.data2.to_be_bytes());
+    hex(&mut text[14..18], &g.data3.to_be_bytes());
+    hex(&mut text[19..23], &g.data4[..2]);
+    hex(&mut text[24..], &g.data4[2..]);
+    String::from_utf8(text.to_vec()).unwrap_or_default()
 }
 
 // Win32 describes trailing arrays as [T; 1] even when a table has zero rows.
@@ -799,6 +801,24 @@ fn driver_string(set: HDEVINFO, device: &SP_DEVINFO_DATA, property: &DEVPROPKEY)
         String::new()
     }
 }
+pub(crate) fn format_driver_date(year: u16, month: u16, day: u16) -> String {
+    fn decimal(out: &mut [u8], mut value: u16) {
+        for digit in out.iter_mut().rev() {
+            *digit = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+    }
+
+    // Treat dates too wide for YYYY-MM-DD as unavailable instead of truncating them.
+    if year > 9999 || month > 99 || day > 99 {
+        return String::new();
+    }
+    let mut text = [b'-'; 10];
+    decimal(&mut text[..4], year);
+    decimal(&mut text[5..7], month);
+    decimal(&mut text[8..], day);
+    String::from_utf8(text.to_vec()).unwrap_or_default()
+}
 fn driver_date(set: HDEVINFO, device: &SP_DEVINFO_DATA) -> String {
     let mut date = FILETIME::default();
     let mut kind = 0;
@@ -818,7 +838,7 @@ fn driver_date(set: HDEVINFO, device: &SP_DEVINFO_DATA) -> String {
         && kind == DEVPROP_TYPE_FILETIME
         && unsafe { FileTimeToSystemTime(&date, &mut time) } != 0
     {
-        format!("{:04}-{:02}-{:02}", time.wYear, time.wMonth, time.wDay)
+        format_driver_date(time.wYear, time.wMonth, time.wDay)
     } else {
         String::new()
     }

@@ -122,6 +122,211 @@ public class NativeCoreTests
         }
     }
 
+    static string NewPruneScratch()
+    {
+        string scratch = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+            "prune-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(scratch);
+        return scratch;
+    }
+
+    static string CacheFolder(string root, string name, params string[] files)
+    {
+        string folder = Path.Combine(root, name);
+        Directory.CreateDirectory(folder);
+        foreach (string file in files)
+        {
+            File.WriteAllText(Path.Combine(folder, file), file);
+        }
+        return folder;
+    }
+
+    static void CreateJunction(string junction, string target)
+    {
+        var start = new ProcessStartInfo("cmd.exe",
+            "/c mklink /J \"" + junction + "\" \"" + target + "\"")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        using (var process = Process.Start(start))
+        {
+            Assert.True(process.WaitForExit(30000), "mklink timed out.");
+            Assert.Equal(0, process.ExitCode);
+        }
+        Assert.True((File.GetAttributes(junction) & FileAttributes.ReparsePoint) != 0);
+    }
+
+    [Fact]
+    public void PruneRemovesStaleDigestFoldersAndKeepsTheCurrentOne()
+    {
+        string root = NewPruneScratch();
+        try
+        {
+            string digest = string.Concat(Enumerable.Repeat("abcdef01", 8));
+            string current = CacheFolder(root, digest, "hotspot_core.dll", "left.tmp");
+            string stale = CacheFolder(root, new string('1', 64), "hotspot_core.dll",
+                "0123.tmp", "OTHER.TMP");
+            string upper = CacheFolder(root, new string('F', 64), "HOTSPOT_CORE.DLL");
+            string empty = CacheFolder(root, new string('2', 64));
+
+            NativeCore.PruneOldCaches(root, digest.ToUpperInvariant());
+
+            Assert.False(Directory.Exists(stale));
+            Assert.False(Directory.Exists(upper));
+            Assert.False(Directory.Exists(empty));
+            Assert.Equal("hotspot_core.dll",
+                File.ReadAllText(Path.Combine(current, "hotspot_core.dll")));
+            Assert.True(File.Exists(Path.Combine(current, "left.tmp")));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public void PruneIgnoresFoldersNotNamedByADigest()
+    {
+        string root = NewPruneScratch();
+        try
+        {
+            var kept = new[] { "abc", new string('a', 63), new string('a', 65), new string('g', 64),
+                    new string('a', 63) + "-" }
+                .Select(name => CacheFolder(root, name, "hotspot_core.dll", "left.tmp"))
+                .ToArray();
+            string control = CacheFolder(root, new string('1', 64), "hotspot_core.dll");
+
+            NativeCore.PruneOldCaches(root, new string('0', 64));
+
+            Assert.False(Directory.Exists(control));
+            foreach (string folder in kept)
+            {
+                Assert.True(File.Exists(Path.Combine(folder, "hotspot_core.dll")), folder);
+                Assert.True(File.Exists(Path.Combine(folder, "left.tmp")), folder);
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public void PruneNeverRemovesUnknownFilesOrSubfolders()
+    {
+        string root = NewPruneScratch();
+        try
+        {
+            string extra = CacheFolder(root, new string('1', 64), "hotspot_core.dll",
+                "notes.txt", "hotspot_core.dll.bak");
+            string nested = CacheFolder(root, new string('2', 64), "hotspot_core.dll");
+            string inner = CacheFolder(nested, "user", "hotspot_core.dll", "left.tmp");
+
+            NativeCore.PruneOldCaches(root, new string('0', 64));
+
+            Assert.False(File.Exists(Path.Combine(extra, "hotspot_core.dll")));
+            Assert.Equal("notes.txt", File.ReadAllText(Path.Combine(extra, "notes.txt")));
+            Assert.True(File.Exists(Path.Combine(extra, "hotspot_core.dll.bak")));
+            Assert.True(File.Exists(Path.Combine(nested, "hotspot_core.dll")));
+            Assert.True(File.Exists(Path.Combine(inner, "hotspot_core.dll")));
+            Assert.True(File.Exists(Path.Combine(inner, "left.tmp")));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public void PruneNeverFollowsAJunctionNamedByADigest()
+    {
+        string scratch = NewPruneScratch();
+        string root = Path.Combine(scratch, "native");
+        string junction = Path.Combine(root, new string('1', 64));
+        try
+        {
+            Directory.CreateDirectory(root);
+            string canary = CacheFolder(scratch, "canary", "hotspot_core.dll", "sentinel.tmp");
+            string control = CacheFolder(root, new string('2', 64), "hotspot_core.dll");
+            CreateJunction(junction, canary);
+
+            NativeCore.PruneOldCaches(root, new string('0', 64));
+
+            Assert.False(Directory.Exists(control));
+            Assert.True(Directory.Exists(junction));
+            Assert.Equal("hotspot_core.dll",
+                File.ReadAllText(Path.Combine(canary, "hotspot_core.dll")));
+            Assert.Equal("sentinel.tmp",
+                File.ReadAllText(Path.Combine(canary, "sentinel.tmp")));
+        }
+        finally
+        {
+            if (Directory.Exists(junction))
+            {
+                Directory.Delete(junction, false);
+            }
+            Directory.Delete(scratch, true);
+        }
+    }
+
+    [Fact]
+    public void PruneSkipsALockedCacheAndContinuesWithTheNext()
+    {
+        string root = NewPruneScratch();
+        try
+        {
+            // NTFS lists names in order, so the locked folder is visited first.
+            string locked = CacheFolder(root, new string('1', 64), "hotspot_core.dll");
+            string free = CacheFolder(root, new string('2', 64), "hotspot_core.dll");
+            string path = Path.Combine(locked, "hotspot_core.dll");
+            using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                NativeCore.PruneOldCaches(root, new string('0', 64));
+            }
+            Assert.Equal("hotspot_core.dll", File.ReadAllText(path));
+            Assert.False(Directory.Exists(free));
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
+    public void PruneIgnoresUnusableOrRedirectedRoots()
+    {
+        string scratch = NewPruneScratch();
+        string junction = Path.Combine(scratch, "redirect");
+        try
+        {
+            string root = Path.Combine(scratch, "native");
+            Directory.CreateDirectory(root);
+            string stale = CacheFolder(root, new string('1', 64), "hotspot_core.dll");
+            string file = Path.Combine(scratch, "file");
+            File.WriteAllText(file, "file");
+            CreateJunction(junction, root);
+
+            // The root-relative and \\?\ forms name the real folder but must be refused.
+            foreach (string input in new[] { null, "", "native", "C:native", root.Substring(2),
+                @"\\?\" + root, @"\\localhost\share\native", file,
+                Path.Combine(scratch, "missing"), "C:\\bad|<>name", junction })
+            {
+                NativeCore.PruneOldCaches(input, new string('0', 64));
+                Assert.True(File.Exists(Path.Combine(stale, "hotspot_core.dll")), input);
+            }
+            Assert.False(Directory.Exists(Path.Combine(scratch, "missing")));
+        }
+        finally
+        {
+            if (Directory.Exists(junction))
+            {
+                Directory.Delete(junction, false);
+            }
+            Directory.Delete(scratch, true);
+        }
+    }
+
     [Fact]
     public void AdapterAndRouteQueriesAreReadOnlyAndUseConsistentFlags()
     {
@@ -339,5 +544,47 @@ public class NativeCoreTests
         Assert.False(checks.IsCompleted);
         os.ReadGate.SetResult(true);
         Assert.Equal(20, (await checks).Count);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("extract.tmp")]
+    [InlineData("hotspot_core.dll")]
+    public void PruneGraceProtectsTheWholeFolderUntilItsLastWriteAgesOut(string recentFile)
+    {
+        string root = NewPruneScratch();
+        try
+        {
+            var now = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+            var minAge = TimeSpan.FromMinutes(10);
+            var old = now - minAge - TimeSpan.FromMinutes(1);
+            var recent = now - minAge + TimeSpan.FromMinutes(1);
+            string current = new string('0', 64);
+            string[] files = { "hotspot_core.dll", "extract.tmp" };
+            string active = CacheFolder(root, new string('1', 64), files);
+            string stale = CacheFolder(root, new string('2', 64), files);
+            foreach (string directory in new[] { active, stale })
+            {
+                foreach (string file in files)
+                {
+                    File.SetLastWriteTimeUtc(Path.Combine(directory, file),
+                        directory == active && file == recentFile ? recent : old);
+                }
+                // Set this last so a fresh directory cannot hide a missing file-age check.
+                Directory.SetLastWriteTimeUtc(directory,
+                    directory == active && recentFile == null ? recent : old);
+            }
+
+            NativeCore.PruneOldCaches(root, current, minAge, now);
+            Assert.False(Directory.Exists(stale));
+            foreach (string file in files)
+            {
+                Assert.Equal(file, File.ReadAllText(Path.Combine(active, file)));
+            }
+
+            NativeCore.PruneOldCaches(root, current, minAge, now.AddMinutes(2));
+            Assert.Empty(Directory.GetFileSystemEntries(root));
+        }
+        finally { Directory.Delete(root, true); }
     }
 }

@@ -8,6 +8,30 @@ using Xunit;
 public class HardeningTests
 {
     [Fact]
+    public async Task RepeatingHeadlessOnCannotDisableMeteredNetworkMonitoring()
+    {
+        var os = new FakeWindows();
+        var clock = new FakeClock();
+        var controller = new HotspotController(os, clock);
+        await controller.TurnOn();
+        await controller.Poll();
+        Assert.Equal(LocalCommandPipe.ReplyOk,
+            await controller.RunHeadlessCommand(LocalCommandPipe.CmdOn));
+        int prompts = 0;
+        controller.Ask = _ => { prompts++; return Task.FromResult(false); };
+        os.SourceList[0].Cost = "Fixed";
+        os.SourceList[0].NetworkId = "{new-metered-network}";
+        os.ChangeNetwork();
+        clock.Ms += 3000;
+        await controller.Poll();
+        clock.Ms += 30000;
+        await controller.Poll();
+        Assert.Equal(1, prompts);
+        Assert.False(controller.Wanted);
+        Assert.Equal(new[] { "start {eth}", "stop" }, os.Calls);
+    }
+
+    [Fact]
     public async Task ARejectedPasswordChangeCannotRestartWithThePreviousPassword()
     {
         var os = new FakeWindows { KeepsAp = false };
@@ -195,7 +219,7 @@ public class HardeningTests
         var os = new FakeWindows();
         os.Adapter.InstanceId = id;
         Assert.Equal(1, Admin.Execute(os, new[] { "device-restart" }));
-        Assert.Equal(1, Admin.Execute(os, new[] { "device-restart " + id }));
+        Assert.Equal(-1, Admin.Execute(os, new[] { "device-restart " + id }));
         Assert.Empty(os.Calls);
     }
 

@@ -26,8 +26,9 @@ The UI tests also verify password hiding on focus loss and the safe default
 button for the driver-repair confirmation.
 
 Run with `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test`.
-It builds the Rust core for x86, x64 and ARM64, runs 24 Rust tests on the host
-architecture (x64 or ARM64), then runs the net48 xUnit suite excluding `HardwareTests`.
+It builds the Rust core for x86, x64 and ARM64, runs 26 Rust tests on the host
+architecture (x64 or ARM64), then runs the net48 xUnit suite (including
+`tests/SecurityCliTests.cs`) excluding `HardwareTests`.
 `cargo fmt --check` and `cargo clippy --release --locked --target
 x86_64-pc-windows-msvc --all-targets -- -D warnings` also pass in `native/`.
 
@@ -167,7 +168,24 @@ Each test sets up the fault in `FakeWindows`, runs the check, and asserts four t
   follow Windows on activation and network changes; dark mode
   colors the window, banner, accent toggle and secondary text, and high contrast
   keeps the system's colors and button.
-- **Log:** rotation at the size limit, and no secrets written.
+- **Log:** rotation at the size limit, and no secrets written. A non-local log folder logs
+  nothing, an elevated copy never logs to the user's folder, and the elevated helper logs
+  nothing.
+- **Elevated helper:** an empty, oversized, unknown or repeated verb batch returns -1 with no
+  Windows call; `AdminArguments` refuses the same batches.
+- **Command line:** `CliCommand.Parse` covers each switch and invalid input (exit 2).
+  `RunHeadlessCommand` maps on, off and toggle to replies 0, 4 (metered, no one to ask), 5 (busy)
+  and 6, and never asks a question or waits for internet.
+- **Auto-off:** arming on start and on finding the hotspot on, the 5-minute warning, expiry in a
+  poll and at the next start, sleep through expiry (recovery canceled, radio stopped at the next
+  poll), the wall clock set back, a countdown kept through a connection switch and settings save,
+  and clearing on Turn off and external Off. `AutoOffAt` is fixed under `FakeClock`.
+- **New-device alert:** `ClientsComplete` only for a full list on a running hotspot; a failed
+  device read keeps Windows' count; the first complete list is a silent baseline; several joins
+  make one count-only notification; nothing is remembered once the hotspot is off.
+- **Secrets:** Generate fills a valid password without saving or revealing it and keeps WPA3;
+  `SecretTextBox` routes copy through the private clipboard and ignores cut; the copy buffer
+  is wiped; sleep hides the secrets and clears a copied password.
 - **Docs:** `docs/TROUBLESHOOTING.md` has a section for each Diagnose check, with its
   name, in Diagnose's order.
 
@@ -227,9 +245,12 @@ to an empty directory and run it, then:
 | Keyboard only | Tab reaches every control in reading order; Alt+T turns the hotspot on or off; Win+B, then Enter on the icon, opens the tray menu; in Diagnose, Tab reaches the results, and the arrow and Page keys scroll them; Esc closes Diagnose |
 | Narrator | Fields are read with their labels; a status change is read once, not every second of the countdown; a new message is read; Diagnose reads its summary, and each fix button with its check |
 | Display scaling 125%, 150%, 200% | Text is sharp; nothing is clipped; the UAC shield doesn't cover the fix button's text |
-| Multiple monitors at 150% and 200% | Moving either window across displays keeps controls, text and QR code sharp and usable |
+| Multiple monitors at 150% and 200% | Launching on or dragging `One Click Hotspot`, `Diagnose`, and `Confirm repairs` across monitors with different DPI scaling triggers `WM_DPICHANGED`, keeps fonts, controls, UAC shields, and the QR code crisp with zero overlap or clipping, and shrinks cleanly when moving back from 200% to 100% |
 | Modern Standby lid cycle | Recovery waits for the network after resume. Simply turning off a monitor does not pause recovery |
 | Capture and Magnifier | Show a test password or QR code and check recording, screenshots and Magnifier. Check capture again after hiding both |
+| Lock screen | With the new-device alert on, lock the PC and join a phone. The notification only gives a count. The tray tip never shows the network name |
+| Command line | From cmd and PowerShell, `--status`, `--on`, `--off`, `--toggle` and an invalid switch print to the console and return the documented exit codes, with the app running and not running, and with an elevated copy running (exit 5) |
+| Auto-off through sleep | Set 30 minutes, turn on, sleep for 35 minutes, wake: the hotspot stays off and the message says auto-off turned it off |
 
 This PC covers Windows 11 x64, Realtek and Ethernet. Its displays run at 100%.
 Automated layout checks simulate larger fonts and scaled controls; changing Windows'

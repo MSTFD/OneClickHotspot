@@ -999,4 +999,194 @@ public class OptimizationTests
             }
         });
     }
+
+    sealed class AdapterReads
+    {
+        public readonly FakeClock Clock = new FakeClock();
+        public long Epoch;
+        public int KindReads, DescriptionReads;
+        readonly AdapterMetadataCache cache;
+
+        public AdapterReads() { cache = new AdapterMetadataCache(Clock); }
+
+        public void Clear() => cache.Clear();
+
+        public (Dictionary<string, NativeAdapterKind> Kinds, Dictionary<string, string> Descriptions)
+            Read(bool forceRefresh = false, bool kindsOnly = false, Action duringKinds = null)
+        {
+            Dictionary<string, NativeAdapterKind> ReadKinds()
+            {
+                var kind = new NativeAdapterKind { Kind = ++KindReads };
+                duringKinds?.Invoke();
+                return new Dictionary<string, NativeAdapterKind> { ["nic"] = kind };
+            }
+            Dictionary<string, string> ReadDescriptions() =>
+                new Dictionary<string, string> { ["nic"] = "Adapter " + ++DescriptionReads };
+
+            return cache.Get(Epoch, () => Epoch, forceRefresh, ReadKinds,
+                readDescriptions: kindsOnly ? null : ReadDescriptions);
+        }
+    }
+
+    [Fact]
+    public void AdapterMetadataIsReusedUntilTheExactTtlBoundary()
+    {
+        var reads = new AdapterReads();
+        var initial = reads.Read();
+        reads.Clock.Ms += 59999;
+        var hit = reads.Read();
+        Assert.Same(initial.Kinds, hit.Kinds);
+        Assert.Same(initial.Descriptions, hit.Descriptions);
+        Assert.Equal((1, 1), (reads.KindReads, reads.DescriptionReads));
+
+        reads.Clock.Ms++;
+        var expired = reads.Read();
+        Assert.Equal(2, expired.Kinds["nic"].Kind);
+        Assert.Equal("Adapter 2", expired.Descriptions["nic"]);
+        Assert.Equal((2, 2), (reads.KindReads, reads.DescriptionReads));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AdapterMetadataRefreshesImmediatelyOnEpochChangeOrDiagnosis(bool forceRefresh)
+    {
+        var reads = new AdapterReads();
+        reads.Read();
+        if (!forceRefresh) { reads.Epoch++; }
+
+        var updated = reads.Read(forceRefresh: forceRefresh);
+        Assert.Equal(2, updated.Kinds["nic"].Kind);
+        Assert.Equal("Adapter 2", updated.Descriptions["nic"]);
+        var hit = reads.Read();
+        Assert.Same(updated.Kinds, hit.Kinds);
+        Assert.Same(updated.Descriptions, hit.Descriptions);
+        Assert.Equal((2, 2), (reads.KindReads, reads.DescriptionReads));
+    }
+
+    [Fact]
+    public void AdapterMetadataReadAcrossAnEpochChangeIsReturnedButNotCached()
+    {
+        var reads = new AdapterReads();
+        var interrupted = reads.Read(duringKinds: () => reads.Epoch++);
+        Assert.Equal(1, interrupted.Kinds["nic"].Kind);
+        Assert.Equal("Adapter 1", interrupted.Descriptions["nic"]);
+
+        var fresh = reads.Read();
+        Assert.Equal(2, fresh.Kinds["nic"].Kind);
+        Assert.Equal("Adapter 2", fresh.Descriptions["nic"]);
+        Assert.Equal((2, 2), (reads.KindReads, reads.DescriptionReads));
+    }
+
+    [Fact]
+    public void LateKindsReadCannotEvictAFinishedRefreshFromANewerEpoch()
+    {
+        var reads = new AdapterReads();
+        var slow = reads.Read(kindsOnly: true, duringKinds: () =>
+        {
+            // Finish the new epoch's read before the old one reaches the cache lock.
+            reads.Epoch++;
+            reads.Read(forceRefresh: true);
+        });
+        Assert.Equal(1, slow.Kinds["nic"].Kind);
+        var hit = reads.Read();
+        Assert.Equal(2, hit.Kinds["nic"].Kind);
+        Assert.Equal("Adapter 1", hit.Descriptions["nic"]);
+        Assert.Equal((2, 1), (reads.KindReads, reads.DescriptionReads));
+    }
+
+    [Fact]
+    public async Task LaterAdapterReadWinsEvenWhenTheFirstFullSnapshotFinishesLast()
+    {
+        // Same epoch, same clock tick, no invalidation. Only start order distinguishes them.
+        var cache = new AdapterMetadataCache(new FakeClock());
+        var aKinds = new Dictionary<string, NativeAdapterKind> { ["nic"] = new NativeAdapterKind { Kind = 1 } };
+        var bKinds = new Dictionary<string, NativeAdapterKind> { ["nic"] = new NativeAdapterKind { Kind = 2 } };
+        var aNames = new Dictionary<string, string> { ["nic"] = "A" };
+        var bNames = new Dictionary<string, string> { ["nic"] = "B" };
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (var release = new ManualResetEventSlim())
+        {
+            var first = Task.Run(() => cache.Get(0, () => 0, false, () => aKinds, () =>
+            {
+                entered.SetResult(true);
+                Assert.True(release.Wait(TimeSpan.FromSeconds(10)), "Read B did not finish.");
+                return aNames;
+            }));
+            try
+            {
+                Assert.Same(entered.Task, await Task.WhenAny(entered.Task, first, Task.Delay(10000)));
+                var second = cache.Get(0, () => 0, false, () => bKinds, () => bNames);
+                Assert.Same(bKinds, second.Kinds);
+                Assert.Same(bNames, second.Descriptions);
+                Assert.False(first.IsCompleted);
+            }
+            finally { release.Set(); }
+            var late = await first;
+            Assert.Same(aKinds, late.Kinds);
+            Assert.Same(aNames, late.Descriptions);
+            var hit = cache.Get(0, () => 0, false,
+                () => throw new InvalidOperationException("Kinds were evicted."),
+                () => throw new InvalidOperationException("Descriptions were evicted."));
+            Assert.Same(bKinds, hit.Kinds);
+            Assert.Same(bNames, hit.Descriptions);
+        }
+    }
+
+    [Fact]
+    public void LateKindsReadCannotOverwriteARefreshFromTheSameEpoch()
+    {
+        var reads = new AdapterReads();
+        Dictionary<string, NativeAdapterKind> refreshedKinds = null;
+        Dictionary<string, string> refreshedDescriptions = null;
+        var slow = reads.Read(kindsOnly: true, duringKinds: () =>
+        {
+            var refreshed = reads.Read(forceRefresh: true);
+            refreshedKinds = refreshed.Kinds;
+            refreshedDescriptions = refreshed.Descriptions;
+        });
+        Assert.Equal(1, slow.Kinds["nic"].Kind);
+        Assert.Null(slow.Descriptions);
+
+        var hit = reads.Read();
+        Assert.Same(refreshedKinds, hit.Kinds);
+        Assert.Same(refreshedDescriptions, hit.Descriptions);
+        Assert.Equal((2, 1), (reads.KindReads, reads.DescriptionReads));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AdapterMetadataReadInterruptedByClearIsReturnedButNotCached(bool forceRefresh)
+    {
+        var reads = new AdapterReads();
+        var interrupted = reads.Read(forceRefresh: forceRefresh, duringKinds: reads.Clear);
+        Assert.Equal(1, interrupted.Kinds["nic"].Kind);
+        Assert.Equal("Adapter 1", interrupted.Descriptions["nic"]);
+
+        var fresh = reads.Read();
+        Assert.Equal(2, fresh.Kinds["nic"].Kind);
+        Assert.Equal("Adapter 2", fresh.Descriptions["nic"]);
+        Assert.Equal((2, 2), (reads.KindReads, reads.DescriptionReads));
+    }
+
+    [Fact]
+    public void AdapterKindsOnlyReadsNeitherFetchNorDiscardDescriptions()
+    {
+        var reads = new AdapterReads();
+        var internet = reads.Read(kindsOnly: true);
+        Assert.Null(internet.Descriptions);
+        Assert.Equal((1, 0), (reads.KindReads, reads.DescriptionReads));
+        var sources = reads.Read();
+        Assert.Same(internet.Kinds, sources.Kinds);
+        Assert.Equal("Adapter 1", sources.Descriptions["nic"]);
+
+        Assert.Null(reads.Read(kindsOnly: true).Descriptions);
+        var updated = reads.Read(forceRefresh: true, kindsOnly: true);
+        Assert.Null(updated.Descriptions);
+        var next = reads.Read();
+        Assert.Same(updated.Kinds, next.Kinds);
+        Assert.Same(sources.Descriptions, next.Descriptions);
+        Assert.Equal((2, 1), (reads.KindReads, reads.DescriptionReads));
+    }
 }

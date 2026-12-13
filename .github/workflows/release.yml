@@ -103,13 +103,27 @@ jobs:
               if ($status -ne 'Valid') { throw "Native signature status for ${arch}: $status" }
           }
           Copy-Item docs/THIRD-PARTY-NOTICES.txt native-signed/THIRD-PARTY-NOTICES.txt -Force
-          ./native/build.ps1 -UsePrebuilt native-signed
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./native/build.ps1 -UsePrebuilt native-signed
+          if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
           ./build.ps1 build -SkipRustBuild
 
       - name: Build
         if: ${{ !(startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != '') }}
         shell: pwsh
         run: ./build.ps1 build
+
+      - name: Verify deterministic build
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        shell: pwsh
+        run: |
+          $first = (Get-FileHash -LiteralPath out/OneClickHotspot.exe -Algorithm SHA256).Hash
+          Remove-Item -LiteralPath src/bin, src/obj, native/target/embedded -Recurse -Force
+          powershell -NoProfile -ExecutionPolicy Bypass -File ./native/build.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
+          ./build.ps1 build -SkipRustBuild
+          $second = (Get-FileHash -LiteralPath out/OneClickHotspot.exe -Algorithm SHA256).Hash
+          if ($first -ne $second) { throw "Non-deterministic build: $first vs $second" }
+          Write-Output "Deterministic SHA-256: $second"
 
       - name: Stage release files
         shell: pwsh
@@ -176,7 +190,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: OneClickHotspot
           path: release
@@ -192,7 +206,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: OneClickHotspot
           path: release
