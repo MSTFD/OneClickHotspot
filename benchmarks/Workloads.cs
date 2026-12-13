@@ -96,6 +96,24 @@ public sealed class Workloads
         var clock = new FakeClock();
         var hotspot = new HotspotController(os, clock);
         Time("poll", 1000, () => { clock.Ms += 3000; hotspot.Poll().GetAwaiter().GetResult(); });
+        if (Selected("idle-hour"))
+        {
+            int reads = 0;
+            Time("idle-hour", 10, () =>
+            {
+                var idle = new FakeWindows();
+                idle.TetherNow.State = TetherState.Unknown;
+                var time = new FakeClock();
+                var hidden = new HotspotController(idle, time) { ShowsClients = false };
+                while (time.Ms < 3600000)
+                {
+                    time.Ms += hidden.Steady ? HotspotForm.SlowPollMs : HotspotForm.FastPollMs;
+                    if (time.Ms <= 3600000) { hidden.Poll().GetAwaiter().GetResult(); }
+                }
+                reads = idle.TetherReads;
+            });
+            output.WriteLine("Simulated idle hour, persistent unknown state, tether reads = " + reads);
+        }
         Time("checks", 100, () => Diagnostics.Run(os, hotspot).GetAwaiter().GetResult());
         var hosts = new byte[256];
         Time("hosts", 20, () =>

@@ -4045,10 +4045,15 @@ sealed class HotspotController
         {
             long now = clock.Ms;
             long changes = System.Threading.Interlocked.Read(ref networkChanges);
+            // Back off only after a persistent unknown has settled to idle.
+            // A network change, sharing, client monitoring or a timer stays fast.
+            bool idleUnknown = state == TetherState.Unknown && unknownSince >= 0 &&
+                Status == HotspotStatus.Off && last != TetherState.On && !WatchClients &&
+                AutoOffMinutes == 0;
             return !busy && !started && !armed && !autoOffExpired && drops.Count == 0 && now >= graceUntil &&
                 now >= lateUntil && now >= settleUntil && changes == seenChanges &&
                 (state == TetherState.On && (!Wanted || sharing == null ||
-                    changes == followedChanges) || state == TetherState.Off && !Wanted) &&
+                    changes == followedChanges) || (state == TetherState.Off || idleUnknown) && !Wanted) &&
                 (!autoOffActive || CurrentAutoOffRemainingMs(now, clock.UtcMs) > AutoOffFastMs);
         }
     }
