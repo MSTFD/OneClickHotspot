@@ -91,7 +91,7 @@ public class HardeningTests
     [InlineData(@"D:\App Data", true)]
     public void NativeLibraryNeedsAFullLocalCacheRoot(string root, bool expected)
     {
-        Assert.Equal(expected, NativeCore.LocalRoot(root));
+        Assert.Equal(expected, LocalPath.IsLocalRoot(root));
     }
 
     [Fact]

@@ -11,7 +11,6 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
 
 internal enum AdapterKindCode
 {
@@ -106,20 +105,11 @@ static class NativeCore
         public uint Problem;
     }
 
-    // Do not resolve a drive-relative path against a launcher's working directory.
-    // The OS supplies a full local path for both caches.
-    internal static bool LocalRoot(string root) => root != null && root.Length >= 3 &&
-        (root[0] >= 'A' && root[0] <= 'Z' || root[0] >= 'a' && root[0] <= 'z') &&
-        root[1] == ':' && root[2] == '\\';
-
-    internal static bool LocalFinalPath(string path) => path != null && path.Length >= 7 &&
-        path.StartsWith(@"\\?\", StringComparison.Ordinal) &&
-        (path[4] >= 'A' && path[4] <= 'Z' || path[4] >= 'a' && path[4] <= 'z') &&
-        path[5] == ':' && path[6] == '\\';
+    const int MaxCoreBytes = 16 * 1024 * 1024;
 
     static void CheckCacheEntry(string path)
     {
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+        if (LocalPath.HasReparsePoint(path))
         {
             throw new IOException("The native cache contains a redirected file or folder.");
         }
@@ -148,7 +138,7 @@ static class NativeCore
                 int separator = prefix.Length + 64;
                 if (hash != null || line.Length <= separator || line[separator] != ':' || line.IndexOf('\0') >= 0 ||
                     !int.TryParse(line.Substring(separator + 1), NumberStyles.None,
-                        CultureInfo.InvariantCulture, out size) || size <= 0)
+                        CultureInfo.InvariantCulture, out size) || size <= 0 || size > MaxCoreBytes)
                 {
                     return false;
                 }
@@ -162,54 +152,81 @@ static class NativeCore
         return true;
     }
 
+    static bool Matches(byte[] hash, string digest) =>
+        BitConverter.ToString(hash).Replace("-", "") == digest;
+
     static bool Matches(Stream stream, int expectedLength, string digest)
     {
         if (stream.Length != expectedLength) { return false; }
         stream.Position = 0;
         using (var sha = new SHA256Cng())
         {
-            return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "") == digest;
+            return Matches(sha.ComputeHash(stream), digest);
         }
     }
 
     static void ExtractCore(string architecture, string path, int expectedLength, string digest,
-        bool repair = false)
+        bool repair)
     {
+        if (expectedLength <= 0 || expectedLength > MaxCoreBytes)
+            throw new InvalidDataException("Invalid Rust core length.");
         string resource = "native." + architecture + ".dll.gz";
         using (var stream = typeof(NativeCore).Assembly.GetManifestResourceStream(resource))
-        // A malformed size must not cause a large allocation before verification.
-        using (var copy = new MemoryStream(Math.Min(expectedLength, 1024 * 1024)))
         {
             if (stream == null) { throw new PlatformNotSupportedException("No Rust core for " + architecture); }
-            using (var unzip = new GZipStream(stream, CompressionMode.Decompress)) { unzip.CopyTo(copy); }
-            if (!Matches(copy, expectedLength, digest))
-            {
-                throw new InvalidDataException("The embedded Rust core does not match its manifest.");
-            }
             string temporary = Path.Combine(Path.GetDirectoryName(path), Guid.NewGuid().ToString("N") + ".tmp");
+            var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             try
             {
-                using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (file)
+                using (var unzip = new GZipStream(stream, CompressionMode.Decompress))
+                using (var sha = new SHA256Cng())
                 {
-                    copy.WriteTo(file);
-                }
-                try
-                {
-                    // Only replace a damaged entry once its replacement has passed
-                    // verification. Other instances never see a missing file.
-                    if (repair && File.Exists(path))
+                    // Hash the bounded output as it is written. The published
+                    // file is independently rechecked under the load lock.
+                    var buffer = new byte[Math.Min(expectedLength, 32768)];
+                    int remaining = expectedLength;
+                    while (remaining > 0)
                     {
-                        CheckCacheEntry(path);
-                        File.Replace(temporary, path, null);
+                        int read = unzip.Read(buffer, 0, Math.Min(remaining, buffer.Length));
+                        if (read == 0) { break; }
+                        sha.TransformBlock(buffer, 0, read, buffer, 0);
+                        file.Write(buffer, 0, read);
+                        remaining -= read;
                     }
-                    else { File.Move(temporary, path); }
+                    sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+                    if (remaining != 0 || unzip.ReadByte() != -1 || !Matches(sha.Hash, digest))
+                        throw new InvalidDataException("The embedded Rust core does not match its manifest.");
                 }
-                catch (IOException) when (File.Exists(path))
+                for (int delay = 10; ; delay *= 2)
                 {
-                    // Another instance published it. The caller verifies the winning file.
+                    try
+                    {
+                        if (repair && File.Exists(path))
+                        {
+                            CheckCacheEntry(path);
+                            File.Replace(temporary, path, null);
+                        }
+                        else { File.Move(temporary, path); }
+                        return;
+                    }
+                    catch (IOException) when (File.Exists(path))
+                    {
+                        // Another reader may still hold the damaged entry. Retry
+                        // with up to 310 ms of backoff if the entry is still bad.
+                        if (!repair) { return; }
+                        CheckCacheEntry(path);
+                        using (var winner = File.OpenRead(path))
+                            if (Matches(winner, expectedLength, digest)) { return; }
+                        if (delay > 160) { throw; }
+                        System.Threading.Thread.Sleep(delay);
+                    }
                 }
             }
-            finally { if (File.Exists(temporary)) { File.Delete(temporary); } }
+            finally
+            {
+                if (File.Exists(temporary)) { File.Delete(temporary); }
+            }
         }
     }
 
@@ -233,7 +250,7 @@ static class NativeCore
         var baseFolder = new WindowsPlatform().IsAdmin() ? Environment.SpecialFolder.ProgramFiles :
             Environment.SpecialFolder.LocalApplicationData;
         string root = Environment.GetFolderPath(baseFolder);
-        if (!LocalRoot(root))
+        if (!LocalPath.IsLocalRoot(root))
         {
             throw new IOException("Windows could not locate the native library cache.");
         }
@@ -265,8 +282,8 @@ static class NativeCore
         string[] folders;
         try
         {
-            if (string.IsNullOrEmpty(nativeRoot) || !LocalRoot(nativeRoot) || !Directory.Exists(nativeRoot) ||
-                (File.GetAttributes(nativeRoot) & FileAttributes.ReparsePoint) != 0)
+            if (!LocalPath.IsLocalRoot(nativeRoot) || !Directory.Exists(nativeRoot) ||
+                LocalPath.HasReparsePoint(nativeRoot))
             {
                 return;
             }
@@ -281,8 +298,7 @@ static class NativeCore
             {
                 string name = Path.GetFileName(sub);
                 if (string.Equals(name, currentDigest, StringComparison.OrdinalIgnoreCase) || !IsHexDigest(name) ||
-                    (File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0 ||
-                    Directory.GetDirectories(sub).Length != 0)
+                    LocalPath.HasReparsePoint(sub) || Directory.EnumerateDirectories(sub).Any())
                 {
                     continue;
                 }
@@ -297,7 +313,7 @@ static class NativeCore
                     string fileName = Path.GetFileName(file);
                     if ((fileName.Equals("hotspot_core.dll", StringComparison.OrdinalIgnoreCase) ||
                          fileName.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) &&
-                        (File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0)
+                        !LocalPath.HasReparsePoint(file))
                     {
                         File.Delete(file);
                     }
@@ -316,41 +332,46 @@ static class NativeCore
         int expectedLength, Func<FileStream, T> useCore)
     {
         string path = Path.Combine(folder, "hotspot_core.dll");
-        // A damaged or replaced copy is written again, once.
-        for (int attempt = 1; ; attempt++)
+        if (TryLoad(out T loaded)) { return loaded; }
+        // Cache hits never wait. Serialize extraction and repair per embedded
+        // digest, then check again in case another launch finished first.
+        using var gate = UserMutex.CreateCurrentUser(@"Local\OneClickHotspot.Core." + digest, out bool first);
+        if (!first)
         {
-            if (!File.Exists(path))
+            try
             {
-                ExtractCore(architecture, path, expectedLength, digest);
+                if (!gate.WaitOne(5000)) { throw new IOException("Another app is repairing the native cache."); }
             }
+            catch (System.Threading.AbandonedMutexException) { /* Recheck the previous owner's file. */ }
+        }
+        try
+        {
+            if (TryLoad(out loaded)) { return loaded; }
+            ExtractCore(architecture, path, expectedLength, digest, repair: File.Exists(path));
+            if (TryLoad(out loaded)) { return loaded; }
+            throw new InvalidDataException("The cached Rust core does not match this EXE.");
+        }
+        finally { gate.ReleaseMutex(); }
+
+        bool TryLoad(out T result)
+        {
+            result = default;
+            if (!File.Exists(path)) { return false; }
             CheckCacheEntry(path);
             // Hold a read lock while checking and loading so the bytes cannot change in between.
             using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                if (Matches(file, expectedLength, digest)) { return useCore(file); }
-                if (attempt == 2)
-                {
-                    throw new InvalidDataException("The cached Rust core does not match this EXE.");
-                }
+                if (!Matches(file, expectedLength, digest)) { return false; }
+                result = useCore(file);
+                return true;
             }
-            ExtractCore(architecture, path, expectedLength, digest, repair: true);
         }
     }
 
     static IntPtr LoadVerifiedCore(FileStream file)
     {
         // Load the final path of the exact file whose bytes we checked under the read lock.
-        var final = new StringBuilder(32767);
-        uint length = GetFinalPathNameByHandle(file.SafeFileHandle, final, (uint)final.Capacity, 0);
-        if (length == 0 || length >= final.Capacity)
-        {
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
-        string finalPath = final.ToString();
-        if (!LocalFinalPath(finalPath))
-        {
-            throw new IOException("The native library cache is not on a local drive.");
-        }
+        string finalPath = LocalPath.GetLocalFinalPath(file.SafeFileHandle);
         // Restrict dependency lookup to Windows' system directory. The CRT is linked statically.
         var loaded = LoadLibraryEx(finalPath, IntPtr.Zero, 0x800);
         if (loaded == IntPtr.Zero) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
@@ -625,9 +646,6 @@ static class NativeCore
     static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
     [DllImport("kernel32.dll")]
     static extern bool FreeLibrary(IntPtr module);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path,
-        uint length, uint flags);
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
     static extern IntPtr GetProcAddress(IntPtr module, string name);
 }

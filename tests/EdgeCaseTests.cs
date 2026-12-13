@@ -244,7 +244,7 @@ public class EdgeCaseTests : IDisposable
     [InlineData(null, false)]
     public void TheNativeLibraryLoadsOnlyFromALocalDrive(string finalPath, bool local)
     {
-        Assert.Equal(local, NativeCore.LocalFinalPath(finalPath));
+        Assert.Equal(local, LocalPath.IsLocalFinalPath(finalPath));
     }
 
     [Fact]
