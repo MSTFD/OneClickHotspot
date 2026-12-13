@@ -61,9 +61,9 @@ public sealed class Workloads
             Time("windows-diagnose", 1, () =>
                 Diagnostics.Run(windows, controller).GetAwaiter().GetResult());
             Time("windows-sources", 1, () => windows.Sources(true));
-            Time("windows-status", 3, () => windows.Tether(null));
+            Time("windows-status", 3, () => windows.Tether());
             Time("windows-internet", 1, () => windows.InternetSourceId());
-            Time("windows-network", 1, () => windows.ReadAccessPoint(null));
+            Time("windows-network", 1, () => windows.ReadAccessPoint());
             Time("windows-process", 1, () =>
             {
                 var start = new ProcessStartInfo(typeof(HotspotForm).Assembly.Location, "--status")

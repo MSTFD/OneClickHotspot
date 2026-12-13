@@ -483,7 +483,7 @@ public class NativeCoreTests
         var os = new WindowsPlatform();
         var names = new[] { "Sources", "Service", "Clients", "ReadAccessPoint", "WifiAdapter" };
         var actions = new Action[] { () => os.Sources(), () => os.Service("ipnat"),
-            () => os.Clients(null), () => os.ReadAccessPoint(null), () => os.WifiAdapter() };
+            () => os.Clients(), () => os.ReadAccessPoint(), () => os.WifiAdapter() };
         var rows = names.Select((name, index) =>
         {
             actions[index](); // Warm up JIT, WinRT and native loading.

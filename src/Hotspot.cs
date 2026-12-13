@@ -1083,7 +1083,7 @@ sealed class HotspotForm : DpiForm
         {
             try
             {
-                secret = (await os.ReadAsync(() => os.ReadAccessPoint(null))).Passphrase;
+                secret = (await os.ReadAsync(() => os.ReadAccessPoint(AccessPointRead.Credentials))).Passphrase;
             }
             catch (Exception)
             {
@@ -1271,7 +1271,7 @@ sealed class HotspotForm : DpiForm
         AccessPoint ap;
         try
         {
-            ap = await os.ReadAsync(() => os.ReadAccessPoint(null));
+            ap = await os.ReadAsync(() => os.ReadAccessPoint());
         }
         catch (Exception)
         {
@@ -1973,7 +1973,7 @@ sealed class HotspotForm : DpiForm
             try
             {
                 // A read only: no single-instance mutex, native library or window.
-                var info = new WindowsPlatform().Tether(null);
+                var info = new WindowsPlatform().Tether();
                 var status = info.State == TetherState.On ? HotspotStatus.On :
                     info.State == TetherState.Off ? HotspotStatus.Off :
                     info.State == TetherState.Transition ? HotspotStatus.Starting :
@@ -2067,7 +2067,7 @@ sealed class HotspotForm : DpiForm
                 var platform = new WindowsPlatform();
                 // Only a start needs the native library, to choose what to share.
                 if (action == CliAction.On ||
-                    action == CliAction.Toggle && platform.Tether(null).State != TetherState.On)
+                    action == CliAction.Toggle && platform.Tether().State != TetherState.On)
                 {
                     RuntimeHelpers.RunClassConstructor(typeof(NativeCore).TypeHandle);
                 }
@@ -3548,7 +3548,7 @@ static class Support
         AccessPoint ap;
         try
         {
-            ap = os.ReadAccessPoint(null);
+            ap = os.ReadAccessPoint(AccessPointRead.Credentials);
         }
         catch (Exception)
         {
@@ -3900,7 +3900,7 @@ sealed class HotspotController
         }
         if (busy) { return LocalCommandPipe.ReplyBusy; }
         bool on = cmd == LocalCommandPipe.CmdOn || cmd == LocalCommandPipe.CmdToggle &&
-            !(TurnsOff || os.Tether(null).State == TetherState.On);
+            !(TurnsOff || os.Tether().State == TetherState.On);
         // No one is there to answer a question or watch a 2 minute wait.
         var ask = Ask;
         bool interactive = Interactive;
@@ -4121,7 +4121,7 @@ sealed class HotspotController
         {
             snapshot = await os.ReadAsync(() =>
             {
-                var current = os.Tether(null);
+                var current = os.Tether();
                 bool readClients = current.State == TetherState.On &&
                     (list || watch && current.Clients > 0);
                 bool clientsFailed = false;
@@ -4129,7 +4129,7 @@ sealed class HotspotController
                 if (readClients)
                 {
                     // The state and count still stand when the list can't be read.
-                    try { clients = os.Clients(null); }
+                    try { clients = os.Clients(); }
                     catch (Exception) { clientsFailed = true; }
                 }
                 bool readInternet = retry || follow && current.State == TetherState.On;
@@ -4349,7 +4349,7 @@ sealed class HotspotController
     }
 
     // Runs on a worker: a failed DNS lookup must not block buttons or tray clicks.
-    string Unhealthy(bool hasInternet = false, string internet = null)
+    string Unhealthy(bool hasInternet, string internet)
     {
         try
         {
@@ -4429,7 +4429,7 @@ sealed class HotspotController
     async Task<string> SwitchSource(string id)
     {
         os.WriteSetting("source", id);
-        return os.Tether(null).State == TetherState.On ? await Cycle() : null;
+        return os.Tether().State == TetherState.On ? await Cycle() : null;
     }
 
     // Runs a change as the one in progress, or says to wait for the one running. Returns
@@ -4466,7 +4466,7 @@ sealed class HotspotController
                 await Switch();
             }
             busy = false;
-            state = os.Tether(null).State;
+            state = os.Tether().State;
             if (state == TetherState.On)
             {
                 // Turned on, or found on: idle time and health count from now.
@@ -4564,7 +4564,7 @@ sealed class HotspotController
     async Task RepairAll(IList<Check> fixes, Action<string> progress, Func<bool> restarting)
     {
         var driver = fixes.FirstOrDefault(c => c.Driver);
-        bool wasOn = driver != null && (Wanted || os.Tether(null).State == TetherState.On);
+        bool wasOn = driver != null && (Wanted || os.Tether().State == TetherState.On);
         var elevated = fixes.Where(c => c.FixNeedsAdmin).ToList();
         var local = fixes.Where(c => !c.FixNeedsAdmin && c.Target == null).ToList();
         var radio = local.FirstOrDefault(c => c.Mode == 2);
@@ -4657,7 +4657,7 @@ sealed class HotspotController
                 driver.Error = "The driver is running. Check Sharing allowed before testing.";
                 return;
             }
-            if (os.Tether(null).State == TetherState.On)
+            if (os.Tether().State == TetherState.On)
             {
                 await Cycle();
             }
@@ -4671,7 +4671,7 @@ sealed class HotspotController
             }
             try
             {
-                if (os.Tether(null).State == TetherState.On && !failed && Running()) { return; }
+                if (os.Tether().State == TetherState.On && !failed && Running()) { return; }
                 if (!failed && (!Wanted || Overruled))
                 {
                     driver.Error = "The hotspot startup test was canceled. " + Message;
@@ -4681,7 +4681,7 @@ sealed class HotspotController
             finally
             {
                 // Off again if it was off, unless the user has decided since.
-                if (!wasOn && !Overruled && os.Tether(null).State == TetherState.On)
+                if (!wasOn && !Overruled && os.Tether().State == TetherState.On)
                 {
                     Wanted = false;
                     await Switch();
@@ -4705,7 +4705,7 @@ sealed class HotspotController
     {
         // Use the current credentials, even if they changed since Diagnose opened. WPA2
         // isn't allowed on 6 GHz, so it takes any band.
-        var ap = await os.ReadAsync(() => os.ReadAccessPoint(null));
+        var ap = await os.ReadAsync(() => os.ReadAccessPoint());
         if (band == "TwoPointFourGigahertz" && ap.Band == band && !security)
         {
             return null;
@@ -4738,7 +4738,7 @@ sealed class HotspotController
             Update();
             return problem;
         }
-        var before = os.Tether(null).State;
+        var before = os.Tether().State;
         if (before != TetherState.On && before != TetherState.Off)
         {
             Message = "Wait until Windows reports the hotspot is on or off, then save again.";
@@ -4753,7 +4753,7 @@ sealed class HotspotController
         string error = null;
         try
         {
-            var ap = current ?? await os.ReadAsync(() => os.ReadAccessPoint(null));
+            var ap = current ?? await os.ReadAsync(() => os.ReadAccessPoint());
             band = band ?? ap.Band;
             security = security ?? ap.Security;
             // An adapter without WPA3 can't start a WPA3 hotspot; every adapter has WPA2.
@@ -4776,7 +4776,7 @@ sealed class HotspotController
                 return Message;
             }
             stopped = restart;
-            if (os.Tether(null).State != TetherState.Off)
+            if (os.Tether().State != TetherState.Off)
             {
                 return CancelSave("Windows couldn't confirm the hotspot was off. Check its settings before retrying.");
             }
@@ -4784,7 +4784,7 @@ sealed class HotspotController
             // replaced through Windows Settings while the radio was stopping.
             if (restart && current != null)
             {
-                var latest = await os.ReadAsync(() => os.ReadAccessPoint(null));
+                var latest = await os.ReadAsync(() => os.ReadAccessPoint());
                 if (latest.Ssid != current.Ssid || latest.Passphrase != current.Passphrase ||
                     latest.Security != current.Security || latest.Band != current.Band)
                 {
@@ -4795,8 +4795,8 @@ sealed class HotspotController
             ap.Passphrase = passphrase;
             ap.Band = band;
             ap.Security = security;
-            await os.WriteAccessPoint(null, ap);
-            var kept = await os.ReadAsync(() => os.ReadAccessPoint(null));
+            await os.WriteAccessPoint(ap);
+            var kept = await os.ReadAsync(() => os.ReadAccessPoint());
             error = kept.Ssid != ssid || kept.Passphrase != passphrase || kept.Band != band ||
                 kept.Security != security ? "Windows didn't keep the new hotspot settings." :
                 null;
@@ -4950,7 +4950,7 @@ sealed class HotspotController
         {
             // Not fatal: if Wi-Fi stays off, the start below says so in plain words.
         }
-        if (os.Tether(null).State == TetherState.On)
+        if (os.Tether().State == TetherState.On)
         {
             started = true;
             if (!autoOffActive) { ArmAutoOff(); }
@@ -5147,13 +5147,13 @@ sealed class HotspotController
         var result = new TetherResult();
         for (int attempt = 1; attempt <= StopAttempts; attempt++)
         {
-            if (os.Tether(null).State == TetherState.Off)
+            if (os.Tether().State == TetherState.Off)
             {
                 sharing = null;
                 ClearClients();
                 return true;
             }
-            result = await os.Stop(null);
+            result = await os.Stop();
             if (result.Ok)
             {
                 sharing = null;
@@ -5165,7 +5165,7 @@ sealed class HotspotController
                 await clock.Delay(2000 * attempt);
             }
         }
-        if (os.Tether(null).State == TetherState.Off)
+        if (os.Tether().State == TetherState.Off)
         {
             sharing = null;
             ClearClients();
@@ -5475,7 +5475,7 @@ static class Diagnostics
         // What turning the hotspot on would share.
         var shared = new Lazy<SourceInfo>(() => HotspotController.Pick(sources.Value,
             internetId.Value, hotspot.ChosenSource));
-        var ap = new Lazy<AccessPoint>(() => os.ReadAccessPoint(null));
+        var ap = new Lazy<AccessPoint>(() => os.ReadAccessPoint(AccessPointRead.Diagnosis));
         var radio = os.WifiRadio();
         try
         {
@@ -5487,9 +5487,9 @@ static class Diagnostics
         }
         return await os.ReadAsync(() =>
         {
-            var tether = os.Tether(null);
+            var tether = os.Tether();
             var clients = new Lazy<IReadOnlyList<ClientInfo>>(() =>
-                tether.State == TetherState.On ? os.Clients(null) : new ClientInfo[0]);
+                tether.State == TetherState.On ? os.Clients() : new ClientInfo[0]);
             // What the running hotspot shares; null when it's off, or Windows doesn't say.
             var actual = new Lazy<SourceInfo>(() =>
             {
@@ -6423,6 +6423,8 @@ sealed class SourceInfo
         Name + " (" + Description + ")" : Name;
 }
 
+enum AccessPointRead { Settings, Diagnosis, Credentials }
+
 sealed class AccessPoint
 {
     public string Ssid = "", Passphrase = "", Band = "Auto", Security;
@@ -6483,12 +6485,12 @@ interface IWindows
     // The connection Windows uses for internet, read on its own; null when there's none.
     // Throws when its connectivity or cost can't be read.
     SourceInfo InternetSource();
-    TetherInfo Tether(string sourceId);
+    TetherInfo Tether();
     Task<TetherResult> Start(string sourceId);
-    Task<TetherResult> Stop(string sourceId);
-    AccessPoint ReadAccessPoint(string sourceId);
-    Task WriteAccessPoint(string sourceId, AccessPoint ap);
-    IReadOnlyList<ClientInfo> Clients(string sourceId);
+    Task<TetherResult> Stop();
+    AccessPoint ReadAccessPoint(AccessPointRead read = AccessPointRead.Settings);
+    Task WriteAccessPoint(AccessPoint ap);
+    IReadOnlyList<ClientInfo> Clients();
     bool? PowerSaving();
     Task SetPowerSaving(bool enabled);
     Task<RadioInfo> WifiRadio();
@@ -6983,13 +6985,13 @@ sealed class WindowsPlatform : IWindows
         adapterCache.Clear();
     }
 
-    public TetherInfo Tether(string sourceId)
+    public TetherInfo Tether()
     {
         var info = new TetherInfo();
         NetworkOperatorTetheringManager manager;
         try
         {
-            manager = Manager(sourceId);
+            manager = Manager(null);
             var state = manager.TetheringOperationalState;
             info.State = state == TetheringOperationalState.On ? TetherState.On :
                 state == TetheringOperationalState.Off ? TetherState.Off :
@@ -7019,9 +7021,9 @@ sealed class WindowsPlatform : IWindows
         return Operate(sourceId, true);
     }
 
-    public Task<TetherResult> Stop(string sourceId)
+    public Task<TetherResult> Stop()
     {
-        return Operate(sourceId, false);
+        return Operate(null, false);
     }
 
     async Task<TetherResult> Operate(string sourceId, bool start)
@@ -7050,23 +7052,38 @@ sealed class WindowsPlatform : IWindows
         }
     }
 
-    public AccessPoint ReadAccessPoint(string sourceId)
+    public AccessPoint ReadAccessPoint(AccessPointRead read = AccessPointRead.Settings)
     {
-        var config = Manager(sourceId).GetCurrentAccessPointConfiguration();
+        var config = Manager(null).GetCurrentAccessPointConfiguration();
         var ap = new AccessPoint { Ssid = config.Ssid, Passphrase = config.Passphrase };
+        if (read == AccessPointRead.Credentials) { return ap; }
+        bool diagnosis = read == AccessPointRead.Diagnosis;
         if (ApiInformation.IsPropertyPresent(ApConfig, "Band"))
         {
-            ap.Band = config.Band.ToString();
-            ap.Bands = Enum.GetValues(typeof(TetheringWiFiBand)).Cast<TetheringWiFiBand>()
-                .Where(band => BandSupported(config, band))
-                .Select(band => band.ToString())
-                .ToArray();
+            var current = config.Band;
+            ap.Band = current.ToString();
+            var bands = (TetheringWiFiBand[])Enum.GetValues(typeof(TetheringWiFiBand));
+            bool Supported(TetheringWiFiBand band) => BandSupported(config, band);
+            ap.Bands = diagnosis
+                ? DiagnosticBands(bands, current, TetheringWiFiBand.TwoPointFourGigahertz, Supported)
+                : bands.Where(Supported).Select(band => band.ToString()).ToArray();
         }
         if (ApiInformation.IsPropertyPresent(ApConfig, "AuthenticationKind"))
         {
-            ReadSecurity(config, ap);
+            ReadSecurity(config, ap, diagnosis);
         }
         return ap;
+    }
+
+    // The band check needs current support, the 2.4 GHz fallback and the
+    // distinction between an unsupported choice and an empty support list.
+    internal static string[] DiagnosticBands<T>(T[] bands, T current, T fallback, Func<T, bool> supported)
+    {
+        bool Needed(T band) => EqualityComparer<T>.Default.Equals(band, current) ||
+            EqualityComparer<T>.Default.Equals(band, fallback);
+        var matches = bands.Where(Needed).Where(supported).Select(b => b.ToString()).ToArray();
+        return matches.Length != 0 ? matches :
+            bands.Where(b => !Needed(b)).Where(supported).Take(1).Select(b => b.ToString()).ToArray();
     }
 
     static bool BandSupported(NetworkOperatorTetheringAccessPointConfiguration config,
@@ -7087,12 +7104,13 @@ sealed class WindowsPlatform : IWindows
     // 24H2+, and the JIT must not see it on older versions.
     [MethodImpl(MethodImplOptions.NoInlining)]
     static void ReadSecurity(NetworkOperatorTetheringAccessPointConfiguration config,
-        AccessPoint ap)
+        AccessPoint ap, bool diagnosis)
     {
-        ap.Security = config.AuthenticationKind.ToString();
+        var current = config.AuthenticationKind;
+        ap.Security = current.ToString();
         ap.Securities = Enum.GetValues(typeof(TetheringWiFiAuthenticationKind))
             .Cast<TetheringWiFiAuthenticationKind>()
-            .Where(kind => config.IsAuthenticationKindSupported(kind))
+            .Where(kind => (!diagnosis || kind == current) && config.IsAuthenticationKindSupported(kind))
             .Select(kind => kind.ToString())
             .ToArray();
     }
@@ -7105,9 +7123,9 @@ sealed class WindowsPlatform : IWindows
             typeof(TetheringWiFiAuthenticationKind), security);
     }
 
-    public async Task WriteAccessPoint(string sourceId, AccessPoint ap)
+    public async Task WriteAccessPoint(AccessPoint ap)
     {
-        var manager = Manager(sourceId);
+        var manager = Manager(null);
         var config = manager.GetCurrentAccessPointConfiguration();
         config.Ssid = ap.Ssid;
         config.Passphrase = ap.Passphrase;
@@ -7123,13 +7141,13 @@ sealed class WindowsPlatform : IWindows
             30000, "Saving the network settings");
     }
 
-    public IReadOnlyList<ClientInfo> Clients(string sourceId)
+    public IReadOnlyList<ClientInfo> Clients()
     {
         var clients = new List<ClientInfo>();
         IReadOnlyList<NetworkOperatorTetheringClient> found;
         try
         {
-            found = Manager(sourceId).GetTetheringClients();
+            found = Manager(null).GetTetheringClients();
         }
         catch (Exception)
         {
