@@ -988,13 +988,13 @@ public class OptimizationTests
             using (var form = new HotspotForm(os, new FakeClock(), false))
             {
                 os.InternetIdReads = 0;
-                Pump((Task)Call(form, "ReadSources", false));
+                Pump((Task)Call(form, "ReadSources"));
                 Assert.Equal(0, os.InternetIdReads);
 
                 // With two online connections, InternetSourceId is queried to break ties.
                 os.SourceList.Add(new SourceInfo { Id = "{wifi}", Name = "Home", Internet = true, Hardware = true });
                 os.InternetIdReads = 0;
-                Pump((Task)Call(form, "ReadSources", false));
+                Pump((Task)Call(form, "ReadSources"));
                 Assert.Equal(1, os.InternetIdReads);
             }
         });

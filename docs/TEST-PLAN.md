@@ -2,17 +2,22 @@
 
 ## Automated
 
-The test build runs the README setup offline with synthetic release files and
-a simulated Start menu. It checks clean installation, upgrades, corrupted
-downloads, incorrect asset digests and manifest mismatches.
+The test build runs the README setup offline with 18 sandboxed installer tests
+using synthetic release files and a simulated Start menu. It checks clean
+installation, upgrades, corrupted downloads, incorrect asset digests, missing
+digests, rate-limit errors, elevated-session refusal, TLS 1.2 preservation,
+malformed tags, running copies, missing framework metadata, manifest mismatches
+and rollback when file replacement or shortcut creation fails.
 `tests/OptimizationTests.cs` covers EXE replacement and locking, startup
 verification, malformed SSID rejection, direct QR rendering, atomic and async
 support ZIP exports, duplicate connection query avoidance, filtering both logs,
 timeout and cancellation paths, and password and QR visibility.
-`tests/EdgeCaseTests.cs` covers all 1.3.3 security/concurrency/UI/native fixes
-plus rarely used Windows paths (power saving, metered/roaming consent, WPA3/6 GHz
-fallbacks, multi-adapter/VPN switching, `--admin` bitmasks, custom ICS gateways,
-8-device limits, tray startup, and theme transitions).
+`tests/EdgeCaseTests.cs` covers 1.3.3 and 1.3.4 security/concurrency/Windows/UI/native
+fixes plus rarely used Windows paths (power saving, metered/roaming consent,
+WPA3/6 GHz fallbacks, multi-adapter/VPN switching, Modern Standby suspend/resume,
+VPN route and DFS/WSL2/firewall diagnostics, `hosts.ics` parsing, plain-verb
+`--admin` bitmasks, custom ICS gateways, private clipboard sequence clearing,
+version-metadata sync, 8-device limits, tray startup, and theme transitions).
 
 `tests/HardeningTests.cs` covers canceled and stale data approvals, unconfirmed
 password changes, changing credentials during a repair, invalid device IDs,
@@ -21,18 +26,27 @@ The UI tests also verify password hiding on focus loss and the safe default
 button for the driver-repair confirmation.
 
 Run with `powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 test`.
-It builds the Rust core for x86, x64 and ARM64, runs fifteen Rust tests on x64, then
-runs the xUnit suite (net48, including the gated hardware/measurement checks).
+It builds the Rust core for x86, x64 and ARM64, runs 24 Rust tests on the host
+architecture (x64 or ARM64), then runs the net48 xUnit suite excluding `HardwareTests`.
 `cargo fmt --check` and `cargo clippy --release --locked --target
 x86_64-pc-windows-msvc --all-targets -- -D warnings` also pass in `native/`.
 
-All Windows access goes through `IWindows`, a thin interface whose members map one to
-one onto WinRT, WMI, SCM, registry or Win32 calls. Tests drive the logic through
-`FakeWindows`, which records every call. Set `ONECLICK_HARDWARE=1` to opt in to the
-three real Windows checks: platform reads, diagnostics and startup registration.
-The startup test temporarily registers the test host, cleans up in `finally`, and
-refuses to run if an app startup entry already exists. The remaining integration
-scenarios are covered by the manual matrix.
+Controller tests use `FakeWindows`. Native integration tests include read-only
+adapter and route queries. For a separate read-only hardware check after the
+test build, use an explicit filter in PowerShell.
+
+```powershell
+try {
+    $env:ONECLICK_HARDWARE = '1'
+    dotnet test tests -c Release --no-build --filter 'FullyQualifiedName~ReadsThisPc|FullyQualifiedName~DiagnosesThisPc'
+    if ($LASTEXITCODE -ne 0) { throw 'Hardware checks failed' }
+} finally {
+    Remove-Item Env:ONECLICK_HARDWARE -ErrorAction SilentlyContinue
+}
+```
+
+The separate startup registration test writes to the registry. Keep it out of
+read-only runs. The remaining integration scenarios are covered by the manual matrix.
 
 Set `ONECLICK_NATIVE_ARTIFACTS` to a folder and filter to `NativeCoreTests` to record
 six warmed timing samples per query on both UI and worker apartments, plus QR PNGs
@@ -213,6 +227,9 @@ to an empty directory and run it, then:
 | Keyboard only | Tab reaches every control in reading order; Alt+T turns the hotspot on or off; Win+B, then Enter on the icon, opens the tray menu; in Diagnose, Tab reaches the results, and the arrow and Page keys scroll them; Esc closes Diagnose |
 | Narrator | Fields are read with their labels; a status change is read once, not every second of the countdown; a new message is read; Diagnose reads its summary, and each fix button with its check |
 | Display scaling 125%, 150%, 200% | Text is sharp; nothing is clipped; the UAC shield doesn't cover the fix button's text |
+| Multiple monitors at 150% and 200% | Moving either window across displays keeps controls, text and QR code sharp and usable |
+| Modern Standby lid cycle | Recovery waits for the network after resume. Simply turning off a monitor does not pause recovery |
+| Capture and Magnifier | Show a test password or QR code and check recording, screenshots and Magnifier. Check capture again after hiding both |
 
 This PC covers Windows 11 x64, Realtek and Ethernet. Its displays run at 100%.
 Automated layout checks simulate larger fonts and scaled controls; changing Windows'

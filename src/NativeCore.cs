@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -11,6 +12,29 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+
+internal enum AdapterKindCode
+{
+    Unknown = 0,
+    Physical = 1,
+    Tethered = 2,
+    HyperVExternalSwitch = 3,
+    LocalVirtualSwitch = 4,
+    VpnTunnel = 5,
+    WifiDirectVirtual = 6
+}
+
+internal sealed class NativeAdapterKind
+{
+    public int Kind;
+    public int Flags;
+    public bool Hardware => (Flags & 1) != 0;
+    public bool WifiDirectVirtual => (Flags & 2) != 0;
+    public bool LocalVirtualSwitch => (Flags & 4) != 0;
+    public bool VpnTunnel => (Flags & 8) != 0;
+}
+
+internal enum DnsProbeResult { Blocked = 0, Answered = 1, UpstreamError = 2 }
 
 // The native library is embedded for each supported architecture. The user still
 // copies one EXE; Windows loads the matching library from a verified local cache.
@@ -26,8 +50,14 @@ static class NativeCore
     static readonly BandFn band = Function<BandFn>("oh_band_of");
     static readonly FrequencyFn frequency = Function<FrequencyFn>("oh_wlan_frequency");
     static readonly HardwareFn hardware = Function<HardwareFn>("oh_hardware_guids");
+    static readonly KindsFn kinds = Function<KindsFn>("oh_adapter_kinds");
+    static readonly RoutesFn routes = Function<RoutesFn>("oh_vpn_routes");
     static readonly AdapterFn adapter = Function<AdapterFn>("oh_wifi_adapter");
+    static readonly AdapterFn virtualAdapter = Function<AdapterFn>("oh_virtual_wifi_adapter");
     static readonly ServiceFn service = Function<ServiceFn>("oh_service");
+    static readonly ChangeFn setStart = Function<ChangeFn>("oh_service_set_start");
+    static readonly StopFn stop = Function<StopFn>("oh_service_stop");
+    static readonly ChangeFn deviceChange = Function<ChangeFn>("oh_device_change");
     static readonly NeighborsFn neighbors = Function<NeighborsFn>("oh_neighbors");
     static readonly DnsFn dns = Function<DnsFn>("oh_dns_probe");
     static readonly DhcpFn dhcp = Function<DhcpFn>("oh_ics_dhcp");
@@ -46,13 +76,21 @@ static class NativeCore
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int BandFn(uint kilohertz);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int FrequencyFn(ref Guid id);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int HardwareFn([Out] Guid[] rows, uint capacity);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int KindsFn([Out] KindData[] rows, uint capacity);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int RoutesFn(byte[] gateway, uint length);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int AdapterFn(out AdapterData value);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
     delegate int ServiceFn([MarshalAs(UnmanagedType.LPWStr)] string name, uint length, out ServiceData value);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+    delegate int ChangeFn([MarshalAs(UnmanagedType.LPWStr)] string name, uint length, uint value);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+    delegate int StopFn([MarshalAs(UnmanagedType.LPWStr)] string name, uint length);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int NeighborsFn(byte[] gateway, uint length, [Out] NeighborData[] rows, uint capacity);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DnsFn(byte[] gateway, uint length, uint timeoutMs);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int DhcpFn(uint gateway);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct KindData { public Guid Id; public int Kind, Flags; }
     [StructLayout(LayoutKind.Sequential)]
     struct ServiceData { public uint Exists, Running, ExitCode, StartMode, Delayed; }
     [StructLayout(LayoutKind.Sequential)]
@@ -86,23 +124,107 @@ static class NativeCore
         }
     }
 
-    static IntPtr Load()
+    internal static bool TryParseManifest(string text, string architecture, out string digest, out int length)
     {
-        string architecture = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+        digest = null;
+        length = 0;
+        if (string.IsNullOrEmpty(text) ||
+            (architecture != "x64" && architecture != "x86" && architecture != "arm64"))
+        {
+            return false;
+        }
+        string prefix = architecture + "=";
+        string hash = null;
+        int size = 0;
+        using (var reader = new StringReader(text))
+        {
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (!line.StartsWith(prefix, StringComparison.Ordinal)) { continue; }
+                int separator = prefix.Length + 64;
+                if (hash != null || line.Length <= separator || line[separator] != ':' || line.IndexOf('\0') >= 0 ||
+                    !int.TryParse(line.Substring(separator + 1), NumberStyles.None,
+                        CultureInfo.InvariantCulture, out size) || size <= 0)
+                {
+                    return false;
+                }
+                hash = line.Substring(prefix.Length, 64);
+                if (!hash.All(Uri.IsHexDigit)) { return false; }
+            }
+        }
+        if (hash == null) { return false; }
+        digest = hash.ToUpperInvariant();
+        length = size;
+        return true;
+    }
+
+    static bool Matches(Stream stream, int expectedLength, string digest)
+    {
+        if (stream.Length != expectedLength) { return false; }
+        stream.Position = 0;
+        using (var sha = new SHA256Cng())
+        {
+            return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "") == digest;
+        }
+    }
+
+    static void ExtractCore(string architecture, string path, int expectedLength, string digest,
+        bool repair = false)
+    {
         string resource = "native." + architecture + ".dll.gz";
-        byte[] data;
         using (var stream = typeof(NativeCore).Assembly.GetManifestResourceStream(resource))
-        using (var copy = new MemoryStream())
+        // A malformed size must not cause a large allocation before verification.
+        using (var copy = new MemoryStream(Math.Min(expectedLength, 1024 * 1024)))
         {
             if (stream == null) { throw new PlatformNotSupportedException("No Rust core for " + architecture); }
             using (var unzip = new GZipStream(stream, CompressionMode.Decompress)) { unzip.CopyTo(copy); }
-            data = copy.ToArray();
+            if (!Matches(copy, expectedLength, digest))
+            {
+                throw new InvalidDataException("The embedded Rust core does not match its manifest.");
+            }
+            string temporary = Path.Combine(Path.GetDirectoryName(path), Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    copy.WriteTo(file);
+                }
+                try
+                {
+                    // Only replace a damaged entry once its replacement has passed
+                    // verification. Other instances never see a missing file.
+                    if (repair && File.Exists(path))
+                    {
+                        CheckCacheEntry(path);
+                        File.Replace(temporary, path, null);
+                    }
+                    else { File.Move(temporary, path); }
+                }
+                catch (IOException) when (File.Exists(path))
+                {
+                    // Another instance published it. The caller verifies the winning file.
+                }
+            }
+            finally { if (File.Exists(temporary)) { File.Delete(temporary); } }
         }
+    }
+
+    static IntPtr Load()
+    {
+        string architecture = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
         string digest;
-        // Windows' own SHA-256: the managed one takes about 10 ms to warm up.
-        using (var sha = new SHA256Cng())
+        int expectedLength;
+        using (var stream = typeof(NativeCore).Assembly.GetManifestResourceStream("native.manifest"))
         {
-            digest = BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "");
+            if (stream == null) { throw new InvalidDataException("Missing Rust core manifest."); }
+            using (var reader = new StreamReader(stream, Encoding.ASCII))
+            {
+                if (!TryParseManifest(reader.ReadToEnd(), architecture, out digest, out expectedLength))
+                {
+                    throw new InvalidDataException("Missing or invalid Rust core manifest entry for " + architecture);
+                }
+            }
         }
         // Elevated repairs must not operate through the user's writable cache.
         var baseFolder = new WindowsPlatform().IsAdmin() ? Environment.SpecialFolder.ProgramFiles :
@@ -119,72 +241,58 @@ static class NativeCore
             Directory.CreateDirectory(folder);
             CheckCacheEntry(folder);
         }
+        return WithVerifiedCore(folder, architecture, digest, expectedLength, LoadVerifiedCore);
+    }
+
+    internal static T WithVerifiedCore<T>(string folder, string architecture, string digest,
+        int expectedLength, Func<FileStream, T> useCore)
+    {
         string path = Path.Combine(folder, "hotspot_core.dll");
         // A damaged or replaced copy is written again, once.
         for (int attempt = 1; ; attempt++)
         {
             if (!File.Exists(path))
             {
-                string temporary = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp");
-                try
-                {
-                    using (var file = new FileStream(temporary, FileMode.CreateNew,
-                        FileAccess.Write, FileShare.None))
-                    {
-                        file.Write(data, 0, data.Length);
-                    }
-                    try { File.Move(temporary, path); }
-                    catch (IOException) when (File.Exists(path))
-                    {
-                        // Another instance published it.
-                    }
-                }
-                finally { if (File.Exists(temporary)) { File.Delete(temporary); } }
+                ExtractCore(architecture, path, expectedLength, digest);
             }
             CheckCacheEntry(path);
             // Hold a read lock while checking and loading so the bytes cannot change in between.
             using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (var sha = new SHA256Cng())
             {
-                if (file.Length == data.Length &&
-                    BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "") == digest)
-                {
-                    // Load the file this handle checked. Its final path has no junctions, and
-                    // while the handle is open neither the file nor its folders can be replaced.
-                    var final = new StringBuilder(32767);
-                    uint length = GetFinalPathNameByHandle(file.SafeFileHandle, final,
-                        (uint)final.Capacity, 0);
-                    if (length == 0 || length >= final.Capacity)
-                    {
-                        throw new Win32Exception(Marshal.GetLastWin32Error());
-                    }
-                    string finalPath = final.ToString();
-                    if (!LocalFinalPath(finalPath))
-                    {
-                        throw new IOException("The native library cache is not on a local drive.");
-                    }
-                    // Restrict dependency lookup to Windows' system directory. The CRT is
-                    // linked statically.
-                    var loaded = LoadLibraryEx(finalPath, IntPtr.Zero, 0x800);
-                    if (loaded == IntPtr.Zero)
-                    {
-                        throw new Win32Exception(Marshal.GetLastWin32Error());
-                    }
-                    var abi = GetProcAddress(loaded, "oh_abi_version");
-                    if (abi == IntPtr.Zero || ((AbiFn)Marshal.GetDelegateForFunctionPointer(abi,
-                        typeof(AbiFn)))() != 3)
-                    {
-                        throw new InvalidDataException("The Rust core ABI is incompatible.");
-                    }
-                    return loaded;
-                }
+                if (Matches(file, expectedLength, digest)) { return useCore(file); }
                 if (attempt == 2)
                 {
                     throw new InvalidDataException("The cached Rust core does not match this EXE.");
                 }
             }
-            File.Delete(path);
+            ExtractCore(architecture, path, expectedLength, digest, repair: true);
         }
+    }
+
+    static IntPtr LoadVerifiedCore(FileStream file)
+    {
+        // Load the final path of the exact file whose bytes we checked under the read lock.
+        var final = new StringBuilder(32767);
+        uint length = GetFinalPathNameByHandle(file.SafeFileHandle, final, (uint)final.Capacity, 0);
+        if (length == 0 || length >= final.Capacity)
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        string finalPath = final.ToString();
+        if (!LocalFinalPath(finalPath))
+        {
+            throw new IOException("The native library cache is not on a local drive.");
+        }
+        // Restrict dependency lookup to Windows' system directory. The CRT is linked statically.
+        var loaded = LoadLibraryEx(finalPath, IntPtr.Zero, 0x800);
+        if (loaded == IntPtr.Zero) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        var abi = GetProcAddress(loaded, "oh_abi_version");
+        if (abi == IntPtr.Zero || ((AbiFn)Marshal.GetDelegateForFunctionPointer(abi, typeof(AbiFn)))() != 4)
+        {
+            FreeLibrary(loaded);
+            throw new InvalidDataException("The Rust core ABI is incompatible.");
+        }
+        return loaded;
     }
 
     static T Function<T>(string name) where T : Delegate
@@ -318,10 +426,29 @@ static class NativeCore
         kilohertz <= 0 ? null : BandName(band((uint)kilohertz));
     static string BandName(int value) => value == 24 ? "2.4 GHz" : value == 5 ? "5 GHz" :
         value == 6 ? "6 GHz" : null;
-    public static string WifiBand(Guid id)
+    public static (int Kilohertz, bool LocationDenied) WifiFrequency(Guid id)
     {
         int khz = frequency(ref id);
-        return khz <= 0 ? null : BandOf(khz);
+        return (Math.Max(0, khz), khz == -5);
+    }
+    public static Dictionary<string, NativeAdapterKind> AdapterKinds()
+    {
+        var rows = new KindData[64];
+        int count = kinds(rows, (uint)rows.Length);
+        if (count == -122) { rows = new KindData[4096]; count = kinds(rows, (uint)rows.Length); }
+        Checked(count);
+        var result = new Dictionary<string, NativeAdapterKind>(count, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < count; i++)
+        {
+            result[rows[i].Id.ToString("B")] = new NativeAdapterKind
+                { Kind = rows[i].Kind, Flags = rows[i].Flags };
+        }
+        return result;
+    }
+    public static int VpnRoutes(string gateway)
+    {
+        var input = Utf8(gateway);
+        return Checked(routes(input, (uint)input.Length));
     }
     public static HashSet<string> HardwareIds()
     {
@@ -332,9 +459,11 @@ static class NativeCore
         return new HashSet<string>(rows.Take(count).Select(id => id.ToString("B")),
             StringComparer.OrdinalIgnoreCase);
     }
-    public static AdapterInfo WifiAdapter()
+    public static AdapterInfo WifiAdapter() => ReadAdapter(adapter);
+    public static AdapterInfo VirtualWifiAdapter() => ReadAdapter(virtualAdapter);
+    static AdapterInfo ReadAdapter(AdapterFn read)
     {
-        Checked(adapter(out var value));
+        Checked(read(out var value));
         return new AdapterInfo { Name = value.Name, InstanceId = value.InstanceId,
             DriverVersion = value.Version, DriverDate = value.Date,
             Problem = (int)value.Problem };
@@ -351,6 +480,35 @@ static class NativeCore
             ExitCode = (int)value.ExitCode, StartMode = value.Exists == 0 ? "" :
                 value.StartMode == 2 && value.Delayed != 0 ? "delayed-auto" :
                 value.StartMode < modes.Length ? modes[value.StartMode] : "unknown" };
+    }
+    static void ValidateServiceName(string name)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length > 256 || name.IndexOf('\0') >= 0)
+        {
+            throw new ArgumentException("Invalid service name.", nameof(name));
+        }
+    }
+    public static void SetServiceStartMode(string name, string mode)
+    {
+        ValidateServiceName(name);
+        uint start = mode == "auto" ? 2u : mode == "demand" ? 3u :
+            throw new ArgumentException("Use auto or demand.", nameof(mode));
+        Checked(setStart(name, (uint)name.Length, start));
+    }
+    public static void StopService(string name)
+    {
+        ValidateServiceName(name);
+        Checked(stop(name, (uint)name.Length));
+    }
+    public static bool EnableDevice(string instanceId) => ChangeDevice(instanceId, restart: 0);
+    public static bool RestartDevice(string instanceId) => ChangeDevice(instanceId, restart: 1);
+    static bool ChangeDevice(string instanceId, uint restart)
+    {
+        if (string.IsNullOrWhiteSpace(instanceId) || instanceId.Length > 512 || instanceId.IndexOf('\0') >= 0)
+        {
+            throw new ArgumentException("Invalid device instance ID.", nameof(instanceId));
+        }
+        return Checked(deviceChange(instanceId, (uint)instanceId.Length, restart)) == 3010;
     }
     public static Dictionary<string, string> Neighbors(string gateway)
     {
@@ -384,14 +542,21 @@ static class NativeCore
         var bytes = ip.GetAddressBytes();
         return bytes.Length == 4 && Checked(dhcp(BitConverter.ToUInt32(bytes, 0))) != 0;
     }
-    public static bool DnsAnswers(string gateway)
+    public static DnsProbeResult DnsProbe(string gateway)
     {
+        if (string.IsNullOrEmpty(gateway) || gateway.Length > 15 || gateway.Any(c => c > 127))
+        {
+            return DnsProbeResult.Blocked;
+        }
         var input = Utf8(gateway);
-        return Checked(dns(input, (uint)input.Length, 2000)) != 0;
+        return (DnsProbeResult)Checked(dns(input, (uint)input.Length, 2000));
     }
+    public static bool DnsAnswers(string gateway) => DnsProbe(gateway) == DnsProbeResult.Answered;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
+    [DllImport("kernel32.dll")]
+    static extern bool FreeLibrary(IntPtr module);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path,
         uint length, uint flags);

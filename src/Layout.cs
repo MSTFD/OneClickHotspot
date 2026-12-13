@@ -1,18 +1,48 @@
 using System;
 using System.Drawing;
+using System.Runtime.CompilerServices;
 using System.Windows.Forms;
+using Windows.Foundation.Metadata;
 
 // Content determines row heights; the window determines the available width. Spacing
 // is on a 4 px grid.
 static class UiLayout
 {
+    // Settings' Text size, 1 to 2.25, which WinForms' fonts don't follow by themselves.
+    // Read before the fonts, which are made with it.
+    internal static float Scale { get; } = TextScale();
+
     // Windows 11's type ramp: body, body strong and subtitle. Shared, so windows
     // opened again don't each make fonts.
-    public static readonly Font Body = Typeface(10.5f, false);
-    public static readonly Font Strong = Typeface(10.5f, true);
-    public static readonly Font Title = Typeface(17, true);
-    public static readonly Font Subtitle = Typeface(12, true);
-    public static readonly Font Caption = Typeface(9.75f, false);
+    public static readonly Font Body = ScaledTypeface(10.5f, false, Scale);
+    public static readonly Font Strong = ScaledTypeface(10.5f, true, Scale);
+    public static readonly Font Title = ScaledTypeface(17, true, Scale);
+    public static readonly Font Subtitle = ScaledTypeface(12, true, Scale);
+    public static readonly Font Caption = ScaledTypeface(9.75f, false, Scale);
+
+    internal static Font ScaledTypeface(float size, bool semibold, float scale) =>
+        Typeface(size * scale, semibold);
+
+    static float TextScale()
+    {
+        try
+        {
+            if (ApiInformation.IsTypePresent("Windows.UI.ViewManagement.UISettings"))
+            {
+                return Math.Max(1, Math.Min(2.25f, (float)TextScaleFactor()));
+            }
+        }
+        catch (Exception)
+        {
+            // The usual size where Windows can't say.
+        }
+        return 1;
+    }
+
+    // Kept apart, so a WinRT type that can't load fails here, inside the try.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static double TextScaleFactor() =>
+        new Windows.UI.ViewManagement.UISettings().TextScaleFactor;
 
     // Segoe UI Variable, or Segoe UI on Windows 10, which hasn't got it.
     public static Font Typeface(float size, bool semibold)

@@ -148,14 +148,14 @@ public class EdgeCaseTests : IDisposable
         Assert.Equal("Windows didn't run the administrator repair.",
             Failure(-1, new string[0]));
         Assert.Equal("Windows didn't run the administrator repair.",
-            Failure(-1, new[] { "service icssvc" }, new string[0]));
+            Failure(-1, new[] { "service:icssvc" }, new string[0]));
         Assert.Equal("Windows didn't allow starting the Windows Mobile Hotspot service.",
-            Failure(-1, new[] { "service icssvc" }));
+            Failure(-1, new[] { "service:icssvc" }));
         Assert.Equal("Windows didn't allow starting the Windows Mobile Hotspot service.",
-            Failure(1 << 1, new[] { "service icssvc" }));
-        Assert.Null(Failure(0, new[] { "service icssvc" }));
+            Failure(1 << 1, new[] { "service:icssvc" }));
+        Assert.Null(Failure(0, new[] { "service:icssvc" }));
         Assert.Equal("You declined the administrator prompt, so nothing was changed.",
-            Failure(null, new[] { "service icssvc" }));
+            Failure(null, new[] { "service:icssvc" }));
     }
 
     [Fact]
@@ -163,26 +163,25 @@ public class EdgeCaseTests : IDisposable
     {
         Assert.Equal(-1, Admin.Execute(os, null));
         Assert.Equal(-1, Admin.Execute(os, new string[0]));
-        Assert.Equal(-1, Admin.Execute(os, new[] { "service icssvc", "" }));
-        Assert.Equal(-1, Admin.Execute(os, new[] { "  ", "service icssvc" }));
-        Assert.Equal(-1, Admin.Execute(os, Enumerable.Repeat("service icssvc", 31).ToList()));
+        Assert.Equal(-1, Admin.Execute(os, new[] { "service:icssvc", "" }));
+        Assert.Equal(-1, Admin.Execute(os, new[] { "  ", "service:icssvc" }));
+        Assert.Equal(-1, Admin.Execute(os, Enumerable.Repeat("service:icssvc", 31).ToList()));
         Assert.Empty(os.Calls);
         // Thirty is the most, each reported in its own bit.
         Assert.Equal((1 << 30) - 1,
-            Admin.Execute(os, Enumerable.Repeat("service Spooler", 30).ToList()));
+            Admin.Execute(os, Enumerable.Repeat("service:Spooler", 30).ToList()));
     }
 
-    // A quote, a control character or a trailing backslash could break out of the
-    // helper's command line, even when Windows reports the adapter with that id.
+    // The helper finds the adapter itself. One Windows reports without a usable id is
+    // refused rather than handed to Windows.
     [Theory]
-    [InlineData(@"PCI\VEN_10EC""x")]
-    [InlineData(@"PCI\VEN_10EC\")]
+    [InlineData("")]
     [InlineData("PCI\tVEN_10EC")]
-    public void ADeviceIdThatCouldEscapeTheCommandLineIsRefused(string id)
+    public void AnAdapterIdWindowsCantUseIsRefused(string id)
     {
         os.Adapter.InstanceId = id;
-        Assert.Equal(0b10, Admin.Execute(os, new[] { "service SharedAccess",
-            "device-restart " + id }));
+        Assert.Equal(0b10, Admin.Execute(os, new[] { "service:SharedAccess",
+            "device-restart" }));
         Assert.Equal(new[] { "start-service SharedAccess" }, os.Calls);
     }
 
@@ -192,8 +191,7 @@ public class EdgeCaseTests : IDisposable
         os.ExecuteAdmin = true;
         os.Services["icssvc"].StartMode = "disabled";
         os.RefuseStart = "SharedAccess";
-        var ops = new[] { "service icssvc", "service SharedAccess",
-            "device-restart " + os.Adapter.InstanceId };
+        var ops = new[] { "service:icssvc", "service:SharedAccess", "device-restart" };
         Assert.Equal("Windows didn't allow starting the Internet Connection Sharing service.",
             await Admin.Run(os, ops));
         Assert.Contains("start-mode icssvc demand", os.Calls);
@@ -204,8 +202,8 @@ public class EdgeCaseTests : IDisposable
     public async Task ADeclinedPromptSkipsEveryFixInTheBatch()
     {
         os.ElevateResult = null;
-        var first = new Check { Operations = new[] { "service icssvc" } };
-        var second = new Check { Operations = new[] { "service wlansvc" } };
+        var first = new Check { Operations = new[] { "service:icssvc" } };
+        var second = new Check { Operations = new[] { "service:wlansvc" } };
         Assert.False(await Admin.Batch(os, new List<Check> { first, second }, false));
         Assert.All(new[] { first, second }, c =>
             Assert.Equal("Administrator permission declined. This fix was skipped.", c.Error));
@@ -957,5 +955,1047 @@ public class EdgeCaseFormTests : IDisposable
                 Theme.Read();
             }
         });
+    }
+}
+
+// The Windows internals, security and performance changes of 1.3.4, below the window.
+public class BackendTests
+{
+    readonly FakeWindows os = new FakeWindows();
+    readonly FakeClock clock = new FakeClock();
+    readonly HotspotController hotspot;
+
+    public BackendTests()
+    {
+        hotspot = new HotspotController(os, clock);
+    }
+
+    int Starts => os.Calls.Count(c => c.StartsWith("start "));
+
+    async Task Run(int seconds)
+    {
+        for (int i = 0; i < seconds / 3; i++)
+        {
+            clock.Ms += 3000;
+            await hotspot.Poll();
+        }
+    }
+
+    async Task<Check> Find(string name) =>
+        (await Diagnostics.Run(os, hotspot)).Single(c => c.Name == name);
+
+    const string WokeLine = "The PC woke from sleep or hibernation.";
+
+    // The UAC helper's command line holds fixed words only: no encoded data, no ids.
+    [Fact]
+    public void TheHelperCommandLineHoldsOnlyAllowlistedWords()
+    {
+        Assert.Equal("--admin service:icssvc device-restart virtual-device-enable",
+            WindowsPlatform.AdminArguments(new[] { "service:icssvc", "device-restart",
+                "virtual-device-enable" }));
+        foreach (var ops in new[]
+        {
+            null, new string[0], new[] { "device-restart PCI\\VEN_10EC" },
+            new[] { "service:Spooler" }, new[] { "service:icssvc", "x y" }, new[] { (string)null }
+        })
+        {
+            Assert.Throws<ArgumentException>(() => WindowsPlatform.AdminArguments(ops));
+        }
+    }
+
+    [Fact]
+    public void TheHelperFindsEachAdapterItself()
+    {
+        os.Adapter.Problem = 10;
+        os.VirtualAdapter = new AdapterInfo
+        {
+            Name = "Microsoft Wi-Fi Direct Virtual Adapter", InstanceId = "SWD\\VWIFIFLT\\1",
+            Problem = 22
+        };
+        Assert.Equal(0, Admin.Execute(os, new[] { "virtual-device-enable", "device-restart",
+            "virtual-device-restart" }));
+        Assert.Equal(new[] { "enable-virtual-device", "restart-device",
+            "restart-virtual-device" }, os.Calls);
+        Assert.Equal(0, os.VirtualAdapter.Problem);
+        Assert.Equal(0, os.Adapter.Problem);
+    }
+
+    [Fact]
+    public void AVirtualAdapterWindowsCantFindFailsOnlyItsStep()
+    {
+        Assert.Equal(0b01, Admin.Execute(os, new[] { "virtual-device-restart",
+            "service:SharedAccess" }));
+        os.VirtualAdapterFails = true;
+        Assert.Equal(0b10, Admin.Execute(os, new[] { "service:icssvc", "virtual-device-enable" }));
+        Assert.Equal(new[] { "start-service SharedAccess", "start-service icssvc" }, os.Calls);
+    }
+
+    // Windows' 3010: the change worked and needs a restart to finish.
+    [Fact]
+    public async Task ARestartWindowsNeedsIsntAFailure()
+    {
+        os.DeviceNeedsReboot = true;
+        os.Adapter.Problem = 22;
+        Assert.Equal(Admin.RebootFlag, Admin.Execute(os, new[] { "device-enable" }));
+        Assert.Contains("Windows needs a restart to finish an adapter change.", os.LogLines);
+        Assert.Equal(Admin.RebootFlag | 0b10, Admin.Execute(os, new[] { "device-restart",
+            "service:Spooler" }));
+        os.ExecuteAdmin = true;
+        Assert.Equal("Done. Windows needs a PC restart to finish changing the adapter.",
+            await Admin.Run(os, new[] { "device-enable" }));
+        os.ExecuteAdmin = false;
+        os.ElevateResult = Admin.RebootFlag | 0b01;
+        Assert.Equal("Windows didn't allow starting the Windows Mobile Hotspot service.",
+            await Admin.Run(os, new[] { "service:icssvc", "device-restart" }));
+        // A batch that worked is verified as usual.
+        os.ElevateResult = Admin.RebootFlag;
+        var fix = new Check { Operations = new[] { "device-enable" } };
+        Assert.True(await Admin.Batch(os, new List<Check> { fix }, true));
+        Assert.StartsWith("Done.", fix.Error);
+    }
+
+    [Fact]
+    public async Task ABatchOrdersTheVirtualAdapterAfterTheRealOne()
+    {
+        var fixes = new List<Check>
+        {
+            new Check { Operations = new[] { "service:icssvc", "virtual-device-restart" } },
+            new Check { Operations = new[] { "device-enable", "virtual-device-enable" } }
+        };
+        Assert.True(await Admin.Batch(os, fixes, false));
+        Assert.Equal(new[] { "elevate device-enable; virtual-device-enable; " +
+            "virtual-device-restart; service:icssvc" }, os.Calls);
+    }
+
+    // Going to sleep, Windows turns the hotspot off; that isn't a drop to fight.
+    [Fact]
+    public async Task AHotspotTurnedOffForSleepWaitsForTheWakeAndItsNetwork()
+    {
+        await hotspot.TurnOn();
+        await Run(3);
+        hotspot.Suspending();
+        os.TetherNow.State = TetherState.Off;
+        await Run(9);
+        Assert.Equal(1, Starts);
+        Assert.False(hotspot.StartFailed);
+        Assert.True(hotspot.Wanted);
+        hotspot.Resumed();
+        clock.Ms += 1000;
+        await hotspot.Poll();
+        Assert.Equal(1, Starts);
+        Assert.False(hotspot.Steady);
+        clock.Ms += 2000;
+        await hotspot.Poll();
+        Assert.Equal(2, Starts);
+        Assert.Equal(HotspotStatus.On, hotspot.Status);
+    }
+
+    [Fact]
+    public async Task SuspendingDiscardsAnInFlightSourceSwitchAndPausesAutomaticChanges()
+    {
+        await hotspot.TurnOn();
+        await Run(3);
+        os.SourceList[0].Id = os.InternetId = "{other}";
+        os.ReadGate = new TaskCompletionSource<bool>();
+        var pending = hotspot.Poll();
+        Assert.False(pending.IsCompleted);
+        hotspot.Suspending();
+        os.ReadGate.SetResult(true);
+        await pending;
+        await Run(60);
+        Assert.DoesNotContain("stop", os.Calls);
+        Assert.Equal(1, Starts);
+        hotspot.Resumed();
+        await Run(3);
+        Assert.Equal(2, Starts);
+    }
+
+    [Fact]
+    public async Task AWakeWaitsWhileTheNetworkChangesButNoLongerThanTenSeconds()
+    {
+        await hotspot.TurnOn();
+        await Run(3);
+        hotspot.Suspending();
+        os.TetherNow.State = TetherState.Off;
+        hotspot.Resumed();
+        long woke = clock.Ms;
+        for (int second = 1; second < 10; second++)
+        {
+            clock.Ms = woke + second * 1000;
+            os.ChangeNetwork();
+            await hotspot.Poll();
+            Assert.Equal(1, Starts);
+        }
+        clock.Ms = woke + 10000;
+        os.ChangeNetwork();
+        await hotspot.Poll();
+        Assert.Equal(2, Starts);
+    }
+
+    [Fact]
+    public async Task ASettledNetworkAfterAWakeRestartsAfterThreeSeconds()
+    {
+        await hotspot.TurnOn();
+        hotspot.Resumed();
+        os.TetherNow.State = TetherState.Off;
+        os.ChangeNetwork();
+        clock.Ms += 2000;
+        await hotspot.Poll();
+        Assert.Equal(1, Starts);
+        // The change pushed it to 4 s.
+        clock.Ms += 1000;
+        await hotspot.Poll();
+        Assert.Equal(1, Starts);
+        clock.Ms += 1000;
+        await hotspot.Poll();
+        Assert.Equal(2, Starts);
+    }
+
+    // Time asleep isn't time without devices.
+    [Fact]
+    public async Task SleepDoesntCountAsFiveMinutesWithoutDevices()
+    {
+        os.PowerSavingOn = true;
+        clock.Ms = 600000;
+        await hotspot.TurnOn();
+        clock.Ms += 400000;
+        hotspot.Resumed();
+        os.TetherNow.State = TetherState.Off;
+        await Run(3);
+        Assert.Equal(2, Starts);
+        Assert.Equal("Windows turned the hotspot off, so One Click Hotspot turned it back on.",
+            hotspot.Message);
+    }
+
+    // A wake nothing reported: the wall clock jumped ahead of the poll clock.
+    [Fact]
+    public async Task AWallClockJumpBetweenPollsIsTreatedAsAWake()
+    {
+        await hotspot.TurnOn();
+        await Run(6);
+        Assert.DoesNotContain(WokeLine, os.LogLines);
+        clock.UtcAhead = 21000;
+        os.TetherNow.State = TetherState.Off;
+        await Run(3);
+        Assert.Contains(WokeLine, os.LogLines);
+        Assert.Equal(1, Starts);
+        await Run(3);
+        Assert.Equal(2, Starts);
+        // Once in step again, it's not repeated.
+        await Run(9);
+        Assert.Single(os.LogLines, WokeLine);
+    }
+
+    [Fact]
+    public async Task AClockJumpWhileSuspendingOrUnderTwentySecondsIsntAWake()
+    {
+        await hotspot.TurnOn();
+        await Run(3);
+        clock.UtcAhead = 20000;
+        await Run(3);
+        hotspot.Suspending();
+        clock.UtcAhead = 3600000;
+        await Run(3);
+        Assert.DoesNotContain(WokeLine, os.LogLines);
+    }
+
+    // An offline PC isn't kept waiting on a DNS lookup, and an upstream DNS error still
+    // means this PC answers.
+    [Theory]
+    [InlineData(null, 0, 0, false)]
+    [InlineData("{eth}", 0, 1, true)]
+    [InlineData("{eth}", 2, 1, false)]
+    [InlineData("{eth}", 1, 1, false)]
+    public async Task TheHealthCheckAsksDnsOnlyWithInternet(string internet, int dns,
+        int probes, bool warned)
+    {
+        await hotspot.TurnOn();
+        os.InternetId = internet;
+        os.DnsResult = (DnsProbeResult)dns;
+        await Run(63);
+        Assert.Equal(probes, os.DnsReads);
+        Assert.Equal(warned, hotspot.Message.Contains("(DNS)"));
+    }
+
+    // Choosing what to share, and the settings, are read on a worker.
+    [Fact]
+    public async Task StartsAndSavesReadWindowsOffTheWindowsThread()
+    {
+        os.ReadGate = new TaskCompletionSource<bool>();
+        var on = hotspot.TurnOn();
+        Assert.False(on.IsCompleted);
+        Assert.Empty(os.Calls);
+        os.ReadGate.SetResult(true);
+        await on;
+        Assert.Equal(new[] { "start {eth}" }, os.Calls);
+        os.ReadGate = new TaskCompletionSource<bool>();
+        var save = hotspot.SaveNetwork("Cafe", "password456");
+        Assert.False(save.IsCompleted);
+        Assert.DoesNotContain(os.Calls, c => c.StartsWith("write-ap"));
+        os.ReadGate.SetResult(true);
+        Assert.Null(await save);
+        Assert.Contains("write-ap Cafe Auto Wpa2", os.Calls);
+    }
+
+    [Fact]
+    public async Task OnlyDiagnoseAsksForTheSlowConnectionDetails()
+    {
+        await hotspot.TurnOn();
+        await Run(60);
+        Assert.Equal(0, os.DiagnosticSourcesReads);
+        await Diagnostics.Run(os, hotspot);
+        Assert.Equal(1, os.DiagnosticSourcesReads);
+    }
+
+    [Theory]
+    [InlineData(22, "is turned off in Device Manager", "virtual-device-enable",
+        "enable-virtual-device")]
+    [InlineData(10, "Windows error code 10", "virtual-device-restart",
+        "restart-virtual-device")]
+    public async Task AFailedVirtualAdapterIsFixedThroughUac(int code, string text, string op,
+        string call)
+    {
+        os.VirtualAdapter = new AdapterInfo
+        {
+            Name = "Microsoft Wi-Fi Direct Virtual Adapter", InstanceId = "SWD\\VWIFI\\1",
+            Problem = code
+        };
+        var check = await Find("Wi-Fi adapter");
+        Assert.Equal(Verdict.Fail, check.Verdict);
+        Assert.Contains("is working. ", check.Text);
+        Assert.Contains(text, check.Text);
+        Assert.Equal(new[] { op }, check.Operations);
+        os.ExecuteAdmin = true;
+        Assert.Null(await check.Fix());
+        Assert.Equal(new[] { "elevate " + op, call }, os.Calls);
+    }
+
+    [Fact]
+    public async Task AVirtualAdapterWindowsDoesntListOrCantReadIsntAFault()
+    {
+        Assert.Equal(Verdict.Pass, (await Find("Wi-Fi adapter")).Verdict);
+        os.VirtualAdapterFails = true;
+        os.VirtualAdapter = new AdapterInfo { Name = "x", Problem = 22 };
+        Assert.Equal(Verdict.Pass, (await Find("Wi-Fi adapter")).Verdict);
+    }
+
+    [Theory]
+    [InlineData(0, null)]
+    [InlineData(1, "0.0.0.0/1")]
+    [InlineData(3, "0.0.0.0/1")]
+    [InlineData(2, "overlap the hotspot's range")]
+    public async Task AVpnRouteIsWarnedOfEvenWhenSharingHardware(int routes, string text)
+    {
+        os.Routes = routes;
+        var check = await Find("Connection shared");
+        Assert.Equal(text == null ? Verdict.Pass : Verdict.Warn, check.Verdict);
+        if (text != null)
+        {
+            Assert.Contains(text, check.Text);
+            Assert.Equal("ms-settings:network-vpn", check.Target);
+        }
+        os.RoutesFail = true;
+        Assert.Equal(Verdict.Pass, (await Find("Connection shared")).Verdict);
+    }
+
+    [Theory]
+    [InlineData(true, false, " a VPN, so")]
+    [InlineData(false, true, " a Hyper-V or WSL virtual switch, so")]
+    [InlineData(false, false, " a VPN or virtual adapter, so")]
+    public async Task TheSharedAdapterIsNamedForWhatItIs(bool tunnel, bool virtualSwitch,
+        string text)
+    {
+        os.SourceList[0].Hardware = false;
+        os.SourceList[0].VpnTunnel = tunnel;
+        os.SourceList[0].LocalVirtualSwitch = virtualSwitch;
+        Assert.Contains(text, (await Find("Connection shared")).Text);
+    }
+
+    [Fact]
+    public async Task AnUpstreamDnsErrorIsntBlamedOnTheFirewall()
+    {
+        os.TetherNow.State = TetherState.On;
+        os.DnsResult = DnsProbeResult.UpstreamError;
+        os.FirewallList.Add("Contoso Firewall");
+        var check = await Find("Addresses and name lookups");
+        Assert.Equal(Verdict.Warn, check.Verdict);
+        Assert.Contains("no firewall is blocking them", check.Text);
+        Assert.Contains("127.0.0.1", check.Text);
+        Assert.DoesNotContain("Contoso", check.Text);
+        Assert.Equal(0, os.FirewallReads);
+    }
+
+    [Fact]
+    public async Task SecuritySoftwareIsReadOnlyOnceSomethingIsBlocked()
+    {
+        os.TetherNow.State = TetherState.On;
+        Assert.Equal(Verdict.Pass, (await Find("Addresses and name lookups")).Verdict);
+        Assert.Equal(0, os.FirewallReads);
+        os.Dns = false;
+        os.BlockAllInbound = true;
+        var check = await Find("Addresses and name lookups");
+        Assert.Equal(Verdict.Fail, check.Verdict);
+        Assert.Contains("Block all incoming connections", check.Text);
+        Assert.Equal(2, os.FirewallReads);
+        os.Dns = true;
+        os.ClientList.Add(new ClientInfo { Mac = "AA", Address = "169.254.3.4" });
+        os.TetherNow.Clients = 1;
+        check = await Find("Addresses and name lookups");
+        Assert.Equal(Verdict.Warn, check.Verdict);
+        Assert.Contains("allow DHCP on ports 67 and 68", check.Text);
+        Assert.EndsWith("Firewall & network protection.", check.Text);
+    }
+
+    [Fact]
+    public async Task AWslOrHyperVSwitchInTheHotspotsRangeIsntBlamedOnARouter()
+    {
+        os.InterfaceList.Add(new SourceInfo
+        {
+            Id = "{wsl}", Name = "vEthernet (WSL)", Addresses = new[] { "192.168.128.1/20" },
+            LocalVirtualSwitch = true
+        });
+        var check = await Find("Address range");
+        Assert.Equal(Verdict.Fail, check.Verdict);
+        Assert.Contains("Hyper-V or WSL virtual switch", check.Text);
+        Assert.Contains("wsl --shutdown", check.Text);
+        Assert.DoesNotContain("router", check.Text);
+    }
+
+    SourceInfo OnWifi(int khz, string band, bool denied = false)
+    {
+        var wifi = new SourceInfo
+        {
+            Id = "{wifi}", Name = "Home", IanaType = 71, Hardware = true, Internet = true,
+            Cost = "Unrestricted", WifiFrequencyKhz = khz, WifiBand = band,
+            WifiLocationDenied = denied
+        };
+        os.SourceList = new List<SourceInfo> { wifi };
+        os.InternetId = "{wifi}";
+        return wifi;
+    }
+
+    [Theory]
+    [InlineData(5500000, "FiveGigahertz", false, true)]
+    [InlineData(5250000, "FiveGigahertz", false, true)]
+    [InlineData(5730000, "FiveGigahertz", false, true)]
+    [InlineData(5745000, "FiveGigahertz", false, false)]
+    [InlineData(5180000, "FiveGigahertz", false, false)]
+    [InlineData(5500000, "Auto", true, true)]
+    [InlineData(5500000, "Auto", false, false)]
+    public async Task ADfsChannelUpstreamSuggestsTwoPointFour(int khz, string hotspotBand,
+        bool startFailed, bool warned)
+    {
+        os.Ap.Band = hotspotBand;
+        if (startFailed)
+        {
+            os.StartStatus = "Unknown";
+            await hotspot.TurnOn();
+            Assert.True(hotspot.StartFailed);
+        }
+        OnWifi(khz, "5 GHz");
+        var check = await Find("Wi-Fi band");
+        Assert.Equal(warned, check.Text.Contains("(DFS)"));
+        if (warned)
+        {
+            Assert.Equal(Verdict.Warn, check.Verdict);
+            Assert.Equal("Use 2.4 GHz", check.FixLabel);
+            Assert.Equal("TwoPointFourGigahertz", check.BandTarget);
+        }
+    }
+
+    [Theory]
+    [InlineData(true, "location access is off")]
+    [InlineData(false, "couldn't read which band")]
+    public async Task LocationIsBlamedOnlyWhenWindowsSaysSo(bool denied, string text)
+    {
+        os.Ap.Band = "FiveGigahertz";
+        OnWifi(0, null, denied);
+        var check = await Find("Wi-Fi band");
+        Assert.Equal(Verdict.CantCheck, check.Verdict);
+        Assert.Contains(text, check.Text);
+    }
+
+    [Fact]
+    public async Task DfsDoesNotOfferABandRepairWhenSupportIsUnknown()
+    {
+        os.Ap.Bands = Array.Empty<string>();
+        os.Ap.Band = "FiveGigahertz";
+        OnWifi(5500000, "5 GHz");
+        var check = await Find("Wi-Fi band");
+        Assert.Null(check.Fix);
+    }
+
+    [Theory]
+    [InlineData("Auto", true)]
+    [InlineData("FiveGigahertz", true)]
+    public async Task SharingEthernetNotesAdaptersThatNeedWifiForFiveGigahertz(string band,
+        bool noted)
+    {
+        os.Ap.Band = band;
+        var check = await Find("Wi-Fi band");
+        Assert.Equal(noted, check.Text.Contains("Intel and Realtek"));
+        OnWifi(2412000, "2.4 GHz");
+        os.Ap.Band = "Auto";
+        Assert.DoesNotContain("Intel and Realtek", (await Find("Wi-Fi band")).Text);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FastStartupIsNamedOnlyWhenItsOn(bool on)
+    {
+        os.FastStartupOn = on;
+        os.Services["ipnat"].ExitCode = 31;
+        os.UnloadFailed = true;
+        var check = await Find("Internet sharing driver");
+        Assert.Equal(Verdict.Fail, check.Verdict);
+        Assert.Contains("A PC restart is needed.", check.Text);
+        Assert.Equal(on, check.Text.Contains("Fast Startup"));
+    }
+
+    [Fact]
+    public void HostsIcsNamesDevicesInTheHotspotsRange()
+    {
+        string content = string.Join("\r\n", new[]
+        {
+            "# Copyright (c) 1993-2001 Microsoft Corp.",
+            "192.168.137.1 HOST.mshome.net # 2026 12 12 1 0 0 0 0",
+            "192.168.137.23 Phone.mshome.net # 2026 12 12",
+            "192.168.137.24\tLaptop.MSHOME.NET",
+            "192.168.137.25",
+            "192.168.1.30 Router.mshome.net",
+            "192.168.137.026 Padded.mshome.net",
+            "not-an-address Name",
+            "#192.168.137.27 Commented.mshome.net",
+            "192.168.137.23 Phone2.mshome.net",
+            "192.168.137.28 bad\u0007name",
+            "192.168.137.29 .mshome.net"
+        });
+        var names = WindowsPlatform.ParseHostsIcs(content, "192.168.137.1");
+        Assert.Equal(new Dictionary<string, string>
+        {
+            { "192.168.137.23", "Phone2" }, { "192.168.137.24", "Laptop" }
+        }, names);
+        Assert.Empty(WindowsPlatform.ParseHostsIcs(null, "192.168.137.1"));
+    }
+
+    [Fact]
+    public void OnlyEnabledFirewallsAreNamedOnce()
+    {
+        var names = WindowsPlatform.EnabledFirewalls(new (string, object)[]
+        {
+            ("Microsoft Defender Firewall", 0x61100u), ("Old Firewall", 0x60100u),
+            ("", 0x61100u), ("microsoft defender firewall ", 0x61100u), ("No State", null),
+            ("Contoso", 266256)
+        });
+        Assert.Equal(new[] { "Microsoft Defender Firewall", "Contoso" }, names);
+    }
+
+    [Fact]
+    public void EachAdapterKeepsItsBestConnectedProfile()
+    {
+        var wifi = Guid.NewGuid();
+        var ethernet = Guid.NewGuid();
+        var profiles = new[]
+        {
+            (Id: wifi, Name: "Stale cafe", Level: 1), (Id: ethernet, Name: "Office", Level: 3),
+            (Id: wifi, Name: "Home", Level: 3), (Id: wifi, Name: "Other", Level: 2)
+        };
+        var best = WindowsPlatform.BestPerAdapter(profiles, p => p.Id, p => p.Level);
+        Assert.Equal(new[] { "Home", "Office" }, best.Select(p => p.Name));
+    }
+
+    [Theory]
+    [InlineData(null, "unknown")]
+    [InlineData(0, "allowed")]
+    [InlineData(0x20, "allowed")]
+    [InlineData(0x8, "set")]
+    [InlineData(0x10, "set")]
+    [InlineData(0x18, "set")]
+    public void PnPCapabilitiesAcceptsEitherPowerBit(int? caps, string power)
+    {
+        Assert.Equal(power, WindowsPlatform.PowerFromCapabilities(caps));
+    }
+
+    [Fact]
+    public void AdapterPowerWritesBothBits()
+    {
+        Assert.Equal(0x38, WindowsPlatform.WithPowerOff(0x20, false));
+        Assert.Equal(0x20, WindowsPlatform.WithPowerOff(0x38, true));
+        Assert.Equal(0x20, WindowsPlatform.WithPowerOff(0x28, true));
+    }
+
+    [Theory]
+    [InlineData(true, @"C:\Program Files", @"C:\Program Files\OneClickHotspot")]
+    [InlineData(false, @"C:\Program Files", @"C:\Users\me\AppData\Local\OneClickHotspot")]
+    [InlineData(true, @"\\server\share", @"C:\Users\me\AppData\Local\OneClickHotspot")]
+    [InlineData(true, "", @"C:\Users\me\AppData\Local\OneClickHotspot")]
+    public void AnElevatedCopyLogsWhereOnlyAdministratorsCanWrite(bool admin,
+        string programFiles, string folder)
+    {
+        Assert.Equal(folder, WindowsPlatform.LogFolder(admin, programFiles,
+            @"C:\Users\me\AppData\Local"));
+    }
+
+    [Fact]
+    public void TheLogOpensInWindowsNotepadNotTheUsersLogApp()
+    {
+        var log = WindowsPlatform.OpenInfo(@"C:\Program Files\OneClickHotspot\OneClickHotspot.log");
+        Assert.Equal(Path.Combine(Environment.SystemDirectory, "notepad.exe"), log.FileName);
+        Assert.Equal("\"C:\\Program Files\\OneClickHotspot\\OneClickHotspot.log\"", log.Arguments);
+        Assert.False(log.UseShellExecute);
+        var page = WindowsPlatform.OpenInfo("ms-settings:network-mobilehotspot");
+        Assert.Equal("ms-settings:network-mobilehotspot", page.FileName);
+        Assert.True(page.UseShellExecute);
+    }
+
+    [Theory]
+    [InlineData(4551, true)]
+    [InlineData(1260, true)]
+    [InlineData(5, false)]
+    public void SmartAppControlIsNamedWhenItBlockedTheLibrary(int code, bool named)
+    {
+        string text = HotspotForm.NativeLoadMessage(new Win32Exception(code));
+        Assert.Equal(named, text.Contains("Smart App Control"));
+        Assert.Equal(!named, text.Contains("Security software"));
+        Assert.Contains(new Win32Exception(code).Message, text);
+        Assert.Contains("Security software", HotspotForm.NativeLoadMessage(
+            new InvalidDataException("The Rust core ABI is incompatible.")));
+        Assert.Contains("couldn't load", HotspotForm.NativeLoadMessage(null));
+    }
+
+    [Fact]
+    public void TheLogNamesTheProcessAndWindowsArchitectures()
+    {
+        Assert.Contains("(" + System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture +
+            " on " + System.Runtime.InteropServices.RuntimeInformation.OSArchitecture + ")",
+            Support.About(os));
+    }
+}
+
+// The window's power messages and its 3 s or 15 s pace.
+[Collection("WinForms")]
+public class PowerFormTests
+{
+    const string WokeLine = "The PC woke from sleep or hibernation.";
+    static readonly Guid MonitorPowerOn = new Guid("02731015-4510-4526-99E6-E5A17EBD1AEA");
+    static readonly Guid DisplayState = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
+
+    static void OnUiThread(Action action)
+    {
+        Exception error = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                Application.EnableVisualStyles();
+                action();
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.IsBackground = true;
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(60)), "UI test timed out.");
+        if (error != null)
+        {
+            ExceptionDispatchInfo.Capture(error).Throw();
+        }
+    }
+
+    static void Pump(Task task)
+    {
+        while (!task.IsCompleted)
+        {
+            Application.DoEvents();
+        }
+        task.GetAwaiter().GetResult();
+    }
+
+    static void Broadcast(HotspotForm form, int change, IntPtr data = default(IntPtr))
+    {
+        Members.Call(form, "WndProc", Message.Create(form.Handle, 0x0218, (IntPtr)change, data));
+        Application.DoEvents();
+    }
+
+    // POWERBROADCAST_SETTING: the setting, the data's length and a DWORD of data.
+    static void Setting(HotspotForm form, Guid setting, int value, int length = 4)
+    {
+        IntPtr data = System.Runtime.InteropServices.Marshal.AllocHGlobal(24);
+        try
+        {
+            System.Runtime.InteropServices.Marshal.StructureToPtr(setting, data, false);
+            System.Runtime.InteropServices.Marshal.WriteInt32(data, 16, length);
+            System.Runtime.InteropServices.Marshal.WriteInt32(data, 20, value);
+            Broadcast(form, 0x8013, data);
+        }
+        finally
+        {
+            System.Runtime.InteropServices.Marshal.FreeHGlobal(data);
+        }
+    }
+
+    [Fact]
+    public void PowerRegistrationsAreReleasedOnRecreationAndDispose()
+    {
+        OnUiThread(() =>
+        {
+            var form = new HotspotForm(new FakeWindows(), new FakeClock(), false);
+            int destroyed = 0;
+            using (form)
+            {
+                _ = form.Handle;
+                var names = new[] { "suspendNotification", "displayNotification" };
+                var registered = names.Where(n => Members.Get<IntPtr>(form, n) != IntPtr.Zero).ToArray();
+                form.HandleDestroyed += (sender, args) =>
+                {
+                    destroyed++;
+                    foreach (string name in names) { Assert.Equal(IntPtr.Zero, Members.Get<IntPtr>(form, name)); }
+                };
+                Members.Call(form, "RecreateHandle");
+                Assert.Equal(1, destroyed);
+                foreach (string name in registered) { Assert.NotEqual(IntPtr.Zero, Members.Get<IntPtr>(form, name)); }
+            }
+            Assert.Equal(2, destroyed);
+        });
+    }
+
+    [Fact]
+    public void OneWakeReportedThreeWaysIsHandledOnce()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                _ = form.Handle;
+                var hotspot = Members.Get<HotspotController>(form, "hotspot");
+                Broadcast(form, 0x0004);
+                Assert.True(Members.Get<bool>(hotspot, "suspending"));
+                Broadcast(form, 0x0012);
+                Broadcast(form, 0x0007);
+                Members.Call(form, "Woke", null,
+                    new PowerModeChangedEventArgs(PowerModes.Resume));
+                Application.DoEvents();
+                Assert.Single(os.LogLines, WokeLine);
+                Assert.False(Members.Get<bool>(hotspot, "suspending"));
+                // A distinct suspend followed by a quick resume is still a new wake.
+                Broadcast(form, 0x0004);
+                Broadcast(form, 0x0012);
+                Assert.False(Members.Get<bool>(hotspot, "suspending"));
+                Assert.Equal(2, os.LogLines.Count(line => line == WokeLine));
+                // A wake later on is a new one.
+                Members.Set(form, "resumedMs", -10000L);
+                Broadcast(form, 0x0012);
+                Assert.Equal(3, os.LogLines.Count(line => line == WokeLine));
+            }
+        });
+    }
+
+    [Fact]
+    public void OnlyAMissedPollWithTheDisplayOffSuggestsModernStandby()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            var clock = new FakeClock();
+            using (var form = new HotspotForm(os, clock, false))
+            {
+                _ = form.Handle;
+                // Windows' own report of the current state, as registering sends it.
+                Application.DoEvents();
+                var hotspot = Members.Get<HotspotController>(form, "hotspot");
+                hotspot.DisplayOff = false;
+                Setting(form, MonitorPowerOn, 1);
+                Assert.False(Members.Get<bool>(hotspot, "suspending"));
+                Broadcast(form, 0x8013);
+                Setting(form, DisplayState, 0, 3);
+                Setting(form, DisplayState, 0, 8);
+                Assert.False(hotspot.DisplayOff);
+                Pump(hotspot.Poll());
+                Setting(form, DisplayState, 0);
+                clock.Ms += 15000;
+                Pump(hotspot.Poll());
+                Assert.DoesNotContain(WokeLine, os.LogLines);
+                Assert.False(Members.Get<bool>(hotspot, "suspending"));
+                clock.Ms += 60000;
+                Setting(form, DisplayState, 1);
+                Pump(hotspot.Poll());
+                Assert.Single(os.LogLines, WokeLine);
+                Assert.False(Members.Get<bool>(hotspot, "suspending"));
+            }
+        });
+    }
+
+    [Fact]
+    public void TheDisplayComingOnBringsTheNextTickCloser()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                _ = form.Handle;
+                var timer = Members.Get<System.Windows.Forms.Timer>(form, "timer");
+                Pump((Task)Members.Call(form, "Initialize", false));
+                // The display may really be off while the tests run.
+                Members.Get<HotspotController>(form, "hotspot").DisplayOff = false;
+                Assert.Equal(15000, timer.Interval);
+                Setting(form, DisplayState, 1);
+                Assert.Equal(15000, timer.Interval);
+                Setting(form, DisplayState, 0);
+                Setting(form, DisplayState, 2);
+                Assert.Equal(15000, timer.Interval);
+                Setting(form, DisplayState, 1);
+                Assert.Equal(3000, timer.Interval);
+                timer.Stop();
+            }
+        });
+    }
+
+    // Activation and startup together read the network and connections once.
+    [Fact]
+    public void RefreshesAskedWhileOneRunsJoinIt()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                _ = form.Handle;
+                os.ReadGate = new TaskCompletionSource<bool>();
+                var activated = typeof(Form).GetMethod("OnActivated",
+                    BindingFlags.NonPublic | BindingFlags.Instance);
+                activated.Invoke(form, new object[] { EventArgs.Empty });
+                activated.Invoke(form, new object[] { EventArgs.Empty });
+                var start = (Task)Members.Call(form, "Initialize", false);
+                Assert.Equal(1, os.SourcesReads);
+                os.ReadGate.SetResult(true);
+                Pump(start);
+                Assert.Equal(1, os.SourcesReads);
+                Assert.Equal("MyHotspot", Members.Get<TextBox>(form, "ssid").Text);
+                Members.Get<System.Windows.Forms.Timer>(form, "timer").Stop();
+            }
+        });
+    }
+
+    // Opening the list never waits for Windows: it shows what it has, then what's read.
+    [Fact]
+    public void OpeningTheConnectionListDoesntWaitForWindows()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using (var form = new HotspotForm(os, new FakeClock(), false))
+            {
+                _ = form.Handle;
+                Pump((Task)Members.Call(form, "ReadSources"));
+                var source = Members.Get<ComboBox>(form, "source");
+                var first = source.Items[0];
+                Assert.Equal(2, source.Items.Count);
+                // Unchanged, the list isn't refilled.
+                Pump((Task)Members.Call(form, "ReadSources"));
+                Assert.Same(first, source.Items[0]);
+                os.ReadGate = new TaskCompletionSource<bool>();
+                os.SourceList.Add(new SourceInfo
+                {
+                    Id = "{wifi}", Name = "Home", IanaType = 71, Hardware = true
+                });
+                Members.Call(source, "OnDropDown", EventArgs.Empty);
+                Assert.Equal(2, source.Items.Count);
+                os.ReadGate.SetResult(true);
+                for (int i = 0; i < 20 && source.Items.Count == 2; i++)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(5);
+                }
+                Assert.Equal(3, source.Items.Count);
+            }
+        });
+    }
+}
+
+// The clipboard as Windows keeps it: a number that changes with its contents.
+sealed class FakeClipboard : IClipboard
+{
+    // How many more times another program has it open.
+    public int Busy;
+    public int Opens;
+    public uint Sequence { get; private set; } = 5;
+    public IntPtr Owner { get; private set; }
+    public Action OnClose;
+    IntPtr opener;
+    public string Text;
+    public readonly Dictionary<string, byte[]> Formats = new Dictionary<string, byte[]>();
+    public string Refuses;
+    readonly List<string> names = new List<string>();
+    bool open;
+
+    public bool Open(IntPtr owner)
+    {
+        if (Busy > 0)
+        {
+            Busy--;
+            return false;
+        }
+        Opens++;
+        opener = owner;
+        return open = true;
+    }
+
+    public void Close()
+    {
+        open = false;
+        OnClose?.Invoke();
+    }
+
+    public bool Empty()
+    {
+        Assert.True(open);
+        Owner = opener;
+        Text = null;
+        Formats.Clear();
+        Sequence++;
+        return true;
+    }
+
+    public uint Register(string name)
+    {
+        names.Add(name);
+        return 0xC000u + (uint)names.Count - 1;
+    }
+
+    public bool Set(uint format, byte[] data)
+    {
+        Assert.True(open);
+        if (format == 13)
+        {
+            Assert.Equal(0, data.Length % 2);
+            string decoded = System.Text.Encoding.Unicode.GetString(data);
+            Assert.EndsWith("\0", decoded, StringComparison.Ordinal);
+            Text = decoded.Substring(0, decoded.Length - 1);
+        }
+        else
+        {
+            string name = names[(int)(format - 0xC000)];
+            if (name == Refuses) { return false; }
+            Formats[name] = data;
+        }
+        Sequence++;
+        return true;
+    }
+
+    public void CopyElsewhere(string text)
+    {
+        Owner = (IntPtr)42;
+        Text = text;
+        Formats.Clear();
+        Sequence++;
+    }
+}
+
+public class ClipboardTests
+{
+    readonly FakeClipboard windows = new FakeClipboard();
+    PrivateClipboard Clipboard => new PrivateClipboard(windows);
+
+    [Fact]
+    public void ASecretIsKeptOutOfHistoryTheCloudAndMonitors()
+    {
+        uint sequence = Clipboard.Copy(IntPtr.Zero, "pa ss", secret: true);
+        Assert.Equal(windows.Sequence, sequence);
+        Assert.Equal("pa ss", windows.Text);
+        Assert.Equal(new[]
+        {
+            "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard",
+            "ExcludeClipboardContentFromMonitorProcessing"
+        }, windows.Formats.Keys.OrderBy(k => k));
+        // A DWORD of 0: no.
+        Assert.All(windows.Formats.Values, value => Assert.Equal(new byte[4], value));
+    }
+
+    [Fact]
+    public void ASecretThatCantBeExcludedIsntCopied()
+    {
+        windows.Refuses = "CanUploadToCloudClipboard";
+        Assert.Equal(0u, Clipboard.Copy(IntPtr.Zero, "password", secret: true));
+        Assert.Null(windows.Text);
+    }
+
+    [Fact]
+    public void ItIsClearedOnlyWhileNothingElseWasCopied()
+    {
+        uint sequence = Clipboard.Copy(IntPtr.Zero, "password", secret: true);
+        windows.CopyElsewhere("someone else's");
+        int opens = windows.Opens;
+        Assert.True(Clipboard.Clear(sequence));
+        Assert.Equal(opens, windows.Opens);
+        Assert.Equal("someone else's", windows.Text);
+
+        sequence = Clipboard.Copy(IntPtr.Zero, "password", secret: true);
+        Assert.True(Clipboard.Clear(sequence));
+        Assert.Null(windows.Text);
+    }
+
+    [Fact]
+    public void AnotherOwnerCopyingDuringCloseIsNeverScheduledForClearing()
+    {
+        windows.OnClose = () => windows.CopyElsewhere("the next copy");
+        uint sequence = Clipboard.Copy((IntPtr)1, "secret", secret: true);
+        Assert.Equal(0u, sequence);
+        Assert.True(Clipboard.Clear(sequence));
+        Assert.Equal("the next copy", windows.Text);
+    }
+
+    [Fact]
+    public void ABusyClipboardIsRetriedBriefly()
+    {
+        windows.Busy = 4;
+        uint sequence = Clipboard.Copy(IntPtr.Zero, "password", secret: false);
+        Assert.NotEqual(0u, sequence);
+        windows.Busy = 5;
+        Assert.False(Clipboard.Clear(sequence));
+        Assert.Equal("password", windows.Text);
+        windows.Busy = 5;
+        Assert.Equal(0u, Clipboard.Copy(IntPtr.Zero, "other", secret: false));
+        Assert.Equal("password", windows.Text);
+    }
+
+    [Fact]
+    public void ReleaseVersionMetadataStaysInSync()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "build.ps1")))
+        {
+            dir = dir.Parent;
+        }
+        Assert.NotNull(dir);
+        string root = dir.FullName;
+
+        string csproj = File.ReadAllText(Path.Combine(root, "src", "OneClickHotspot.csproj"));
+        var csprojMatch = System.Text.RegularExpressions.Regex.Match(csproj, @"<Version>(\d+\.\d+\.\d+)</Version>");
+        Assert.True(csprojMatch.Success);
+        string expected = csprojMatch.Groups[1].Value;
+
+        string manifest = File.ReadAllText(Path.Combine(root, "src", "app.manifest"));
+        var manifestMatch = System.Text.RegularExpressions.Regex.Match(manifest, @"version=""(\d+\.\d+\.\d+)\.0""");
+        Assert.True(manifestMatch.Success);
+        Assert.Equal(expected, manifestMatch.Groups[1].Value);
+
+        string cargoToml = File.ReadAllText(Path.Combine(root, "native", "Cargo.toml"));
+        var cargoMatch = System.Text.RegularExpressions.Regex.Match(cargoToml, @"(?m)^version = ""(\d+\.\d+\.\d+)""");
+        Assert.True(cargoMatch.Success);
+        Assert.Equal(expected, cargoMatch.Groups[1].Value);
+
+        string cargoLock = File.ReadAllText(Path.Combine(root, "native", "Cargo.lock"));
+        var lockMatch = System.Text.RegularExpressions.Regex.Match(cargoLock, @"name = ""hotspot-core""\r?\nversion = ""(\d+\.\d+\.\d+)""");
+        Assert.True(lockMatch.Success);
+        Assert.Equal(expected, lockMatch.Groups[1].Value);
+
+        string noticesFirstLine = File.ReadLines(Path.Combine(root, "docs", "THIRD-PARTY-NOTICES.txt")).First();
+        Assert.StartsWith("One Click Hotspot " + expected + " ", noticesFirstLine, StringComparison.Ordinal);
     }
 }

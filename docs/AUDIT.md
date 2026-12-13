@@ -1,5 +1,45 @@
 # Freeware implementation notes
 
+## Version 1.3.4 review
+
+- Native core bumped to **ABI 4**: `oh_adapter_kinds` classifies adapters into Physical, Tethered,
+  Hyper-V External Switch, Local Virtual Switch (`vEthernet (WSL)`/`Default Switch`), VPN tunnel, and
+  Wi-Fi Direct Virtual (`vwifimp`); `oh_vpn_routes` checks default and split-default (`0.0.0.0/1` +
+  `128.0.0.0/1`) plus subnet-overlapping VPN routes; `oh_dns_probe` returns tri-state
+  `Blocked`/`Answered`/`UpstreamError` with fixed stack query and sinkhole fallback;
+  `oh_wlan_frequency` passes the active SSID/BSS type for hidden networks, falls back to
+  `wlan_intf_opcode_channel_number` + PHY type, and distinguishes `ERROR_ACCESS_DENIED (-5)`;
+  `oh_virtual_wifi_adapter` checks `vwifimp` health; `oh_neighbors` uses `GetIpNetTable2` ranked by ICS
+  subnet and reachability state; and native Win32 exports (`oh_service_set_start`, `oh_service_stop`,
+  `oh_device_change`) retire `sc.exe` and `pnputil.exe` from elevated repairs.
+- `native/build.ps1` adds `-C link-arg=/Brepro`, version-sorted SDK/MSVC discovery (avoiding WDK
+  `wdf` sort breakage), host-matched ARM64 linker/tests, `-UsePrebuilt <dir>` for two-stage DLL
+  signing, and emits `native.manifest` so `NativeCore.Load` skips embedded archive decompression and
+  allocation on verified cache hits.
+- Backend reliability, security & performance: plain-verb `--admin` arguments remove base64 and
+  device IDs from elevated command lines; `Main` enables `SetDefaultDllDirectories(0x800)`;
+  elevated UI runs log under `ProgramFiles\OneClickHotspot` and open logs directly in `notepad.exe`;
+  Smart App Control / App Control (`4551`/`1260`) and `ProcessArchitecture` are reported cleanly;
+  `RegisterSuspendResumeNotification` and `RegisterPowerSettingNotification` track suspend,
+  resume and console display events. A gap longer than 30 seconds between polls with the
+  display off also triggers wake recovery for Modern Standby. `Diagnostics` adds VPN-route, `hosts.ics`, DFS
+  channel, Hyper-V/WSL switch, `FirewallProduct` active-state, Windows Firewall `BlockAllInboundTraffic`,
+  direct CIM power (`0x18`), multi-radio Wi-Fi, and boot-bounded `NatUnloadFailed()` checks.
+  Connection and access-point reads use `ReadAsync`, `Activated`/`Initialize` consolidate visible refreshes, and
+  hidden steady timer interval switches to 15 s.
+- UX, accessibility & privacy: focus is preserved across disabling controls (Save, Keep, Diagnose),
+  Diagnose updates `summaryState` for export/log/restart messages, Save reads **Save and restart**
+  while active, the window uses `SetWindowDisplayAffinity` while secrets are visible, **Copy** writes
+  passwords with clipboard-history/cloud-sync/monitor exclusions and 60 s sequence-checked auto-clear,
+  fonts scale with Windows `TextScaleFactor` up to 225%, High Contrast adds borders and highlight focus,
+  connected devices keep MAC selection across updates with `Ctrl+C`/menu copy and content-sized
+  columns, and inline validation blocks invalid credential edits while allowing connection-only changes.
+- Release & installer: GitHub Immutable Releases and `v*` tag ruleset enabled; `.github/workflows/release.yml`
+  adds minimal permissions, two-stage SignPath DLL signing, early tag/version validation, toolchain logging,
+  and `actions/attest-build-provenance`; `README.md` installer refuses elevated sessions, narrows process
+  checks, conditionally enables TLS 1.2 while preserving `SystemDefault`, handles 403/429 rate limits and
+  missing digests distinctly, and keeps `temp` cleanup from masking errors.
+
 ## Version 1.3.3 review
 
 - `WindowsPlatform.IcsGateway()` (`NormalizeGateway`) and `NativeCore.IcsDhcp` enforce

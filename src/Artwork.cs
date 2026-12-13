@@ -83,10 +83,13 @@ static class Artwork
     }
 
     // A transmitter with two rings of radio waves. Also used in the tray,
-    // where it must remain recognizable at just 16 physical pixels.
-    public static void Beacon(Graphics g, Rectangle bounds, Color fill, Color ink)
+    // where it must remain recognizable at just 16 physical pixels, and where the shape
+    // tells the states apart without color: waves when on, "!" for a problem, and one
+    // hollow ring otherwise.
+    public static void Beacon(Graphics g, Rectangle bounds, Color fill, Color ink,
+        HotspotStatus state = HotspotStatus.On)
     {
-        var state = g.Save();
+        var saved = g.Save();
         float size = Math.Min(bounds.Width, bounds.Height);
         g.TranslateTransform(bounds.Left + bounds.Width / 2f, bounds.Top + bounds.Height / 2f);
         g.ScaleTransform(size / 48, size / 48);
@@ -96,14 +99,27 @@ static class Artwork
         using (var line = new Pen(ink, 2.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
         {
             g.FillEllipse(disc, -23, -23, 46, 46);
-            g.FillEllipse(dot, -4, -4, 8, 8);
-            for (int r = 9; r <= 15; r += 6)
+            if (state == HotspotStatus.On)
             {
-                g.DrawArc(line, -r, -r, r * 2, r * 2, -46, 92);
-                g.DrawArc(line, -r, -r, r * 2, r * 2, 134, 92);
+                g.FillEllipse(dot, -4, -4, 8, 8);
+                for (int r = 9; r <= 15; r += 6)
+                {
+                    g.DrawArc(line, -r, -r, r * 2, r * 2, -46, 92);
+                    g.DrawArc(line, -r, -r, r * 2, r * 2, 134, 92);
+                }
+            }
+            else if (state == HotspotStatus.Error)
+            {
+                g.FillRectangle(dot, -4, -16, 8, 20);
+                g.FillEllipse(dot, -5, 8, 10, 10);
+            }
+            else
+            {
+                line.Width = 6;
+                g.DrawEllipse(line, -11, -11, 22, 22);
             }
         }
-        g.Restore(state);
+        g.Restore(saved);
     }
 }
 
@@ -120,6 +136,11 @@ sealed class Card : TableLayoutPanel
         if (Parent == null || Theme.HighContrast)
         {
             base.OnPaintBackground(e);
+            if (Theme.HighContrast)
+            {
+                // The colors match the window's, so only a border sets the card apart.
+                e.Graphics.DrawRectangle(SystemPens.WindowFrame, 0, 0, Width - 1, Height - 1);
+            }
             return;
         }
         e.Graphics.Clear(Parent.BackColor);
@@ -156,7 +177,7 @@ sealed class EditFrame : Panel
     {
         base.OnPaint(e);
         bool focus = ContainsFocus;
-        Artwork.Box(e.Graphics, ClientRectangle, Theme.Field, focus ? Theme.Ink : Theme.Border,
+        Artwork.Box(e.Graphics, ClientRectangle, Theme.Field, Theme.Outline(focus),
             Font.Height / 3, focus ? 2 : 1);
     }
 }
@@ -205,7 +226,7 @@ sealed class ChoiceBox : ComboBox
         g.Clear(Parent.BackColor);
         var ink = Enabled ? ForeColor : Theme.Disabled;
         int unit = Font.Height;
-        Artwork.Box(g, ClientRectangle, Theme.Field, Focused ? Theme.Ink : Theme.Border,
+        Artwork.Box(g, ClientRectangle, Theme.Field, Theme.Outline(Focused),
             unit / 3, Focused ? 2 : 1);
         var area = new Rectangle(unit / 2, 0, Math.Max(0, Width - 2 * unit), Height);
         TextRenderer.DrawText(g, Text, Font, area, ink, TextFormatFlags.VerticalCenter |

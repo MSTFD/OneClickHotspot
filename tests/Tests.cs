@@ -110,13 +110,14 @@ sealed class FakeWindows : IWindows
         return result;
     }
 
-    public int SourcesReads, InternetIdReads;
+    public int SourcesReads, DiagnosticSourcesReads, InternetIdReads;
 
     // Null: Windows can't list them, as while a driver resets. Copies, as each read of
     // Windows gives new objects.
-    public IReadOnlyList<SourceInfo> Sources()
+    public IReadOnlyList<SourceInfo> Sources(bool diagnostic = false)
     {
         SourcesReads++;
+        if (diagnostic) { DiagnosticSourcesReads++; }
         return SourceList?.Select(Copy).ToList() ??
             throw new InvalidOperationException("The query timed out.");
     }
@@ -274,6 +275,13 @@ sealed class FakeWindows : IWindows
         return Adapter;
     }
 
+    // Windows' virtual Wi-Fi adapter for the hotspot; none by default.
+    public AdapterInfo VirtualAdapter = new AdapterInfo();
+    public bool VirtualAdapterFails;
+
+    public AdapterInfo VirtualWifiAdapter() => VirtualAdapterFails ?
+        throw new System.ComponentModel.Win32Exception(1168) : VirtualAdapter;
+
     public string AdapterPowerManagement(string instanceId)
     {
         return PowerManagement;
@@ -308,6 +316,10 @@ sealed class FakeWindows : IWindows
         Calls.Clear();
     }
 
+    public bool FastStartupOn = true;
+
+    public bool FastStartup() => FastStartupOn;
+
     public PolicyInfo Policies()
     {
         return Policy;
@@ -318,18 +330,38 @@ sealed class FakeWindows : IWindows
         return Gateway;
     }
 
-    public bool FirewallsFail;
+    public bool FirewallsFail, BlockAllInbound;
+    public int FirewallReads;
 
     public IReadOnlyList<string> Firewalls()
     {
+        FirewallReads++;
         return FirewallsFail ? throw new InvalidOperationException("The query timed out.") :
             FirewallList;
     }
 
-    public bool DnsAnswers(string gateway)
+    public bool FirewallBlocksAllInbound()
     {
-        return Dns;
+        FirewallReads++;
+        return BlockAllInbound;
     }
+
+    // When set, what the DNS probe finds; otherwise Dns says whether it answers.
+    public DnsProbeResult? DnsResult;
+    public int DnsReads;
+
+    public DnsProbeResult DnsProbe(string gateway)
+    {
+        DnsReads++;
+        return DnsResult ?? (Dns ? DnsProbeResult.Answered : DnsProbeResult.Blocked);
+    }
+
+    // A VPN's routes, as NativeCore.VpnRoutes reports them.
+    public int Routes;
+    public bool RoutesFail;
+
+    public int VpnRoutes(string gateway) => RoutesFail ?
+        throw new System.ComponentModel.Win32Exception(1168) : Routes;
 
     public bool IsAdmin()
     {
@@ -441,22 +473,29 @@ sealed class FakeWindows : IWindows
         PowerManagement = allowed ? "allowed" : "blocked";
     }
 
-    public void RestartDevice(string instanceId)
-    {
-        Privileged("restart-device");
-        Adapter.Problem = 0;
-    }
+    // Windows needs a restart to finish a device change (3010).
+    public bool DeviceNeedsReboot;
 
-    public void EnableDevice(string instanceId)
+    public bool RestartDevice(string instanceId) => ChangeDevice("restart-", instanceId);
+
+    public bool EnableDevice(string instanceId) => ChangeDevice("enable-", instanceId);
+
+    bool ChangeDevice(string verb, string instanceId)
     {
-        Privileged("enable-device");
-        Adapter.Problem = 0;
+        bool hosted = VirtualAdapter.InstanceId.Length > 0 &&
+            instanceId == VirtualAdapter.InstanceId;
+        Privileged(verb + (hosted ? "virtual-device" : "device"));
+        (hosted ? VirtualAdapter : Adapter).Problem = 0;
+        return DeviceNeedsReboot;
     }
 }
 
 sealed class FakeClock : IClock
 {
     public long Ms { get; set; }
+    // The wall clock runs with Ms, ahead by this much after a sleep nothing reported.
+    public long UtcAhead;
+    public long UtcMs => Ms + UtcAhead;
     // Runs after each delay, for what happens meanwhile.
     public Action Tick;
 
@@ -1624,14 +1663,14 @@ public class AdminTests
     public void ADisabledServiceGetsItsWindowsStartTypeBackAndStarts()
     {
         os.Services["icssvc"].StartMode = "disabled";
-        Assert.Equal(0, Admin.Execute(os, new[] { "service icssvc" }));
+        Assert.Equal(0, Admin.Execute(os, new[] { "service:icssvc" }));
         Assert.Equal(new[] { "start-mode icssvc demand", "start-service icssvc" }, os.Calls);
     }
 
     [Fact]
     public void AStoppedServiceIsOnlyStarted()
     {
-        Assert.Equal(0, Admin.Execute(os, new[] { "service SharedAccess" }));
+        Assert.Equal(0, Admin.Execute(os, new[] { "service:SharedAccess" }));
         Assert.Equal(new[] { "start-service SharedAccess" }, os.Calls);
     }
 
@@ -1639,7 +1678,7 @@ public class AdminTests
     public void AdapterPowerSavingIsTurnedOff()
     {
         os.PowerManagement = "allowed";
-        Assert.Equal(0, Admin.Execute(os, new[] { "adapter-power " + os.Adapter.InstanceId }));
+        Assert.Equal(0, Admin.Execute(os, new[] { "adapter-power" }));
         Assert.Equal(new[] { "adapter-power False" }, os.Calls);
     }
 
@@ -1647,15 +1686,15 @@ public class AdminTests
     public void ADisabledAdapterIsTurnedOn()
     {
         os.Adapter.Problem = 22;
-        Assert.Equal(0, Admin.Execute(os, new[] { "device-enable " + os.Adapter.InstanceId }));
+        Assert.Equal(0, Admin.Execute(os, new[] { "device-enable" }));
         Assert.Equal(new[] { "enable-device" }, os.Calls);
     }
 
     [Fact]
     public void OnlyTheWifiAdapterAndHotspotServicesCanBeTouched()
     {
-        int failed = Admin.Execute(os, new[] { @"device-restart USB\OTHER", "service Spooler",
-            "device-restart " + os.Adapter.InstanceId });
+        int failed = Admin.Execute(os, new[] { @"device-restart USB\OTHER", "service:Spooler",
+            "device-restart" });
         Assert.Equal(0b011, failed);
         Assert.Equal(new[] { "restart-device" }, os.Calls);
     }
@@ -1663,10 +1702,12 @@ public class AdminTests
     [Fact]
     public void TheDriverOperationHasNoOtherTargetsOrArbitraryServiceStops()
     {
-        var ops = new[] { "driver-restart Spooler", "driver-restart wlansvc",
-            "driver-restart icssvc", "driver-restart SharedAccess", "driver-restart ipnat x",
-            "driver-restart ipnat\0", "service ipnat", "service-stop icssvc",
-            "service-stop ipnat", "service-stop SharedAccess", "device-restart " };
+        var ops = new[] { "driver-restart:Spooler", "driver-restart:wlansvc",
+            "driver-restart:icssvc", "driver-restart:SharedAccess", "driver-restart:ipnat x",
+            "driver-restart:ipnat\0", "service:ipnat", "service-stop:icssvc",
+            "service-stop:ipnat", "service-stop:SharedAccess", "device-restart ",
+            "driver-restart ipnat", "service icssvc", "Service:icssvc", "service:icssvc ",
+            "device-restart " + os.Adapter.InstanceId };
         Assert.Equal((1 << ops.Length) - 1, Admin.Execute(os, ops));
         Assert.Empty(os.Calls);
     }
@@ -1678,7 +1719,7 @@ public class AdminTests
     public void DriverRestartAlwaysTriesToRestoreBothSharingServices(string fail, int result)
     {
         os.RefuseStart = fail;
-        Assert.Equal(result, Admin.Execute(os, new[] { "driver-restart ipnat" }));
+        Assert.Equal(result, Admin.Execute(os, new[] { "driver-restart:ipnat" }));
         Assert.Equal(new[]
         {
             "stop-service icssvc", "stop-service SharedAccess", "stop-service ipnat",
@@ -1691,7 +1732,7 @@ public class AdminTests
     {
         os.Services["icssvc"].StartMode = "disabled";
         os.AdminFails = true;
-        Assert.Equal(1, Admin.Execute(os, new[] { "service icssvc" }));
+        Assert.Equal(1, Admin.Execute(os, new[] { "service:icssvc" }));
     }
 
     [Fact]
@@ -1699,7 +1740,7 @@ public class AdminTests
     {
         os.ElevateResult = null;
         Assert.Equal("You declined the administrator prompt, so nothing was changed.",
-            await Admin.Run(os, new[] { "service icssvc" }));
+            await Admin.Run(os, new[] { "service:icssvc" }));
     }
 
     [Fact]
@@ -1708,7 +1749,7 @@ public class AdminTests
         os.ElevateResult = unchecked((int)0xE0434352);
         Assert.Equal("Windows didn't allow starting the Windows Mobile Hotspot service, " +
             "or restarting the Wi-Fi adapter.",
-            await Admin.Run(os, new[] { "service icssvc", "device-restart x" }));
+            await Admin.Run(os, new[] { "service:icssvc", "device-restart" }));
     }
 
     [Fact]
@@ -1716,7 +1757,7 @@ public class AdminTests
     {
         os.ElevateResult = 0b10;
         Assert.Equal("Windows didn't allow restarting the Wi-Fi adapter.",
-            await Admin.Run(os, new[] { "service icssvc", "device-restart x" }));
+            await Admin.Run(os, new[] { "service:icssvc", "device-restart" }));
     }
 }
 
@@ -1826,7 +1867,7 @@ public class DiagnosticsTests
         Assert.Contains(text, check.Text);
         Assert.True(check.FixNeedsAdmin);
         Assert.Null(await check.Fix());
-        Assert.Equal(new[] { "elevate " + op + " " + os.Adapter.InstanceId }, os.Calls);
+        Assert.Equal(new[] { "elevate " + op }, os.Calls);
     }
 
     // Every radio off is airplane mode, or a PC whose only radio is Wi-Fi.
@@ -1886,7 +1927,7 @@ public class DiagnosticsTests
         Assert.Contains("is disabled", check.Text);
         Assert.True(check.FixNeedsAdmin);
         Assert.Null(await check.Fix());
-        Assert.Equal(new[] { "elevate service " + service }, os.Calls);
+        Assert.Equal(new[] { "elevate service:" + service }, os.Calls);
     }
 
     [Fact]
@@ -1921,7 +1962,7 @@ public class DiagnosticsTests
         Assert.Contains("disconnect", check.Confirm);
         Assert.Equal("Restart the internet sharing driver", check.FixLabel);
         Assert.Null(await check.Fix());
-        Assert.Equal("elevate driver-restart ipnat", os.Calls.First());
+        Assert.Equal("elevate driver-restart:ipnat", os.Calls.First());
         Assert.Equal(new[] { "start {eth}", "stop" }, os.Calls.Skip(7));
         Assert.Equal(TetherState.Off, os.TetherNow.State);
         Assert.False(check.NeedsRestart);
@@ -2014,7 +2055,7 @@ public class DiagnosticsTests
         Assert.StartsWith("Wait until", await hotspot.SetPowerSaving(true));
         os.ElevateGate.SetResult(true);
         await fixing;
-        Assert.Equal(new[] { "elevate service icssvc" }, os.Calls);
+        Assert.Equal(new[] { "elevate service:icssvc" }, os.Calls);
         Assert.Empty(os.Settings);
         Assert.Null(await hotspot.SaveNetwork("Cafe", "new password"));
     }
@@ -2125,9 +2166,7 @@ public class DiagnosticsTests
         Assert.Equal(verdict, check.Verdict.ToString());
         Assert.True(check.FixNeedsAdmin);
         await check.Fix();
-        string id = os.Adapter.InstanceId;
-        Assert.Equal(new[] { "elevate adapter-power " + id + "; device-restart " + id },
-            os.Calls);
+        Assert.Equal(new[] { "elevate adapter-power; device-restart" }, os.Calls);
     }
 
     // Only the registry is set ("set"), or the driver has no such setting.
@@ -2797,10 +2836,9 @@ public class DiagnoseFormTests
             await hotspot.Poll();
             gate.SetResult(true);
             await run;
-            string id = os.Adapter.InstanceId;
             Assert.Equal(1, prompts);
-            Assert.Equal("elevate adapter-power " + id + "; device-restart " + id +
-                "; service wlansvc; service SharedAccess; service icssvc; driver-restart ipnat",
+            Assert.Equal("elevate adapter-power; device-restart; service:wlansvc; " +
+                "service:SharedAccess; service:icssvc; driver-restart:ipnat",
                 Assert.Single(os.Calls, c => c.StartsWith("elevate ")));
             Assert.Single(os.Calls, c => c == "restart-device");
             Assert.True(os.Calls.IndexOf("start-service ipnat") < os.Calls.IndexOf("radio on"));
@@ -2977,7 +3015,7 @@ public class DiagnoseFormTests
             await form.Run(null);
             form.Confirm = (text, driver) => DialogResult.OK;
             Click(form, "Restart the internet sharing driver");
-            Assert.Contains("elevate driver-restart ipnat", os.Calls);
+            Assert.Contains("elevate driver-restart:ipnat", os.Calls);
             Assert.Contains("A PC restart is needed", Summary(form));
             // Checked again later, it's still stuck, and restarting the driver can't help.
             await form.Run(null);
@@ -3049,7 +3087,7 @@ public class DiagnoseFormTests
             await form.Run(null);
             form.Confirm = (_, driver) => DialogResult.OK;
             await form.Fix();
-            Assert.Equal(new[] { "radio on", "elevate service icssvc",
+            Assert.Equal(new[] { "radio on", "elevate service:icssvc",
                 "open ms-settings:network-mobilehotspot" }, os.Calls);
             Assert.True(FixAll(form).Enabled);
         }
@@ -3359,7 +3397,7 @@ public class HardwareTests
             return;
         }
         var os = new WindowsPlatform();
-        foreach (var s in os.Sources())
+        foreach (var s in os.Sources(true))
         {
             output.WriteLine("source " + s.Name + " | " + s.Description + " iana=" + s.IanaType +
                 " hw=" + s.Hardware + " internet=" + s.Internet + " cost=" + s.Cost +
@@ -3390,7 +3428,7 @@ public class HardwareTests
         output.WriteLine("ipnat failed to unload since boot " + os.NatUnloadFailed());
         var p = os.Policies();
         output.WriteLine("policy mdm=" + p.MdmInternetSharing + " gp=" + p.ShowSharedAccessUi);
-        output.WriteLine("gateway " + os.IcsGateway() + " dns=" + os.DnsAnswers(os.IcsGateway()));
+        output.WriteLine("gateway " + os.IcsGateway() + " dns=" + os.DnsProbe(os.IcsGateway()));
         output.WriteLine("firewalls " + string.Join(", ", os.Firewalls()));
         output.WriteLine("admin " + os.IsAdmin());
         Assert.NotEqual(TetherState.Unknown, t.State);

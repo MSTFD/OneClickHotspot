@@ -2,6 +2,21 @@
 # Payload and SHA-256 come from Microsoft's Visual Studio 18.4.1 package catalog.
 $ErrorActionPreference = 'Stop'
 $repository = Split-Path $PSScriptRoot -Parent
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path -LiteralPath $vswhere) {
+    $installation = & $vswhere -latest -products '*' -requiresAny `
+        -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 `
+        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if ($installation) {
+        $version = Get-ChildItem -LiteralPath (Join-Path $installation 'VC\Tools\MSVC') -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+' } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+        if ($version -and ([version]$version.Name).ToString(2) -ne '14.50') {
+            Write-Warning ("MSVC $($version.Name) differs from the bundled ARM64 CRT 14.50. " +
+                "Install the matching official ARM64 component in Visual Studio Installer to avoid CRT ABI skew.")
+        }
+    }
+}
 $folder = Join-Path $repository '.rust\msvc-arm64'
 New-Item -ItemType Directory -Path $folder -Force | Out-Null
 $archive = Join-Path $folder 'crt.vsix'

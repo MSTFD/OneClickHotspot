@@ -9,7 +9,8 @@
     <RootNamespace>OneClickHotspot</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>OneClickHotspot.ico</ApplicationIcon>
-    <Version>1.3.3</Version>
+    <Version>1.3.4</Version>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <Product>One Click Hotspot</Product>
     <PlatformTarget>AnyCPU</PlatformTarget>
@@ -29,13 +30,15 @@
   <ItemGroup>
     <RustSource Include="..\native\src\**\*.rs;..\native\Cargo.toml;..\native\Cargo.lock;..\native\build.ps1;..\native\.cargo\config.toml;..\native\rust-toolchain.toml;..\docs\THIRD-PARTY-NOTICES.txt" />
     <RustBinary Include="..\native\target\embedded\native.x64.dll.gz;..\native\target\embedded\native.x86.dll.gz;..\native\target\embedded\native.arm64.dll.gz;..\native\target\embedded\THIRD-PARTY-NOTICES.txt.gz" />
+    <RustBinary Include="..\native\target\embedded\native.manifest" />
+    <EmbeddedResource Include="..\native\target\embedded\native.manifest" LogicalName="native.manifest" />
     <EmbeddedResource Include="..\native\target\embedded\native.x64.dll.gz" LogicalName="native.x64.dll.gz" />
     <EmbeddedResource Include="..\native\target\embedded\native.x86.dll.gz" LogicalName="native.x86.dll.gz" />
     <EmbeddedResource Include="..\native\target\embedded\native.arm64.dll.gz" LogicalName="native.arm64.dll.gz" />
     <EmbeddedResource Include="..\native\target\embedded\THIRD-PARTY-NOTICES.txt.gz" LogicalName="THIRD-PARTY-NOTICES.txt.gz" />
   </ItemGroup>
 
-  <Target Name="BuildRustCore" BeforeTargets="PrepareForBuild"
+  <Target Name="BuildRustCore" BeforeTargets="PrepareForBuild" Condition="'$(SkipRustBuild)' != 'true'"
           Inputs="@(RustSource)" Outputs="@(RustBinary)">
     <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\native\build.ps1&quot;" />
   </Target>

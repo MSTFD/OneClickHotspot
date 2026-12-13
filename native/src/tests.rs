@@ -1,6 +1,15 @@
 use super::*;
 use std::ptr::{null, null_mut};
 
+fn dns_reply_matches(reply: &[u8], query: &[u8]) -> bool {
+    dns_reply_status(reply, query) == 1
+}
+
+#[test]
+fn abi_version_is_four() {
+    assert_eq!(oh_abi_version(), 4);
+}
+
 #[test]
 fn credentials_measure_utf8_bytes_and_printable_ascii() {
     for (ssid, pass, expected) in [
@@ -225,7 +234,19 @@ fn dns_health_requires_a_matching_successful_nontruncated_answer() {
 
 #[test]
 fn wifi_adapters_are_judged_by_their_driver_and_working_ones_come_first() {
-    use crate::windows::{is_wifi, rank};
+    use crate::windows::{Driver, rank, virtual_rank};
+    let is_wifi = |if_type, medium, characteristics, listed, name: &str| {
+        windows::is_wifi(
+            &Driver {
+                if_type,
+                medium,
+                characteristics,
+                name: name.into(),
+                ..Default::default()
+            },
+            listed,
+        )
+    };
     assert!(is_wifi(
         Some(71),
         Some(9),
@@ -265,9 +286,24 @@ fn wifi_adapters_are_judged_by_their_driver_and_working_ones_come_first() {
         false,
         "Contoso Bluetooth Wireless"
     ));
-    assert!(rank(0, false) > rank(22, true));
-    assert!(rank(0, true) > rank(0, false));
-    assert!(rank(10, true) > rank(22, false));
+    assert!(is_wifi(None, Some(1), Some(4), false, "Contoso"));
+    assert!(!is_wifi(None, None, Some(1), true, "Contoso Wi-Fi"));
+    for (service, enumerator) in [("VWIFIMP", ""), ("bthpan", ""), ("", "root"), ("", "SWD")] {
+        let mut device = Driver {
+            name: "Wi-Fi".into(),
+            service: service.into(),
+            enumerator: enumerator.into(),
+            ..Default::default()
+        };
+        assert!(!windows::is_wifi(&device, true));
+        device.if_type = Some(71);
+        assert!(!windows::is_wifi(&device, false));
+    }
+    assert!(rank(0, false, false) > rank(22, true, true));
+    assert!(rank(0, true, false) > rank(0, false, false));
+    assert!(rank(10, true, false) > rank(22, false, false));
+    assert!(rank(0, true, true) > rank(0, true, false));
+    assert!(virtual_rank(22) > virtual_rank(0));
 }
 
 #[test]
@@ -431,6 +467,7 @@ fn dns_reply_validates_answer_records_and_compression_pointers() {
     let mut cname_only = header_only.clone();
     cname_only.extend_from_slice(&[0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 60, 0, 3, 1, b'c', 0]);
     assert!(!dns_reply_matches(&cname_only, &query));
+    assert_eq!(dns_reply_status(&cname_only, &query), 2);
 
     // Truncated answer header and truncated RDATA.
     let mut valid_a = header_only.clone();
@@ -490,4 +527,304 @@ fn unaligned_pointers_are_rejected_before_use() {
         INVALID
     );
     assert_eq!(unsafe { windows::oh_wlan_frequency(odd.cast()) }, INVALID);
+    assert_eq!(unsafe { windows::oh_adapter_kinds(odd.cast(), 1) }, INVALID);
+    assert_eq!(
+        unsafe { windows::oh_virtual_wifi_adapter(odd.cast()) },
+        INVALID
+    );
+    // Byte strings have alignment 1. Check an invalid IPv4 slice at the odd address.
+    assert_eq!(unsafe { windows::oh_vpn_routes(odd, 1) }, INVALID);
+    assert_eq!(
+        unsafe { windows::oh_service_set_start(odd.cast(), 1, 2) },
+        INVALID
+    );
+    assert_eq!(unsafe { windows::oh_service_stop(odd.cast(), 1) }, INVALID);
+    assert_eq!(
+        unsafe { windows::oh_device_change(odd.cast(), 1, 1) },
+        INVALID
+    );
+}
+
+#[test]
+fn admin_exports_reject_invalid_arguments_without_opening_any_handles() {
+    use windows::{oh_device_change, oh_service_set_start, oh_service_stop};
+    let mut nul = [0u16; 513];
+    nul[..3].copy_from_slice(&[65, 0, 66]);
+    let space = [32u16, 9];
+    unsafe {
+        for (p, n) in [
+            (null(), 1),
+            (nul.as_ptr(), 0),
+            (nul.as_ptr(), 3),
+            (nul.as_ptr(), 513),
+        ] {
+            assert_eq!(oh_service_set_start(p, n, 3), INVALID);
+            assert_eq!(oh_service_stop(p, n), INVALID);
+            assert_eq!(oh_device_change(p, n, 0), INVALID);
+        }
+        assert_eq!(oh_device_change(space.as_ptr(), 2, 1), INVALID);
+        assert_eq!(oh_device_change(nul.as_ptr(), 1, 2), INVALID);
+        assert_eq!(oh_service_set_start(nul.as_ptr(), 1, 4), INVALID);
+        assert_eq!(oh_service_stop(nul.as_ptr(), 257), INVALID);
+    }
+}
+
+#[test]
+fn adapter_kinds_use_driver_identity_and_exclude_virtual_hardware() {
+    use windows::{Driver, classify_adapter, copy_text};
+    use windows_sys::Win32::NetworkManagement::IpHelper::MIB_IF_ROW2;
+    let mut row = MIB_IF_ROW2::default();
+    row.InterfaceAndOperStatusFlags._bitfield = 1;
+    let mut driver = Driver::default();
+    for t in [6, 71, 243, 244] {
+        row.Type = t;
+        assert_eq!(classify_adapter(&row, &driver), (1, 1));
+    }
+    for t in [23, 53, 131] {
+        row.Type = t;
+        assert_eq!(classify_adapter(&row, &driver), (5, 8));
+    }
+    row.Type = 6;
+    row.InterfaceAndOperStatusFlags._bitfield = 3;
+    assert_eq!(classify_adapter(&row, &driver), (0, 0));
+    row.InterfaceAndOperStatusFlags._bitfield = 1;
+    driver.matching_id = "ROOT\\tap0901".into();
+    assert_eq!(classify_adapter(&row, &driver), (5, 8));
+    driver.matching_id.clear();
+    row.TunnelType = 1;
+    assert_eq!(classify_adapter(&row, &driver), (5, 8));
+    row.TunnelType = 0;
+    driver.characteristics = Some(1);
+    assert_eq!(classify_adapter(&row, &driver), (0, 0));
+    driver.characteristics = Some(4);
+    for enumerator in ["ROOT", "swd"] {
+        driver.enumerator = enumerator.into();
+        assert_eq!(classify_adapter(&row, &driver), (0, 0));
+    }
+    for service in [
+        "Wintun",
+        "WireGuard",
+        "tailscale",
+        "tap0901",
+        "zttap",
+        "ZeroTier",
+        "OpenVPN",
+        "AnyConnect",
+        "GlobalProtect",
+        "NordLynx",
+        "Mullvad",
+        "ProtonVPN",
+        "CloudflareWarp",
+        "FortiClient",
+    ] {
+        driver.service = service.into();
+        assert_eq!(classify_adapter(&row, &driver), (5, 8), "{service}");
+    }
+    for service in ["BthPan", "RNDISMP6", "UsbNcm", "AppleNet", "netaapl64"] {
+        driver.service = service.into();
+        assert_eq!(classify_adapter(&row, &driver), (2, 1));
+    }
+    driver.service = "VMS_MP".into();
+    copy_text(&mut row.Alias, "vEthernet (Production)");
+    assert_eq!(classify_adapter(&row, &driver), (3, 1));
+    for name in [
+        "WSL",
+        "Default Switch",
+        "Internal",
+        "NAT",
+        "WinNAT",
+        "Docker",
+    ] {
+        copy_text(&mut row.Alias, &format!("vEthernet ({name})"));
+        assert_eq!(classify_adapter(&row, &driver), (4, 4));
+    }
+    driver.service.clear();
+    for name in ["VMnet8", "VirtualBox Host-Only Ethernet Adapter"] {
+        copy_text(&mut row.Alias, name);
+        assert_eq!(classify_adapter(&row, &driver), (4, 4));
+    }
+    copy_text(&mut row.Alias, "");
+    driver.service = "vWiFiMP".into();
+    assert_eq!(classify_adapter(&row, &driver), (6, 2));
+    row.Type = 71;
+    row.InterfaceAndOperStatusFlags._bitfield = 0;
+    assert_eq!(classify_adapter(&row, &Driver::default()), (6, 2));
+}
+
+#[test]
+fn vpn_routes_compare_metrics_and_require_both_halves_on_one_interface() {
+    use windows::{Route, vpn_route_flags};
+    let gateway = Ipv4Addr::new(192, 168, 137, 1);
+    let route = |address: &str, prefix, metric, vpn_index| Route {
+        network: address.parse().unwrap(),
+        prefix,
+        metric,
+        vpn_index,
+    };
+    let default = |metric, index| route("0.0.0.0", 0, metric, index);
+    let vpn = Some(5);
+    assert_eq!(vpn_route_flags(gateway, []), 0);
+    assert_eq!(
+        vpn_route_flags(gateway, [default(20, vpn), default(5, None)]),
+        0
+    );
+    assert_eq!(
+        vpn_route_flags(gateway, [default(20, None), default(5, vpn)]),
+        1
+    );
+    assert_eq!(
+        vpn_route_flags(gateway, [default(5, vpn), default(5, None)]),
+        1
+    );
+    let low = || route("0.0.0.0", 1, 10, vpn);
+    let high = |id| route("128.0.0.0", 1, 10, id);
+    assert_eq!(vpn_route_flags(gateway, [low(), high(Some(9))]), 0);
+    assert_eq!(vpn_route_flags(gateway, [low(), high(None)]), 0);
+    assert_eq!(
+        vpn_route_flags(gateway, [low(), high(vpn), default(1, None)]),
+        1
+    );
+    for (network, prefix, flags) in [
+        ("192.168.136.0", 23, 2),
+        ("192.168.136.0", 24, 0),
+        ("192.168.137.128", 25, 2),
+        ("192.168.137.254", 32, 2),
+        ("192.0.0.0", 2, 2),
+        ("192.168.137.1", 33, 0),
+    ] {
+        assert_eq!(
+            vpn_route_flags(gateway, [route(network, prefix, 10, vpn)]),
+            flags
+        );
+        assert_eq!(
+            vpn_route_flags(gateway, [route(network, prefix, 10, None)]),
+            0
+        );
+        assert_eq!(
+            vpn_route_flags(gateway, [route(network, prefix, 10, vpn), default(1, vpn)]),
+            flags | 1
+        );
+    }
+    for bad in [b"::1".as_slice(), b"192.168.1.256", b"\xff", &[0; 65]] {
+        assert_eq!(
+            unsafe { windows::oh_vpn_routes(bad.as_ptr(), bad.len() as u32) },
+            INVALID
+        );
+    }
+}
+
+#[test]
+fn dns_separates_invalid_packets_negative_replies_and_sinkholes() {
+    let query = [7, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
+    let mut reply = query.to_vec();
+    reply[2] = 0x81;
+    for code in [0, 2, 3, 5] {
+        reply[3] = code;
+        assert_eq!(dns_reply_status(&reply, &query), 2);
+        for i in [0, 2, 13] {
+            let mut wrong = reply.clone();
+            wrong[i] ^= 2;
+            assert_eq!(dns_reply_status(&wrong, &query), 0);
+        }
+    }
+    reply[7] = 1;
+    assert_eq!(dns_reply_status(&reply, &query), 0);
+    reply[3] = 0;
+    reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 0, 0, 0, 0]);
+    assert_eq!(dns_reply_status(&reply, &query), 2);
+    *reply.last_mut().unwrap() = 1;
+    assert_eq!(dns_reply_status(&reply, &query), 1);
+    reply[9] = 1;
+    assert_eq!(dns_reply_status(&reply, &query), 0);
+
+    let mut overlong = query.to_vec();
+    overlong[2] = 0x81;
+    overlong[7] = 1;
+    for _ in 0..4 {
+        overlong.push(63);
+        overlong.extend_from_slice(&[b'x'; 63]);
+    }
+    overlong.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 1]);
+    assert_eq!(dns_reply_status(&overlong, &query), 0);
+}
+
+#[test]
+fn dns_retries_only_negative_responses_and_retains_proof_of_reachability() {
+    for (first, second, expected) in [(0, 1, 0), (1, 0, 1), (2, 1, 1), (2, 0, 2), (2, 2, 2)] {
+        let mut hosts = Vec::new();
+        let result = dns_with_fallback(|host| {
+            hosts.push(host.to_owned());
+            if hosts.len() == 1 { first } else { second }
+        });
+        assert_eq!(result, expected);
+        assert_eq!(hosts[0], "www.msftconnecttest.com");
+        assert_eq!(hosts.len(), if first == 2 { 2 } else { 1 });
+        if first == 2 {
+            assert_eq!(hosts[1], "example.com");
+        }
+    }
+}
+
+#[test]
+fn channel_fallback_uses_khz_and_does_not_infer_six_ghz_from_he_alone() {
+    use windows::channel_frequency_khz;
+    for (ch, phy, expected) in [
+        (0, 0, 0),
+        (1, 0, 2_412_000),
+        (13, 10, 2_472_000),
+        (14, 0, 2_484_000),
+        (15, 0, 0),
+        (36, 8, 5_180_000),
+        (177, 10, 5_885_000),
+        (181, 8, 0),
+        (181, 10, 6_855_000),
+        (233, 11, 7_115_000),
+        (u32::MAX, 0, 0),
+    ] {
+        assert_eq!(channel_frequency_khz(ch, phy), expected);
+    }
+}
+
+#[test]
+fn neighbor_selection_prefers_subnet_then_reachability_and_deduplicates_mac() {
+    use windows::{best_neighbors, neighbor_priority};
+    use windows_sys::Win32::{NetworkManagement::IpHelper::MIB_IPNET_ROW2, Networking::WinSock::*};
+    assert_eq!(neighbor_priority(true, NlnsUnreachable), 0);
+    assert_eq!(neighbor_priority(true, NlnsIncomplete), 0);
+    assert!(neighbor_priority(true, NlnsPermanent) > neighbor_priority(false, NlnsReachable));
+    assert!(neighbor_priority(true, NlnsReachable) > neighbor_priority(true, NlnsDelay));
+    assert_eq!(
+        neighbor_priority(true, NlnsDelay),
+        neighbor_priority(true, NlnsProbe)
+    );
+    assert!(neighbor_priority(true, NlnsProbe) > neighbor_priority(true, NlnsStale));
+    assert!(neighbor_priority(true, NlnsStale) > neighbor_priority(true, NlnsPermanent));
+    let address = |subnet, host| u32::from_ne_bytes([192, 168, subnet, host]);
+    let row = |index, subnet, host, state, len| {
+        let mut row = MIB_IPNET_ROW2 {
+            InterfaceIndex: index,
+            PhysicalAddressLength: len,
+            State: state,
+            ..Default::default()
+        };
+        row.Address.Ipv4.sin_family = AF_INET;
+        row.Address.Ipv4.sin_addr.S_un.S_addr = address(subnet, host);
+        row.PhysicalAddress[..6].copy_from_slice(&[1, 2, 3, 4, 5, 6]);
+        row
+    };
+    let mut rows = [
+        row(4, 137, 2, NlnsStale, 6),
+        row(4, 1, 2, NlnsReachable, 6),
+        row(4, 137, 3, NlnsDelay, 6),
+        row(4, 137, 1, NlnsReachable, 6),
+        row(4, 137, 4, NlnsReachable, 8),
+        row(5, 137, 5, NlnsReachable, 6),
+        row(4, 137, 6, NlnsIncomplete, 6),
+    ];
+    for _ in 0..2 {
+        let selected = best_neighbors(&rows, 4, address(137, 1));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[&0x060504030201].1, address(137, 3));
+        rows.reverse();
+    }
 }

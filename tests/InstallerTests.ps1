@@ -22,7 +22,7 @@ function Get-Sha256Hex {
 
 function Get-ReadmeInstallerBlock {
     param([string]$Path)
-    $content = Get-Content -LiteralPath $Path -Raw
+    $content = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
     $matches = [regex]::Matches($content, '(?ms)```powershell\r?\n(.*?)\r?\n```')
     foreach ($m in $matches) {
         $code = $m.Groups[1].Value
@@ -56,13 +56,13 @@ function Get-StartupSnapshot {
     $approvedVal = $null
     if (Test-Path -LiteralPath $runPath) {
         $props = Microsoft.PowerShell.Management\Get-ItemProperty -LiteralPath $runPath
-        if ($props.PSObject.Properties['OneClickHotspot']) {
+        if ($null -ne $props -and $props.PSObject.Properties['OneClickHotspot']) {
             $runVal = [string]$props.OneClickHotspot
         }
     }
     if (Test-Path -LiteralPath $approvedPath) {
         $props = Microsoft.PowerShell.Management\Get-ItemProperty -LiteralPath $approvedPath
-        if ($props.PSObject.Properties['OneClickHotspot']) {
+        if ($null -ne $props -and $props.PSObject.Properties['OneClickHotspot']) {
             $approvedVal = [Convert]::ToBase64String([byte[]]$props.OneClickHotspot)
         }
     }
@@ -77,7 +77,8 @@ function New-ReleaseFixture {
         [string]$Tag = 'v1.3.1',
         [string]$CorruptArtifact = $null,
         [string]$MismatchDigestArtifact = $null,
-        [string]$MismatchChecksumArtifact = $null
+        [string]$MismatchChecksumArtifact = $null,
+        [string]$MissingDigestArtifact = $null
     )
 
     $exeBytes = [System.Text.Encoding]::UTF8.GetBytes("synthetic-oneclickhotspot-exe-$Tag")
@@ -121,10 +122,17 @@ function New-ReleaseFixture {
         if ($MismatchDigestArtifact -eq $name) {
             $digestHex = ('f' * 64)
         }
-        $assets += [PSCustomObject]@{
-            name                 = $name
-            digest               = "sha256:$digestHex"
-            browser_download_url = "https://github.com/MSTFD/OneClickHotspot/releases/download/$Tag/$name"
+        if ($MissingDigestArtifact -eq $name) {
+            $assets += [PSCustomObject]@{
+                name                 = $name
+                browser_download_url = "https://github.com/MSTFD/OneClickHotspot/releases/download/$Tag/$name"
+            }
+        } else {
+            $assets += [PSCustomObject]@{
+                name                 = $name
+                digest               = "sha256:$digestHex"
+                browser_download_url = "https://github.com/MSTFD/OneClickHotspot/releases/download/$Tag/$name"
+            }
         }
     }
 
@@ -147,7 +155,14 @@ function Invoke-SandboxedInstaller {
         [switch]$Upgrade,
         # Files already installed, by name, and one of them held open so it can't be replaced.
         [hashtable]$Existing = @{},
-        [string]$Lock = $null
+        [string]$Lock = $null,
+        [switch]$AsAdmin,
+        [switch]$ShortcutFails,
+        [switch]$MissingFrameworkVersion,
+        [ValidateSet('None', 'Installed', 'Portable', 'Unknown')]
+        [string]$Running = 'None',
+        [int]$RateLimitStatus = 0,
+        [object]$InitialSecurityProtocol = $null
     )
 
     New-Item -ItemType Directory -Path $outRoot -Force | Out-Null
@@ -160,6 +175,7 @@ function Invoke-SandboxedInstaller {
     $origTemp = $env:TEMP
     $origLocalAppData = $env:LOCALAPPDATA
     $origSecurityProtocol = [Net.ServicePointManager]::SecurityProtocol
+    $tls = @{ During = $null }
     $realShortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'One Click Hotspot.lnk'
     $realShortcutExistedBefore = Test-Path -LiteralPath $realShortcutPath
     $startupBefore = Get-StartupSnapshot
@@ -171,6 +187,9 @@ function Invoke-SandboxedInstaller {
     $held = $null
 
     try {
+        if ($null -ne $InitialSecurityProtocol) {
+            [Net.ServicePointManager]::SecurityProtocol = $InitialSecurityProtocol
+        }
         if ($Upgrade) {
             [IO.Directory]::CreateDirectory($sandboxDest) | Out-Null
             [IO.File]::WriteAllText((Join-Path $sandboxDest 'OneClickHotspot.exe'), 'older version')
@@ -194,6 +213,7 @@ function Invoke-SandboxedInstaller {
             )
             $target = if ($LiteralPath) { $LiteralPath } else { $Path }
             if ($target -eq 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full') {
+                if ($MissingFrameworkVersion) { return [PSCustomObject]@{} }
                 return [PSCustomObject]@{ Release = 528040 }
             }
             throw "Unexpected Get-ItemProperty call in offline test: $target"
@@ -207,7 +227,12 @@ function Invoke-SandboxedInstaller {
                 $Extra
             )
             if ($Name -and ($Name.Count -eq 1) -and ($Name[0] -eq 'OneClickHotspot')) {
-                return $null
+                switch ($Running) {
+                    'Installed' { return [PSCustomObject]@{ Path = Join-Path $sandboxDest 'OneClickHotspot.exe' } }
+                    'Portable' { return [PSCustomObject]@{ Path = Join-Path $sandbox 'OneClickHotspot.exe' } }
+                    'Unknown' { return [PSCustomObject]@{} }
+                }
+                return
             }
             throw "Unexpected Get-Process call in offline test: $($Name -join ', ')"
         }
@@ -222,8 +247,14 @@ function Invoke-SandboxedInstaller {
                 $Extra
             )
             $restCalls.Add($Uri) | Out-Null
+            $tls.During = [Net.ServicePointManager]::SecurityProtocol
             if ($Uri -ne 'https://api.github.com/repos/MSTFD/OneClickHotspot/releases/latest') {
                 throw "Unexpected Invoke-RestMethod URI: $Uri"
+            }
+            if ($RateLimitStatus -ne 0) {
+                $ex = New-Object System.Net.WebException("HTTP $RateLimitStatus")
+                Add-Member -InputObject $ex -NotePropertyName Response -NotePropertyValue ([PSCustomObject]@{ StatusCode = $RateLimitStatus }) -Force
+                throw $ex
             }
             return $Fixture.Release
         }
@@ -247,7 +278,7 @@ function Invoke-SandboxedInstaller {
                 throw "Invoke-WebRequest mock requires -OutFile."
             }
             $fullOut = [System.IO.Path]::GetFullPath($OutFile)
-            $fullSandboxTemp = [System.IO.Path]::GetFullPath($sandboxTemp)
+            $fullSandboxTemp = [System.IO.Path]::GetFullPath($sandboxTemp) + '\'
             if (-not $fullOut.StartsWith($fullSandboxTemp, [System.StringComparison]::OrdinalIgnoreCase)) {
                 throw "Refusing to write mock download outside sandbox temp: $fullOut"
             }
@@ -263,6 +294,7 @@ function Invoke-SandboxedInstaller {
                 [Parameter(Position = 0)]
                 [string]$TypeName,
                 [string]$ComObject,
+                [Parameter(Position = 1)]
                 [object[]]$ArgumentList,
                 [hashtable]$Property,
                 [switch]$Strict
@@ -270,6 +302,7 @@ function Invoke-SandboxedInstaller {
             if ($ComObject -eq 'WScript.Shell') {
                 $shellMock = [PSCustomObject]@{
                     _Recorded = $recordedShortcuts
+                    _Fail = $ShortcutFails.IsPresent
                 }
                 Add-Member -InputObject $shellMock -MemberType ScriptMethod -Name CreateShortcut -Value {
                     param([string]$ShortcutPath)
@@ -281,14 +314,27 @@ function Invoke-SandboxedInstaller {
                         Description      = ''
                         IconLocation     = ''
                         Saved            = $false
+                        _Fail            = $this._Fail
                     }
                     Add-Member -InputObject $item -MemberType ScriptMethod -Name Save -Value {
+                        if ($this._Fail) { throw 'Shortcut creation failed.' }
                         $this.Saved = $true
                     }
                     $this._Recorded.Add($item) | Out-Null
                     return $item
                 }
                 return $shellMock
+            }
+            if ($TypeName -eq 'Security.Principal.WindowsPrincipal') {
+                $principalMock = [PSCustomObject]@{ _Admin = $AsAdmin.IsPresent }
+                Add-Member -InputObject $principalMock -MemberType ScriptMethod -Name IsInRole -Value {
+                    param($role)
+                    return $this._Admin
+                }
+                return $principalMock
+            }
+            if ($TypeName -eq 'System.Net.WebException') {
+                return (Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName -ArgumentList $ArgumentList)
             }
             throw "Unexpected New-Object call in offline test (TypeName='$TypeName', ComObject='$ComObject')."
         }
@@ -343,14 +389,16 @@ function Invoke-SandboxedInstaller {
         }
 
         return [PSCustomObject]@{
-            Output             = $output
-            Error              = $caught
-            Dest               = $sandboxDest
-            InstalledFiles     = $installedFiles
-            Shortcuts          = @($recordedShortcuts)
-            RestCalls          = @($restCalls)
-            DownloadCalls      = @($downloadCalls)
-            RemainingTempCount = $remainingTempItems.Count
+            Output                  = $output
+            Error                   = $caught
+            Dest                    = $sandboxDest
+            InstalledFiles          = $installedFiles
+            Shortcuts               = @($recordedShortcuts)
+            RestCalls               = @($restCalls)
+            DownloadCalls           = @($downloadCalls)
+            RemainingTempCount      = $remainingTempItems.Count
+            SecurityProtocolDuring  = $tls.During
+            SecurityProtocolAfter   = [Net.ServicePointManager]::SecurityProtocol
         }
     } finally {
         if ($held) { $held.Dispose() }
@@ -527,8 +575,8 @@ Run-Case 'Checksum mismatch in SHA256SUMS.txt fails even when asset digests matc
 
 function Assert-RolledBack {
     param($Result, [hashtable]$Existing)
-    if (-not $Result.Error) { throw 'Expected the locked file to stop the install.' }
-    if ($Result.Shortcuts.Count -ne 0) { throw 'A failed install must not save a shortcut.' }
+    if (-not $Result.Error) { throw 'Expected the install to fail.' }
+    if (@($Result.Shortcuts | Where-Object Saved).Count -ne 0) { throw 'A failed install must not save a shortcut.' }
     $staging = @($Result.InstalledFiles.Keys | Where-Object { $_ -match '\.(tmp|bak)$' })
     if ($staging.Count -ne 0) { throw "Staging files were left: $($staging -join ', ')" }
     $names = @($Result.InstalledFiles.Keys | Sort-Object)
@@ -563,6 +611,99 @@ Run-Case 'A failed install removes files it added and restores the EXE' {
     $res = Invoke-SandboxedInstaller -Block $block -Fixture (New-ReleaseFixture) `
         -Existing $existing -Lock 'THIRD-PARTY-NOTICES.txt'
     Assert-RolledBack $res $existing
+}
+
+Run-Case 'A shortcut failure rolls back the entire upgrade' {
+    $existing = @{ 'OneClickHotspot.exe' = [Text.Encoding]::UTF8.GetBytes('older exe') }
+    $res = Invoke-SandboxedInstaller -Block $block -Fixture (New-ReleaseFixture) -Existing $existing -ShortcutFails
+    if (-not $res.Error -or $res.Error.Exception.Message -notmatch 'Shortcut creation failed') {
+        throw 'The installer did not reach the simulated shortcut failure.'
+    }
+    Assert-RolledBack $res $existing
+}
+
+Run-Case 'Missing framework metadata is reported before contacting GitHub' {
+    $res = Invoke-SandboxedInstaller -Block $block -Fixture (New-ReleaseFixture) -MissingFrameworkVersion
+    if (-not $res.Error -or $res.Error.Exception.Message -notmatch 'Framework 4.8' -or $res.RestCalls.Count) {
+        throw 'Missing framework metadata did not stop the installer cleanly.'
+    }
+}
+
+Run-Case 'Only an installed or unidentifiable running copy blocks the upgrade' {
+    foreach ($kind in 'Installed', 'Unknown', 'Portable') {
+        $res = Invoke-SandboxedInstaller -Block $block -Fixture (New-ReleaseFixture) -Upgrade -Running $kind
+        if ($kind -eq 'Portable') {
+            if ($res.Error) { throw $res.Error }
+        } elseif (-not $res.Error -or $res.Error.Exception.Message -notmatch 'Choose Exit' -or
+            $res.RestCalls.Count -or $res.Shortcuts.Count) {
+            throw "Unexpected running-process check for $kind."
+        }
+    }
+}
+
+Run-Case 'Reject malformed tags before downloading any payload' {
+    foreach ($tag in 'V1.3.4', 'v1.3.4-beta', "v1.3.4`n", 'v1.3.4/other') {
+        $res = Invoke-SandboxedInstaller -Block $block -Fixture (New-ReleaseFixture -Tag $tag)
+        if (-not $res.Error -or $res.Error.Exception.Message -notmatch 'Unexpected release tag' -or
+            $res.DownloadCalls.Count -or $res.InstalledFiles.Count) {
+            throw 'A malformed tag reached installation.'
+        }
+    }
+}
+
+Run-Case 'Refuses to run in an elevated PowerShell session before downloading or writing files' {
+    $fixture = New-ReleaseFixture
+    $res = Invoke-SandboxedInstaller -Block $block -Fixture $fixture -AsAdmin -Upgrade
+    if (-not $res.Error -or $res.Error.Exception.Message -notmatch 'non-administrator') {
+        throw "Expected non-administrator refusal, got: $($res.Error)"
+    }
+    if ($res.RestCalls.Count -ne 0 -or $res.DownloadCalls.Count -ne 0) {
+        throw 'Elevated run made network requests before refusing.'
+    }
+    if ([Text.Encoding]::UTF8.GetString($res.InstalledFiles['OneClickHotspot.exe']) -ne 'older version') {
+        throw 'Existing installation changed during elevated refusal.'
+    }
+}
+
+Run-Case 'Reports a missing GitHub asset digest distinctly before installing' {
+    $fixture = New-ReleaseFixture -MissingDigestArtifact 'OneClickHotspot.exe'
+    $res = Invoke-SandboxedInstaller -Block $block -Fixture $fixture
+    if (-not $res.Error -or $res.Error.Exception.Message -notmatch 'no GitHub digest') {
+        throw "Expected missing-digest message, got: $($res.Error)"
+    }
+    if ($res.InstalledFiles.Count -ne 0 -or $res.RemainingTempCount -ne 0) {
+        throw 'Files or temp items left after missing digest.'
+    }
+}
+
+Run-Case 'Reports a clear message when GitHub API rate limit (403/429) is hit' {
+    foreach ($code in 403, 429) {
+        $fixture = New-ReleaseFixture
+        $res = Invoke-SandboxedInstaller -Block $block -Fixture $fixture -RateLimitStatus $code
+        if (-not $res.Error -or $res.Error.Exception.Message -notmatch 'rate limit') {
+            throw "Expected clear rate-limit message for $code, got: $($res.Error)"
+        }
+        if ($res.DownloadCalls.Count -ne 0) { throw "Unexpected downloads on $code." }
+    }
+}
+
+Run-Case 'Adds TLS 1.2 only when needed and restores SecurityProtocol afterward' {
+    $fixture = New-ReleaseFixture
+    $legacy = Invoke-SandboxedInstaller -Block $block -Fixture $fixture `
+        -InitialSecurityProtocol ([Net.SecurityProtocolType]::Tls)
+    if ($legacy.Error) { throw $legacy.Error }
+    if (-not ($legacy.SecurityProtocolDuring -band [Net.SecurityProtocolType]::Tls12)) {
+        throw 'Expected Tls12 to be enabled when starting from Tls.'
+    }
+    if ($legacy.SecurityProtocolAfter -ne [Net.SecurityProtocolType]::Tls) {
+        throw "Expected Tls to be restored, got: $($legacy.SecurityProtocolAfter)"
+    }
+    $sysDefault = Invoke-SandboxedInstaller -Block $block -Fixture $fixture `
+        -InitialSecurityProtocol ([Net.SecurityProtocolType]::SystemDefault)
+    if ($sysDefault.Error) { throw $sysDefault.Error }
+    if ($sysDefault.SecurityProtocolDuring -ne [Net.SecurityProtocolType]::SystemDefault) {
+        throw "Expected SystemDefault to remain untouched, got: $($sysDefault.SecurityProtocolDuring)"
+    }
 }
 
 Write-Host "Summary: $passed passed, $($failures.Count) failed."

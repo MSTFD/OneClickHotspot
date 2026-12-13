@@ -32,7 +32,7 @@ unsafe fn input<'a>(data: *const u8, len: u32, limit: u32) -> Result<&'a [u8], i
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oh_abi_version() -> u32 {
-    3
+    4
 }
 
 fn is_disallowed_ssid_char(c: char) -> bool {
@@ -185,7 +185,8 @@ fn qr(payload: &[u8]) -> Result<QrCode, i32> {
     .map_err(|_| INVALID)
 }
 
-fn render_qr_bytes(payload: &[u8], pixels: u32, output: *mut u8, capacity: u32) -> i32 {
+// The caller supplies writable storage disjoint from the payload.
+unsafe fn render_qr_bytes(payload: &[u8], pixels: u32, output: *mut u8, capacity: u32) -> i32 {
     if payload.len() > 1024 || pixels == 0 || pixels > 4096 || output.is_null() {
         return INVALID;
     }
@@ -233,7 +234,7 @@ pub unsafe extern "C" fn oh_qr_render(
         let Ok(payload) = (unsafe { input(payload, len, 1024) }) else {
             return INVALID;
         };
-        render_qr_bytes(payload, pixels, output, capacity)
+        unsafe { render_qr_bytes(payload, pixels, output, capacity) }
     })
 }
 
@@ -261,7 +262,7 @@ pub unsafe extern "C" fn oh_wifi_qr_render(
             return INVALID;
         };
         let payload = build_wifi_payload(ssid, pass, sae != 0);
-        render_qr_bytes(&payload.0, pixels, output, capacity)
+        unsafe { render_qr_bytes(&payload.0, pixels, output, capacity) }
     })
 }
 
@@ -273,13 +274,17 @@ fn overlaps(cidr: &str, gateway: &str) -> Result<bool, ()> {
     if prefix > 32 {
         return Err(());
     }
+    Ok(overlaps_gateway(address, prefix, gateway))
+}
+
+fn overlaps_gateway(address: Ipv4Addr, prefix: u32, gateway: Ipv4Addr) -> bool {
     let bits = prefix.min(24);
     let mask = if bits == 0 {
         0
     } else {
         u32::MAX << (32 - bits)
     };
-    Ok(u32::from(address) & mask == u32::from(gateway) & mask)
+    u32::from(address) & mask == u32::from(gateway) & mask
 }
 
 /// # Safety
@@ -350,6 +355,7 @@ pub extern "C" fn oh_band_of(kilohertz: u32) -> i32 {
 fn skip_dns_name(packet: &[u8], start: usize) -> Option<usize> {
     let mut cur = start;
     let mut end = None;
+    let mut expanded = 1; // Include the root label.
     for _ in 0..128 {
         let b = *packet.get(cur)?;
         if b == 0 {
@@ -368,6 +374,10 @@ fn skip_dns_name(packet: &[u8], start: usize) -> Option<usize> {
         } else if b & 0xc0 != 0 {
             return None;
         } else {
+            expanded += 1 + b as usize;
+            if expanded > 255 {
+                return None;
+            }
             let next = cur.checked_add(1 + b as usize)?;
             if next >= packet.len() {
                 return None;
@@ -378,89 +388,113 @@ fn skip_dns_name(packet: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn dns_reply_matches(reply: &[u8], query: &[u8]) -> bool {
-    if !(query.len() >= 16
+fn dns_reply_status(reply: &[u8], query: &[u8]) -> i32 {
+    if !(query.len() >= 17
         && reply.len() >= query.len()
         && reply[..2] == query[..2]
         && reply[2] & 0xfa == 0x80
-        && reply[3] & 15 == 0
+        && reply[3] & 0x40 == 0
         && reply[4..6] == [0, 1]
-        && reply[6..8] != [0, 0]
+        && skip_dns_name(query, 12) == Some(query.len() - 4)
         && reply[12..query.len() - 4].eq_ignore_ascii_case(&query[12..query.len() - 4])
         && reply[query.len() - 4..query.len()] == query[query.len() - 4..])
     {
-        return false;
+        return 0;
     }
-    let ancount = u16::from_be_bytes([reply[6], reply[7]]) as usize;
-    if ancount == 0 {
-        return false;
-    }
+    let count = |i: usize| u16::from_be_bytes([reply[i], reply[i + 1]]) as usize;
+    let answers = count(6);
     let mut pos = query.len();
     let mut has_a = false;
-    for _ in 0..ancount {
+    // Validate all declared sections, including negative replies with an SOA.
+    for i in 0..answers + count(8) + count(10) {
         let Some(next) = skip_dns_name(reply, pos) else {
-            return false;
+            return 0;
         };
         pos = next;
         let Some(rdata_start) = pos.checked_add(10) else {
-            return false;
+            return 0;
         };
         if rdata_start > reply.len() {
-            return false;
+            return 0;
         }
         let rtype = u16::from_be_bytes([reply[pos], reply[pos + 1]]);
         let rclass = u16::from_be_bytes([reply[pos + 2], reply[pos + 3]]);
         let rdlen = u16::from_be_bytes([reply[pos + 8], reply[pos + 9]]) as usize;
         let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
-            return false;
+            return 0;
         };
         if rdata_end > reply.len() {
-            return false;
+            return 0;
         }
         if rtype == 1 && rclass == 1 {
             if rdlen != 4 {
-                return false;
+                return 0;
             }
-            has_a = true;
+            if i < answers && reply[rdata_start..rdata_end] != [0; 4] {
+                has_a = true;
+            }
         } else if rtype == 5 && rclass == 1 && skip_dns_name(reply, rdata_start) != Some(rdata_end)
         {
-            return false;
+            return 0;
         }
         pos = rdata_end;
     }
-    has_a
+    // A valid reply without a usable A record (including CNAME-only) reached us.
+    if reply[3] & 15 != 0 || !has_a { 2 } else { 1 }
 }
 
-fn dns_probe(gateway: &str, timeout_ms: u32) -> bool {
+fn dns_with_fallback(mut probe: impl FnMut(&str) -> i32) -> i32 {
+    match probe("www.msftconnecttest.com") {
+        // Even if the second query times out, the first reply proved UDP reachability.
+        2 => {
+            if probe("example.com") == 1 {
+                1
+            } else {
+                2
+            }
+        }
+        status => status,
+    }
+}
+
+fn dns_probe(gateway: &str, timeout_ms: u32) -> i32 {
     static NEXT_ID: AtomicU16 = AtomicU16::new(0x4a71);
     let Ok(gateway) = gateway.parse::<Ipv4Addr>() else {
-        return false;
+        return 0;
     };
     let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-        return false;
+        return 0;
     };
     let timeout = Some(Duration::from_millis(timeout_ms.clamp(1, 2000) as u64));
     if socket.set_read_timeout(timeout).is_err()
         || socket.set_write_timeout(timeout).is_err()
         || socket.connect(SocketAddrV4::new(gateway, 53)).is_err()
     {
-        return false;
+        return 0;
     }
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).to_be_bytes();
-    let mut query = vec![id[0], id[1], 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    for label in "www.msftconnecttest.com".split('.') {
-        query.push(label.len() as u8);
-        query.extend_from_slice(label.as_bytes());
-    }
-    query.extend_from_slice(&[0, 0, 1, 0, 1]);
-    if socket.send(&query).is_err() {
-        return false;
-    }
-    let mut response = [0; 4096];
-    match socket.recv(&mut response) {
-        Ok(len) => dns_reply_matches(&response[..len], &query),
-        Err(_) => false,
-    }
+    dns_with_fallback(|host| {
+        let mut query = [0u8; 64];
+        query[..2].copy_from_slice(&NEXT_ID.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+        query[2] = 1; // Recursion desired.
+        query[5] = 1; // One question.
+        let mut pos = 12;
+        for label in host.split('.') {
+            query[pos] = label.len() as u8;
+            pos += 1;
+            query[pos..pos + label.len()].copy_from_slice(label.as_bytes());
+            pos += label.len();
+        }
+        query[pos..pos + 5].copy_from_slice(&[0, 0, 1, 0, 1]);
+        let query = &query[..pos + 5];
+        if socket.send(query).is_err() {
+            return 0;
+        }
+        let mut response = [0; 4096];
+        match socket.recv(&mut response) {
+            Ok(len) => dns_reply_status(&response[..len], query),
+            Err(_) => 0,
+        }
+    })
 }
 
 /// # Safety
@@ -474,6 +508,6 @@ pub unsafe extern "C" fn oh_dns_probe(gateway: *const u8, len: u32, timeout_ms: 
         let Ok(gateway) = std::str::from_utf8(gateway) else {
             return INVALID;
         };
-        dns_probe(gateway, timeout_ms) as i32
+        dns_probe(gateway, timeout_ms)
     })
 }

@@ -185,14 +185,16 @@ public class HardeningTests
         Assert.DoesNotContain(os.Calls, line => line.StartsWith("start "));
     }
 
+    // No device id reaches the command line; one Windows reports with control
+    // characters isn't passed on to it either.
     [Theory]
-    [InlineData("PCI\\Invalid\"ID")]
     [InlineData("USB\\Control\tID")]
     [InlineData("PCI\\Device\rID")]
-    public void DeviceIdentifiersMustBeSafeForTheWindowsTool(string id)
+    public void DeviceIdentifiersMustBeSafeForWindows(string id)
     {
         var os = new FakeWindows();
         os.Adapter.InstanceId = id;
+        Assert.Equal(1, Admin.Execute(os, new[] { "device-restart" }));
         Assert.Equal(1, Admin.Execute(os, new[] { "device-restart " + id }));
         Assert.Empty(os.Calls);
     }

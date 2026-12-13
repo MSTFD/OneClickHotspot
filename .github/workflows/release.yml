@@ -10,31 +10,124 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   build:
     runs-on: windows-2025
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Verify tag against project version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Invalid version tag' }
+          $project = [xml](Get-Content -LiteralPath src/OneClickHotspot.csproj -Raw)
+          $version = $project.SelectSingleNode('/Project/PropertyGroup/Version').InnerText
+          if ($tag -cne "v$version") { throw "Project version $version does not match tag $tag" }
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
         with:
           dotnet-version: 10.0.x
+
+      - name: Record toolchain
+        shell: pwsh
+        run: |
+          Write-Output "ImageVersion: $env:ImageVersion"
+          Push-Location native
+          try {
+              rustc -vV
+              if ($LASTEXITCODE -ne 0) { throw 'Unable to identify the pinned Rust toolchain' }
+          } finally { Pop-Location }
+          dotnet --info
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to identify the .NET SDK' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path -LiteralPath $vswhere) {
+              $inst = & $vswhere -latest -products '*' -requiresAny -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+              if ($inst) {
+                  $msvc = Get-ChildItem -LiteralPath (Join-Path $inst 'VC\Tools\MSVC') -Directory | Where-Object { $_.Name -match '^\d+\.\d+' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+                  if ($msvc) {
+                      $link = Join-Path $msvc.FullName 'bin\Hostx64\x64\link.exe'
+                      if (Test-Path -LiteralPath $link) { (Get-Item -LiteralPath $link).VersionInfo.FileVersion }
+                  }
+              }
+          }
 
       - name: Test
         shell: pwsh
         run: ./build.ps1 test
 
-      - name: Build
+      - name: Stage native DLLs
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
         shell: pwsh
         run: |
-          ./build.ps1 build
-          New-Item -ItemType Directory release | Out-Null
+          $version = (Get-Item src/bin/Release/net48/OneClickHotspot.exe).VersionInfo.FileVersion
+          if ("$env:GITHUB_REF_NAME.0" -cne "v$version") { throw 'Tested EXE version does not match tag' }
+          New-Item -ItemType Directory -Path native-unsigned/x64, native-unsigned/x86, native-unsigned/arm64 -Force | Out-Null
+          Copy-Item native/target/x86_64-pc-windows-msvc/release/hotspot_core.dll native-unsigned/x64/hotspot_core.dll
+          Copy-Item native/target/i686-pc-windows-msvc/release/hotspot_core.dll native-unsigned/x86/hotspot_core.dll
+          Copy-Item native/target/aarch64-pc-windows-msvc/release/hotspot_core.dll native-unsigned/arm64/hotspot_core.dll
+
+      - id: native_unsigned
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: OneClickHotspot-native-unsigned
+          path: native-unsigned/
+
+      - name: Sign native DLLs
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: OneClickHotspot
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: ${{ vars.SIGNPATH_NATIVE_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.native_unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: native-signed
+
+      - name: Build with signed native DLLs
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          foreach ($arch in 'x64', 'x86', 'arm64') {
+              $dll = "native-signed/$arch/hotspot_core.dll"
+              $status = (Get-AuthenticodeSignature $dll).Status
+              if ($status -ne 'Valid') { throw "Native signature status for ${arch}: $status" }
+          }
+          Copy-Item docs/THIRD-PARTY-NOTICES.txt native-signed/THIRD-PARTY-NOTICES.txt -Force
+          ./native/build.ps1 -UsePrebuilt native-signed
+          ./build.ps1 build -SkipRustBuild
+
+      - name: Build
+        if: ${{ !(startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != '') }}
+        shell: pwsh
+        run: ./build.ps1 build
+
+      - name: Stage release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory release -Force | Out-Null
           Copy-Item out/OneClickHotspot.exe, docs/THIRD-PARTY-NOTICES.txt, LICENSE release
 
+      - name: Verify tag and version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid version tag' }
+          $version = (Get-Item release/OneClickHotspot.exe).VersionInfo.FileVersion
+          if ("$tag.0" -ne "v$version") { throw "EXE version $version does not match tag $tag" }
+
       - id: unsigned
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_ORGANIZATION_ID != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: OneClickHotspot-unsigned
@@ -50,6 +143,7 @@ jobs:
           signing-policy-slug: release-signing
           github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
           wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
           output-artifact-directory: signed
 
       - name: Use the signed EXE
@@ -73,12 +167,29 @@ jobs:
           name: OneClickHotspot
           path: release/
 
-  publish:
+  attest:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-2025
     permissions:
-      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: OneClickHotspot
+          path: release
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'release/*'
+          create-storage-record: false
+
+  publish:
+    needs: attest
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2025
+    permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5

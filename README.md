@@ -25,9 +25,12 @@ https://github.com/MSTFD/OneClickHotspot
    Don't request admin access, disable security checks or bypass warnings.
 ```
 
-The EXE is **unsigned**. Windows may show a warning. The checksums confirm the
-files match the release. If your assistant can only chat, use the commands below
-or [download the portable EXE](https://github.com/MSTFD/OneClickHotspot/releases/latest).
+The EXE is **unsigned**. Browser downloads may show a downloaded-app warning, and
+Windows Smart App Control evaluates unsigned binaries regardless. The checksums
+confirm the files match the release; if you have the GitHub CLI (`gh`), you can also
+verify build provenance with `gh attestation verify OneClickHotspot.exe --repo MSTFD/OneClickHotspot --signer-workflow MSTFD/OneClickHotspot/.github/workflows/release.yml`.
+If your assistant can only chat, use the commands below or
+[download the portable EXE](https://github.com/MSTFD/OneClickHotspot/releases/latest).
 
 <details>
 <summary>PowerShell instructions for the assistant or manual setup</summary>
@@ -38,110 +41,145 @@ to a temporary folder and checks all four files before installing them.
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $framework = 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full'
-    if ((Get-ItemProperty -LiteralPath $framework).Release -lt 528040) {
-        throw 'Install .NET Framework 4.8 or newer first.'
-    }
-    if (Get-Process OneClickHotspot -ErrorAction SilentlyContinue) {
-        throw 'Choose Exit from the One Click Hotspot tray menu, then run this block again.'
-    }
-
-    $repo = 'MSTFD/OneClickHotspot'
-    $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -UseBasicParsing
-    $tag = $release.tag_name
-    if ($tag -isnot [string] -or $tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Unexpected release tag.' }
-    $url = "https://github.com/$repo/releases/download/$tag"
-    $files = @('OneClickHotspot.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt')
-    $dest = Join-Path $env:LOCALAPPDATA 'Programs\OneClickHotspot'
-    $temp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
-    $verified = @{}
-    New-Item -ItemType Directory -Path $temp | Out-Null
+    $origTls = [Net.ServicePointManager]::SecurityProtocol
     try {
-        foreach ($file in $files + 'SHA256SUMS.txt') {
-            $asset = @($release.assets | Where-Object { $_.name -ceq $file })
-            if ($asset.Count -ne 1) { throw "Missing or duplicate release asset $file." }
-            $path = Join-Path $temp $file
-            Invoke-WebRequest "$url/$file" -UseBasicParsing -OutFile $path
-            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
-            if ($asset[0].digest -isnot [string] -or $asset[0].digest -ne "sha256:$hash") {
-                throw "GitHub digest mismatch for $file."
-            }
-            $verified[$file] = $hash
+        if ($origTls -ne [Net.SecurityProtocolType]::SystemDefault -and
+            -not ($origTls -band [Net.SecurityProtocolType]::Tls12)) {
+            [Net.ServicePointManager]::SecurityProtocol = $origTls -bor [Net.SecurityProtocolType]::Tls12
         }
-        $sums = @(Get-Content -LiteralPath (Join-Path $temp 'SHA256SUMS.txt'))
-        if ($sums.Count -ne $files.Count) { throw 'Unexpected checksum manifest.' }
-        foreach ($file in $files) {
-            $hash = $verified[$file]
-            if ($sums -notcontains "$hash  $file") { throw "Checksum failed for $file." }
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Run this in a regular (non-administrator) PowerShell window.'
         }
-        New-Item -ItemType Directory -Path $dest -Force | Out-Null
-        $all = $files + 'SHA256SUMS.txt'
-        $staged = @{}
-        $backups = @{}
-        $created = @()
-        $kept = @()
+        $framework = 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full'
+        $net = Get-ItemProperty -LiteralPath $framework -ErrorAction SilentlyContinue
+        if (-not $net -or -not $net.PSObject.Properties['Release'] -or $net.Release -lt 528040) {
+            throw 'Install .NET Framework 4.8 or newer first.'
+        }
+        $dest = Join-Path $env:LOCALAPPDATA 'Programs\OneClickHotspot'
+        $running = @(Get-Process OneClickHotspot -ErrorAction SilentlyContinue | Where-Object {
+            $_ -and (-not $_.PSObject.Properties['Path'] -or -not $_.Path -or $_.Path -eq (Join-Path $dest 'OneClickHotspot.exe'))
+        })
+        if ($running.Count -gt 0) {
+            throw 'Choose Exit from the One Click Hotspot tray menu, then run this block again.'
+        }
+
+        $repo = 'MSTFD/OneClickHotspot'
         try {
-            foreach ($file in $all) {
-                $stage = Join-Path $dest ([guid]::NewGuid().ToString() + '.tmp')
-                $staged[$file] = $stage
-                [IO.File]::Copy((Join-Path $temp $file), $stage)
-                if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $verified[$file]) {
-                    throw "Copy verification failed for $file."
-                }
-            }
-            foreach ($file in $all) {
-                $target = Join-Path $dest $file
-                $stage = $staged[$file]
-                if ([IO.File]::Exists($target)) {
-                    # Noted first: a replace that fails halfway can leave the old file here.
-                    $bak = Join-Path $dest ([guid]::NewGuid().ToString() + '.bak')
-                    $backups[$target] = $bak
-                    [IO.File]::Replace($stage, $target, $bak)
-                } else {
-                    [IO.File]::Move($stage, $target)
-                    $created += $target
-                }
-                $staged.Remove($file)
-            }
+            $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -UseBasicParsing
         } catch {
-            $failure = $_
-            foreach ($entry in $backups.GetEnumerator()) {
-                if (-not [IO.File]::Exists($entry.Value)) { continue }
-                try {
-                    if ([IO.File]::Exists($entry.Key)) {
-                        [IO.File]::Replace($entry.Value, $entry.Key, [NullString]::Value)
-                    } else {
-                        [IO.File]::Move($entry.Value, $entry.Key)
-                    }
-                } catch {
-                    $kept += $entry.Value
-                    Write-Warning "Couldn't restore $($entry.Key); the old copy is $($entry.Value)."
+            $resp = if ($_.Exception.PSObject.Properties['Response']) { $_.Exception.Response } else { $null }
+            $code = if ($resp -and $resp.PSObject.Properties['StatusCode']) { [int]$resp.StatusCode } else { 0 }
+            if ($code -in 403, 429) {
+                throw 'GitHub rate limit reached; try again later or download from the Releases page.'
+            }
+            throw
+        }
+        if (-not $release -or -not $release.PSObject.Properties['tag_name'] -or
+            -not $release.PSObject.Properties['assets']) { throw 'Missing release metadata.' }
+        $tag = $release.tag_name
+        if ($tag -isnot [string] -or $tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Unexpected release tag.' }
+        $url = "https://github.com/$repo/releases/download/$tag"
+        $files = @('OneClickHotspot.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt')
+        $temp = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+        $verified = @{}
+        New-Item -ItemType Directory -Path $temp | Out-Null
+        try {
+            foreach ($file in $files + 'SHA256SUMS.txt') {
+                $asset = @($release.assets | Where-Object {
+                    $_ -and $_.PSObject.Properties['name'] -and $_.name -is [string] -and $_.name -ceq $file
+                })
+                if ($asset.Count -ne 1) { throw "Missing or duplicate release asset $file." }
+                $path = Join-Path $temp $file
+                Invoke-WebRequest "$url/$file" -UseBasicParsing -OutFile $path
+                $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+                $hasDigest = $asset[0].PSObject.Properties['digest'] -and $asset[0].digest -is [string] -and $asset[0].digest
+                if (-not $hasDigest) {
+                    throw "Release asset $file has no GitHub digest."
                 }
+                if (-not [string]::Equals($asset[0].digest, "sha256:$hash", [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "GitHub digest mismatch for $file."
+                }
+                $verified[$file] = $hash
             }
-            foreach ($path in $created) {
-                try { [IO.File]::Delete($path) } catch { }
+            $sums = @(Get-Content -LiteralPath (Join-Path $temp 'SHA256SUMS.txt'))
+            if ($sums.Count -ne $files.Count) { throw 'Unexpected checksum manifest.' }
+            foreach ($file in $files) {
+                $hash = $verified[$file]
+                if ($sums -notcontains "$hash  $file") { throw "Checksum failed for $file." }
             }
-            throw $failure
-        } finally {
-            foreach ($path in @($staged.Values) + @($backups.Values)) {
-                if ($kept -notcontains $path) {
+            New-Item -ItemType Directory -Path $dest -Force | Out-Null
+            $all = $files + 'SHA256SUMS.txt'
+            $staged = @{}
+            $backups = @{}
+            $created = @()
+            $kept = @()
+            try {
+                foreach ($file in $all) {
+                    $stage = Join-Path $dest ([guid]::NewGuid().ToString() + '.tmp')
+                    $staged[$file] = $stage
+                    [IO.File]::Copy((Join-Path $temp $file), $stage)
+                    if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $verified[$file]) {
+                        throw "Copy verification failed for $file."
+                    }
+                }
+                foreach ($file in $all) {
+                    $target = Join-Path $dest $file
+                    $stage = $staged[$file]
+                    if ([IO.File]::Exists($target)) {
+                        # Noted first: a replace that fails halfway can leave the old file here.
+                        $bak = Join-Path $dest ([guid]::NewGuid().ToString() + '.bak')
+                        $backups[$target] = $bak
+                        [IO.File]::Replace($stage, $target, $bak)
+                    } else {
+                        [IO.File]::Move($stage, $target)
+                        $created += $target
+                    }
+                    $staged.Remove($file)
+                }
+                $menu = [Environment]::GetFolderPath('Programs')
+                if (-not $menu) { throw 'The Start menu folder is unavailable.' }
+                $shell = New-Object -ComObject WScript.Shell
+                $shortcut = $shell.CreateShortcut((Join-Path $menu 'One Click Hotspot.lnk'))
+                $shortcut.TargetPath = Join-Path $dest 'OneClickHotspot.exe'
+                $shortcut.Arguments = ''
+                $shortcut.WorkingDirectory = $dest
+                $shortcut.Save()
+            } catch {
+                $failure = $_
+                foreach ($entry in $backups.GetEnumerator()) {
+                    if (-not [IO.File]::Exists($entry.Value)) { continue }
+                    try {
+                        if ([IO.File]::Exists($entry.Key)) {
+                            [IO.File]::Replace($entry.Value, $entry.Key, [NullString]::Value)
+                        } else {
+                            [IO.File]::Move($entry.Value, $entry.Key)
+                        }
+                    } catch {
+                        $kept += $entry.Value
+                        Write-Warning "Couldn't restore $($entry.Key); the old copy is $($entry.Value)."
+                    }
+                }
+                foreach ($path in $created) {
                     try { [IO.File]::Delete($path) } catch { }
                 }
+                throw $failure
+            } finally {
+                foreach ($path in @($staged.Values) + @($backups.Values)) {
+                    if ($kept -notcontains $path) {
+                        try { [IO.File]::Delete($path) } catch { }
+                    }
+                }
             }
+            "Installed One Click Hotspot $tag in $dest"
+        } finally {
+            foreach ($file in $files + 'SHA256SUMS.txt') {
+                Remove-Item -LiteralPath (Join-Path $temp $file) -ErrorAction SilentlyContinue
+            }
+            try { [IO.Directory]::Delete($temp) } catch { }
         }
-        $menu = [Environment]::GetFolderPath('Programs')
-        $shell = New-Object -ComObject WScript.Shell
-        $shortcut = $shell.CreateShortcut((Join-Path $menu 'One Click Hotspot.lnk'))
-        $shortcut.TargetPath = Join-Path $dest 'OneClickHotspot.exe'
-        $shortcut.Arguments = ''
-        $shortcut.WorkingDirectory = $dest
-        $shortcut.Save()
-        "Installed One Click Hotspot $tag in $dest"
     } finally {
-        foreach ($file in $files + 'SHA256SUMS.txt') {
-            Remove-Item -LiteralPath (Join-Path $temp $file) -ErrorAction SilentlyContinue
-        }
-        [IO.Directory]::Delete($temp)
+        [Net.ServicePointManager]::SecurityProtocol = $origTls
     }
 }
 ```
@@ -166,24 +204,25 @@ another band or Auto. You can also select 2.4 GHz in the main window and save.
 
 The status bar keeps **Diagnose** and the power button together. Network settings,
 the QR code, sign-in options and connected devices have separate sections. Both
-windows resize and scroll, and the controls stack on narrow screens. The app
-follows Windows' light, dark and high-contrast settings.
+windows resize and scroll, follow Windows' text size setting, and adapt to light,
+dark and high-contrast themes.
 
 The password and QR code hide together after 30 seconds or when the window
-loses focus. Treat the QR code like a
-password. It lets anyone who scans it join the network. If Windows can't verify
-a settings change after stopping the hotspot, review the settings and turn it
-back on manually. This prevents an automatic restart with an old password.
+loses focus, and Windows is asked to leave the window out of screen capture while
+either is shown. **Copy** puts the password on the clipboard without clipboard
+history or cloud sync, and clears it after 60 seconds or on exit if unchanged.
+Treat the password and QR code like a secret. If Windows can't verify a settings
+change after stopping the hotspot, review the settings and turn it back on manually.
 
-Version 1.3.3 uses an embedded Rust core for adapter/service queries, neighbor lookup,
-Wi-Fi band detection, DNS probes, network validation, source selection and QR pixels.
-The WinForms interface and Windows hotspot control remain in C#. Diagnostics,
-routine health reads and reads of the saved network and connections run on a worker;
-slow reads cannot overwrite a newer button click or a newer read, and the window
-paints before they finish. Turning the hotspot on or off, saving settings and opening
-the connection list still ask Windows from the window's thread, so a slow answer
-there can pause the window briefly. The app skips unused neighbor scans and checks
-saved settings less often.
+Version 1.3.4 uses an embedded Rust core (ABI 4) for adapter/service/device
+operations, neighbor lookup, VPN route detection, Wi-Fi frequency checks, tri-state
+DNS probes, network validation, source selection and QR pixels. On cache hits, the
+native manifest lets startup verify the cached DLL without decompressing the
+embedded archive. The app refreshes connections and saved network settings in
+the background. It pauses recovery during suspend and lets the network settle
+after a wake. On Modern Standby systems, a long gap between checks while the
+display is off also triggers this delay. In the tray with nothing changing,
+the real timer interval widens to 15 seconds.
 
 **Start at sign-in** is optional and off by default. It starts this EXE in the tray and
 turns the hotspot on after you sign in to Windows; if no connection has internet within
@@ -230,8 +269,8 @@ that cache with administrator rights after exiting. No separate DLL, Rust
 installation or Visual C++ runtime installer is needed to run the app. Support
 bundles are exported only when you choose
 to save one; the app does not upload them. Wi-Fi credentials stay in Windows' hotspot
-configuration. Windows' connectivity host is queried through the hotspot gateway
-when checking DNS.
+configuration. DNS checks ask the hotspot gateway to resolve Microsoft's
+connectivity host and retry with `example.com` if the reply has no usable address.
 
 To remove the app, turn off **Start at sign-in**, choose **Exit** in the tray menu and
 delete the EXE. If you used the PowerShell setup, remove the
@@ -267,9 +306,15 @@ GitHub release.
 
 ## Code signing policy
 
-Version 1.3.3 is unsigned. The workflow supports optional signing through
+Version 1.3.4 is unsigned. The workflow supports optional two-stage signing (embedded
+native DLLs and the final EXE) through
 [SignPath.io](https://about.signpath.io) and [SignPath Foundation](https://signpath.org)
 when the project has been approved and configured.
+
+The workflow uses the default SignPath artifact configuration for the EXE.
+If the DLL archive needs its own configuration, set
+`SIGNPATH_NATIVE_ARTIFACT_CONFIGURATION_SLUG` to its slug. The signed archive
+must preserve the `x64`, `x86` and `arm64` directories.
 
 - Only release EXEs built by this repository's GitHub Actions workflow from its own
   source are signed. Each signing request is approved manually.

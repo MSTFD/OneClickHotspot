@@ -3,8 +3,11 @@ using System.Drawing;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Runtime.ExceptionServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -14,6 +17,183 @@ public class NativeCoreTests
 {
     readonly ITestOutputHelper output;
     public NativeCoreTests(ITestOutputHelper output) { this.output = output; }
+
+    [Fact]
+    public void ManifestSelectsAnExactArchitectureAndNormalizesHex()
+    {
+        string hash = new string('a', 64);
+        string text = "x86=" + new string('0', 64) + ":256\r\nx64=" + hash + ":512\n";
+        Assert.True(NativeCore.TryParseManifest(text, "x64", out var digest, out var length));
+        Assert.Equal(hash.ToUpperInvariant(), digest);
+        Assert.Equal(512, length);
+        Assert.False(NativeCore.TryParseManifest(text, "arm64", out _, out _));
+        Assert.False(NativeCore.TryParseManifest(text, "x", out _, out _));
+        Assert.False(NativeCore.TryParseManifest(text, null, out _, out _));
+    }
+
+    [Fact]
+    public void ManifestRejectsInvalidCacheKeysSizesAndDuplicateEntries()
+    {
+        string hash = new string('A', 64);
+        string prefix = "x64=" + hash;
+        foreach (string text in new[] { null, "", "x64=:3", "x64=..\\file:30",
+            "x64=" + new string('f', 63) + ":123", prefix + "0:123",
+            "x64=" + new string('G', 64) + ":123", prefix, prefix + ":",
+            prefix + ":0", prefix + ":-1", prefix + ":+1", prefix + ":2147483648",
+            prefix + ":1x", prefix + ":1\0", prefix + ":2:3", prefix + ":1\n" + prefix + ":2" })
+        {
+            Assert.False(NativeCore.TryParseManifest(text, "x64", out var digest, out var length));
+            Assert.Null(digest);
+            Assert.Equal(0, length);
+        }
+    }
+
+    [Fact]
+    public void ManifestMatchesAllThreeEmbeddedCores()
+    {
+        var assembly = typeof(NativeCore).Assembly;
+        string manifest;
+        using (var stream = assembly.GetManifestResourceStream("native.manifest"))
+        using (var reader = new StreamReader(stream, Encoding.ASCII, false))
+        {
+            manifest = reader.ReadToEnd();
+        }
+        foreach (string arch in new[] { "x64", "x86", "arm64" })
+        {
+            Assert.True(NativeCore.TryParseManifest(manifest, arch, out var hash, out int length));
+            using (var resource = assembly.GetManifestResourceStream("native." + arch + ".dll.gz"))
+            using (var unzip = new GZipStream(resource, CompressionMode.Decompress))
+            using (var raw = new MemoryStream())
+            using (var sha = SHA256.Create())
+            {
+                unzip.CopyTo(raw);
+                Assert.Equal(length, raw.Length);
+                raw.Position = 0;
+                Assert.Equal(hash, BitConverter.ToString(sha.ComputeHash(raw)).Replace("-", ""));
+                Assert.Contains(arch + "=" + hash + ":" + length.ToString(CultureInfo.InvariantCulture), manifest);
+            }
+        }
+    }
+
+    [Fact]
+    public void CacheHitsSkipTheGzipAndDamagedFilesAreVerifiedAgain()
+    {
+        string manifest;
+        using (var stream = typeof(NativeCore).Assembly.GetManifestResourceStream("native.manifest"))
+        using (var reader = new StreamReader(stream))
+        {
+            manifest = reader.ReadToEnd();
+        }
+        Assert.True(NativeCore.TryParseManifest(manifest, "x64", out string hash, out int size));
+        string folder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "cache-" + Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(folder, "hotspot_core.dll");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            long Read(string arch) => NativeCore.WithVerifiedCore(folder, arch, hash, size, file =>
+            {
+                Assert.Throws<IOException>(() => File.OpenWrite(path));
+                return file.Length;
+            });
+            Assert.Equal(size, Read("x64"));
+            // No resource exists under this name. Only a verified cache hit can succeed.
+            Assert.Equal(size, Read("missing"));
+            File.WriteAllBytes(path, new byte[size]);
+            Assert.Equal(size, Read("x64"));
+            File.WriteAllBytes(path, new byte[1]);
+            Assert.Throws<InvalidDataException>(() =>
+                NativeCore.WithVerifiedCore(folder, "x64", hash, size + 1, file => file.Length));
+            Assert.Equal(new byte[1], File.ReadAllBytes(path));
+            Assert.Single(Directory.GetFiles(folder));
+            Assert.Equal(size, Read("x64"));
+            File.Delete(path);
+            Assert.Throws<InvalidDataException>(() =>
+                NativeCore.WithVerifiedCore(folder, "x64", new string('0', 64), size, file => file.Length));
+            Assert.Throws<InvalidDataException>(() =>
+                NativeCore.WithVerifiedCore(folder, "x64", hash, size + 1, file => file.Length));
+            Assert.Throws<InvalidDataException>(() =>
+                NativeCore.WithVerifiedCore(folder, "x64", hash, int.MaxValue, file => file.Length));
+            Assert.Empty(Directory.GetFiles(folder));
+        }
+        finally
+        {
+            File.Delete(path);
+            Directory.Delete(folder);
+        }
+    }
+
+    [Fact]
+    public void AdapterAndRouteQueriesAreReadOnlyAndUseConsistentFlags()
+    {
+        var adapters = NativeCore.AdapterKinds();
+        Assert.NotEmpty(adapters);
+        var hardware = NativeCore.HardwareIds();
+        foreach (var row in adapters)
+        {
+            Assert.True(Guid.TryParseExact(row.Key, "B", out var id));
+            var a = row.Value;
+            var kind = (AdapterKindCode)a.Kind;
+            Assert.InRange(a.Kind, 0, 6);
+            Assert.InRange(a.Flags, 0, 8);
+            Assert.Equal(kind == AdapterKindCode.Physical || kind == AdapterKindCode.Tethered ||
+                kind == AdapterKindCode.HyperVExternalSwitch, a.Hardware);
+            Assert.Equal(kind == AdapterKindCode.WifiDirectVirtual, a.WifiDirectVirtual);
+            Assert.Equal(kind == AdapterKindCode.LocalVirtualSwitch, a.LocalVirtualSwitch);
+            Assert.Equal(kind == AdapterKindCode.VpnTunnel, a.VpnTunnel);
+            Assert.Equal(hardware.Contains(row.Key), a.Hardware);
+            var frequency = NativeCore.WifiFrequency(id);
+            Assert.True(frequency.Kilohertz >= 0);
+            if (frequency.LocationDenied) { Assert.Equal(0, frequency.Kilohertz); }
+        }
+        var direct = NativeCore.VirtualWifiAdapter();
+        Assert.NotNull(direct);
+        Assert.NotNull(direct.InstanceId);
+        Assert.InRange(direct.Problem, 0, int.MaxValue);
+        Assert.InRange(NativeCore.VpnRoutes("192.168.137.1"), 0, 3);
+        var error = Assert.Throws<System.ComponentModel.Win32Exception>(() => NativeCore.VpnRoutes("::1"));
+        Assert.Equal(87, error.NativeErrorCode);
+        Assert.NotNull(NativeCore.Neighbors("192.168.137.1"));
+        output.WriteLine("Read-only ABI v4 queries ran in a " + (IntPtr.Size * 8) + "-bit process.");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("not-an-ip")]
+    [InlineData("::1")]
+    [InlineData("192.168.137.256")]
+    [InlineData("192.168.137.1/24")]
+    public void InvalidDnsGatewayIsBlockedWithoutSendingQueries(string gateway)
+    {
+        Assert.Equal(DnsProbeResult.Blocked, NativeCore.DnsProbe(gateway));
+        Assert.False(NativeCore.DnsAnswers(gateway));
+    }
+
+    [Fact]
+    public void ServiceChangesRejectBadArgumentsBeforeCallingWindows()
+    {
+        foreach (string name in new[] { null, "", "invalid\0name", new string('x', 257) })
+        {
+            Assert.Throws<ArgumentException>(() => NativeCore.StopService(name));
+            Assert.Throws<ArgumentException>(() => NativeCore.SetServiceStartMode(name, "auto"));
+            Assert.Throws<ArgumentException>(() => NativeCore.SetServiceStartMode(name, "demand"));
+        }
+        foreach (string mode in new[] { null, "", "disabled", "delayed-auto", "2", "AUTO" })
+        {
+            Assert.Throws<ArgumentException>(() =>
+                NativeCore.SetServiceStartMode("OneClickHotspot_NoSuchService_Test", mode));
+        }
+    }
+
+    [Fact]
+    public void DeviceChangesRejectBadArgumentsBeforeCallingWindows()
+    {
+        foreach (string id in new[] { null, "", " \t", "invalid\0device", new string('x', 513) })
+        {
+            Assert.Throws<ArgumentException>(() => NativeCore.EnableDevice(id));
+            Assert.Throws<ArgumentException>(() => NativeCore.RestartDevice(id));
+        }
+    }
 
     [Theory]
     [InlineData("192.168.137.2/24", "192.168.137.1", true)]

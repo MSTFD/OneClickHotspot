@@ -1,0 +1,2 @@
+# Keep the bundled notices byte-for-byte identical on each checkout.
+docs/THIRD-PARTY-NOTICES.txt -text whitespace=cr-at-eol
