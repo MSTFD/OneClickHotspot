@@ -200,8 +200,9 @@ unsafe fn render_qr_bytes(payload: &[u8], pixels: u32, output: *mut u8, capacity
     if (capacity as usize) < length {
         return -122;
     }
+    // Initialize before forming &mut [u8] so uninitialized caller buffers are strictly valid.
+    unsafe { std::ptr::write_bytes(output, 255, length) };
     let data = unsafe { slice::from_raw_parts_mut(output, length) };
-    data.fill(255);
     // BGRA, integer-sized modules and a four-module quiet zone; no interpolation.
     for y in 0..code.size() {
         for x in 0..code.size() {
