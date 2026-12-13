@@ -97,6 +97,39 @@ final class MacHotspotControllerTests: XCTestCase {
         XCTAssertEqual(controller.status, .error)
         XCTAssertFalse(controller.wanted)
         XCTAssertEqual(controller.message, MacHotspotController.unconfirmedStartMessage)
+        XCTAssertEqual(platform.helperRequests.map(\.action), [.start, .stop])
+    }
+
+    func testHelperApprovalRequiredSetsFlagAndClearsOnSuccess() async {
+        let platform = FakeMacPlatform()
+        platform.sources = [
+            NetworkSource(
+                id: "en5",
+                displayName: "USB Ethernet",
+                kind: .ethernet,
+                isBuiltInWifi: false,
+                isOnline: true,
+                isPhysical: true,
+                isDefaultRoute: true
+            )
+        ]
+        platform.helperHandler = { _ in
+            HelperResponse(
+                ok: false,
+                code: SharingConstants.helperApprovalRequiredCode,
+                message: "Approve One Click Hotspot's background helper in System Settings -> General -> Login Items, then try again."
+            )
+        }
+
+        let controller = MacHotspotController(platform: platform, clock: FakeClock())
+        await controller.turnOn()
+        XCTAssertEqual(controller.status, .error)
+        XCTAssertTrue(controller.helperApprovalRequired)
+
+        platform.helperHandler = nil
+        await controller.turnOn()
+        XCTAssertEqual(controller.status, .on)
+        XCTAssertFalse(controller.helperApprovalRequired)
     }
 
     func testMeteredHeadlessExits4AndInteractivePrompts() async {

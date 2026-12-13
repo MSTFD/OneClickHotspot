@@ -70,3 +70,12 @@ Place `oneclick-hotspot`, `oneclick-hotspot-gui`, `SHA256SUMS-linux.txt`, and `p
 ```sh
 sh install.sh
 ```
+
+### Optional Polkit One-Click Repairs
+
+To enable privileged one-click Diagnose repairs via `pkexec`, `oneclick-hotspot` must be installed root-owned and non-writable (refusing to elevate user-writable binaries) alongside the Polkit policy file. The policy uses `auth_admin_keep`, which prompts for administrator authentication and caches authorization briefly per Polkit policy:
+
+```sh
+sudo install -o root -g root -m 0755 "$XDG_BIN_HOME/oneclick-hotspot" /usr/local/bin/oneclick-hotspot
+sudo install -o root -g root -m 0644 packaging/io.github.slowcooker648.oneclickhotspot.policy /usr/share/polkit-1/actions/
+```

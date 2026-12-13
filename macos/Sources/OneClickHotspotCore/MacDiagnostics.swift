@@ -51,6 +51,7 @@ public enum MacSettingsDeepLink {
     public static let sharing = "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
     public static let locationPrivacy = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_LocationServices"
     public static let network = "x-apple.systempreferences:com.apple.Network-Settings.extension"
+    public static let loginItems = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
 }
 
 public enum MacDiagnostics {
@@ -79,6 +80,25 @@ public enum MacDiagnostics {
             checkDnsGateway(platform: platform, tether: tether),
             checkChannelAndSecurity(radio: radio, ap: ap),
         ]
+    }
+
+    public static func helperApprovalCheck(approvalRequired: Bool) -> DiagnosticCheck {
+        if approvalRequired {
+            return DiagnosticCheck(
+                id: "helper-approval",
+                name: "Privileged helper approval (Login Items)",
+                verdict: .warn,
+                detail: "macOS requires you to allow One Click Hotspot's background helper in System Settings -> General -> Login Items before Internet Sharing can be controlled.",
+                actionTitle: "Open Login Items Settings",
+                settingsURL: MacSettingsDeepLink.loginItems
+            )
+        }
+        return DiagnosticCheck(
+            id: "helper-approval",
+            name: "Privileged helper approval (Login Items)",
+            verdict: .pass,
+            detail: "Privileged background helper is approved."
+        )
     }
 
     private static func checkWifiRadio(_ radio: WifiRadioStatus) -> DiagnosticCheck {

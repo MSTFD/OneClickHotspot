@@ -275,6 +275,28 @@ pub struct WifiCapabilities {
     pub supports_sae: bool,
 }
 
+/// Returns true when an `iw phy` frequency line carries a parenthesized regulatory
+/// flag that disqualifies the channel from AP operation (`disabled`, `no IR`, or
+/// `radar detection`, case-insensitive).
+fn iw_freq_line_unusable_for_ap(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(open) = rest.find('(') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        let group = after[..close].to_ascii_lowercase();
+        for tag in group.split(',') {
+            let t = tag.trim();
+            if t == "disabled" || t == "no ir" || t == "radar detection" {
+                return true;
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    false
+}
+
 /// Parses `iw phy` (or `iw list`) output to detect AP mode, simultaneous `managed` + `AP`
 /// single-radio combinations (including wrapped continuation lines), 5 GHz / 6 GHz bands
 /// (via `hotspot_core::band_of_khz`), and SAE.
@@ -361,8 +383,8 @@ pub fn parse_iw_phy(output: &str) -> WifiCapabilities {
             }
             "freqs" => {
                 if let Some(freq_part) = trimmed.strip_prefix('*') {
-                    if trimmed.contains("(disabled)") || trimmed.contains("(no IR)") {
-                        // A disabled/no-IR channel does not guarantee usable AP band.
+                    if iw_freq_line_unusable_for_ap(trimmed) {
+                        // A disabled, no-IR, or DFS radar channel does not guarantee usable AP band.
                         continue;
                     }
                     if let Some(mhz_str) = freq_part.split_whitespace().next()
@@ -708,16 +730,29 @@ pub fn parse_ufw_status(output: &str) -> FirewallStatus {
             if trimmed.contains("allow (routed)") {
                 default_routed_allow = true;
             }
+            continue;
         }
-        if trimmed.contains("allow") {
-            if trimmed.contains("67/udp") || trimmed.contains("67 ") || trimmed.contains("bootps") {
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let Some(allow_idx) = tokens.iter().position(|&t| t == "allow") else {
+            continue;
+        };
+        let dir = tokens.get(allow_idx + 1).copied();
+        if dir == Some("fwd") {
+            rule_forward = true;
+            continue;
+        }
+        if dir == Some("out") {
+            continue;
+        }
+        for &tok in &tokens[..allow_idx] {
+            if matches!(tok, "67" | "67/udp" | "67/any" | "bootps" | "bootps/udp") {
                 rule_dhcp = true;
             }
-            if trimmed.contains("53") || trimmed.contains("domain") {
+            if matches!(
+                tok,
+                "53" | "53/udp" | "53/tcp" | "53/any" | "domain" | "domain/udp" | "domain/tcp"
+            ) {
                 rule_dns = true;
-            }
-            if trimmed.contains("allow fwd") {
-                rule_forward = true;
             }
         }
     }
@@ -759,10 +794,287 @@ pub fn parse_firewalld_status(state_out: &str, zone_out: &str) -> FirewallStatus
     }
 }
 
-/// Parses `nft list ruleset` output for drop policies vs DHCP/DNS/forward rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NftHook {
+    Input,
+    Forward,
+    Other,
+}
+
+#[derive(Debug, Default)]
+struct NftChain {
+    hook: Option<NftHook>,
+    policy_drop: bool,
+    rules: Vec<String>,
+}
+
+fn extract_nft_chain_bodies(output: &str) -> Vec<String> {
+    let mut bodies = Vec::new();
+    let mut depth: usize = 0;
+    let mut active_chain_depth: Option<usize> = None;
+    let mut header_buf = String::new();
+    let mut chain_body = String::new();
+    let mut in_quote = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+
+    for ch in output.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                if active_chain_depth.is_some() {
+                    chain_body.push('\n');
+                } else {
+                    header_buf.clear();
+                }
+            }
+            continue;
+        }
+        if in_quote {
+            if active_chain_depth.is_some() {
+                chain_body.push(ch);
+            } else {
+                header_buf.push(ch);
+            }
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' => {
+                in_comment = true;
+            }
+            '"' => {
+                in_quote = true;
+                if active_chain_depth.is_some() {
+                    chain_body.push(ch);
+                } else {
+                    header_buf.push(ch);
+                }
+            }
+            '{' => {
+                if active_chain_depth.is_none()
+                    && header_buf
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|w| w.eq_ignore_ascii_case("chain"))
+                {
+                    depth += 1;
+                    active_chain_depth = Some(depth);
+                    chain_body.clear();
+                    header_buf.clear();
+                } else {
+                    depth += 1;
+                    if active_chain_depth.is_some() {
+                        chain_body.push('{');
+                    } else {
+                        header_buf.clear();
+                    }
+                }
+            }
+            '}' => {
+                if active_chain_depth == Some(depth) {
+                    bodies.push(std::mem::take(&mut chain_body));
+                    active_chain_depth = None;
+                    depth = depth.saturating_sub(1);
+                    header_buf.clear();
+                } else {
+                    depth = depth.saturating_sub(1);
+                    if active_chain_depth.is_some() {
+                        chain_body.push('}');
+                    } else {
+                        header_buf.clear();
+                    }
+                }
+            }
+            '\n' | ';' => {
+                if active_chain_depth.is_some() {
+                    chain_body.push(ch);
+                } else {
+                    header_buf.clear();
+                }
+            }
+            _ => {
+                if active_chain_depth.is_some() {
+                    chain_body.push(ch);
+                } else {
+                    header_buf.push(ch);
+                }
+            }
+        }
+    }
+
+    bodies
+}
+
+fn split_nft_chain_statements(body: &str) -> Vec<String> {
+    let mut stmts = Vec::new();
+    let mut cur = String::new();
+    let mut rel_depth: usize = 0;
+    let mut in_quote = false;
+    let mut escaped = false;
+
+    for ch in body.chars() {
+        if in_quote {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_quote = true;
+                cur.push(ch);
+            }
+            '{' => {
+                rel_depth += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                rel_depth = rel_depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            '\n' | ';' if rel_depth == 0 => {
+                let s = cur.trim();
+                if !s.is_empty() {
+                    stmts.push(s.to_ascii_lowercase());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let s = cur.trim();
+    if !s.is_empty() {
+        stmts.push(s.to_ascii_lowercase());
+    }
+    stmts
+}
+
+fn parse_nft_chain(body: &str) -> NftChain {
+    let mut chain = NftChain::default();
+    for stmt in split_nft_chain_statements(body) {
+        let tokens: Vec<&str> = stmt.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut is_header_decl = false;
+        if tokens[0] == "type"
+            && let Some(hook_pos) = tokens.iter().position(|&t| t == "hook")
+            && let Some(&hook_name) = tokens.get(hook_pos + 1)
+        {
+            chain.hook = Some(match hook_name {
+                "input" => NftHook::Input,
+                "forward" => NftHook::Forward,
+                _ => NftHook::Other,
+            });
+            is_header_decl = true;
+        }
+        if let Some(pol_pos) = tokens.iter().position(|&t| t == "policy")
+            && let Some(&pol_val) = tokens.get(pol_pos + 1)
+        {
+            if pol_val == "drop" {
+                chain.policy_drop = true;
+            } else if pol_val == "accept" {
+                chain.policy_drop = false;
+            }
+            if tokens[0] == "policy" {
+                is_header_decl = true;
+            }
+        }
+        if !is_header_decl {
+            chain.rules.push(stmt);
+        }
+    }
+    chain
+}
+
+fn nft_rule_has_token(rule: &str, needle: &str) -> bool {
+    rule.split_whitespace().any(|t| t == needle)
+}
+
+fn nft_rule_is_unconditional_drop(rule: &str) -> bool {
+    let tokens: Vec<&str> = rule.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i] {
+            "counter" => {
+                i += 1;
+                if i + 3 < tokens.len() && tokens[i] == "packets" && tokens[i + 2] == "bytes" {
+                    i += 4;
+                }
+            }
+            "drop" => return i + 1 == tokens.len(),
+            "reject" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn nft_dport_matches(spec: &str, port: u16, service: &str) -> bool {
+    for raw in spec.split([',', ' ', '\t']) {
+        let tok = raw.trim().trim_matches('"');
+        if tok.is_empty() {
+            continue;
+        }
+        if tok == service || tok.parse::<u16>() == Ok(port) {
+            return true;
+        }
+        if let Some((lo_s, hi_s)) = tok.split_once('-')
+            && let (Ok(lo), Ok(hi)) = (lo_s.parse::<u16>(), hi_s.parse::<u16>())
+            && (lo..=hi).contains(&port)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn nft_rule_allows_dport(rule: &str, port: u16, service: &str) -> bool {
+    if !nft_rule_has_token(rule, "accept") {
+        return false;
+    }
+    let bytes = rule.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = rule[search_from..].find("dport") {
+        let idx = search_from + rel;
+        let end = idx + 5;
+        let before_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+        let after_ok = bytes.get(end).is_some_and(|b| b.is_ascii_whitespace());
+        search_from = end;
+        if !before_ok || !after_ok {
+            continue;
+        }
+        let after = rule[end..].trim_start();
+        let spec = if let Some(inner) = after.strip_prefix('{') {
+            match inner.find('}') {
+                Some(close) => &inner[..close],
+                None => inner,
+            }
+        } else {
+            after.split_whitespace().next().unwrap_or("")
+        };
+        if nft_dport_matches(spec, port, service) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses `nft list ruleset` output per chain block for drop policies vs DHCP/DNS/forward rules.
 pub fn parse_nft_ruleset(output: &str) -> FirewallStatus {
-    let lower = output.to_ascii_lowercase();
-    if lower.trim().is_empty() {
+    if output.trim().is_empty() {
         return FirewallStatus {
             backend: FirewallBackend::Nftables,
             active: false,
@@ -771,8 +1083,23 @@ pub fn parse_nft_ruleset(output: &str) -> FirewallStatus {
             allows_forward: Some(true),
         };
     }
-    let input_drop = lower.contains("hook input") && lower.contains("policy drop");
-    let forward_drop = lower.contains("hook forward") && lower.contains("policy drop");
+
+    let chains: Vec<NftChain> = extract_nft_chain_bodies(output)
+        .into_iter()
+        .map(|body| parse_nft_chain(&body))
+        .collect();
+
+    let dropping_inputs: Vec<&NftChain> = chains
+        .iter()
+        .filter(|c| c.hook == Some(NftHook::Input) && c.policy_drop)
+        .collect();
+    let dropping_forwards: Vec<&NftChain> = chains
+        .iter()
+        .filter(|c| c.hook == Some(NftHook::Forward) && c.policy_drop)
+        .collect();
+
+    let input_drop = !dropping_inputs.is_empty();
+    let forward_drop = !dropping_forwards.is_empty();
     let active = input_drop || forward_drop;
     if !active {
         return FirewallStatus {
@@ -783,11 +1110,53 @@ pub fn parse_nft_ruleset(output: &str) -> FirewallStatus {
             allows_forward: Some(true),
         };
     }
+
     let allows_dhcp = !input_drop
-        || (lower.contains("dport 67") || lower.contains("bootps")) && lower.contains("accept");
+        || dropping_inputs.iter().all(|chain| {
+            for rule in &chain.rules {
+                if nft_rule_is_unconditional_drop(rule) {
+                    return false;
+                }
+                if nft_rule_allows_dport(rule, 67, "bootps") {
+                    return true;
+                }
+            }
+            false
+        });
+
     let allows_dns = !input_drop
-        || (lower.contains("dport 53") || lower.contains("domain")) && lower.contains("accept");
-    let allows_forward = !forward_drop || lower.contains("masquerade") || lower.contains("forward");
+        || dropping_inputs.iter().all(|chain| {
+            for rule in &chain.rules {
+                if nft_rule_is_unconditional_drop(rule) {
+                    return false;
+                }
+                if nft_rule_allows_dport(rule, 53, "domain") {
+                    return true;
+                }
+            }
+            false
+        });
+
+    let allows_forward = !forward_drop || {
+        let mut any_unconditional_drop = false;
+        let mut all_have_accept = true;
+        for chain in &dropping_forwards {
+            let mut chain_accept = false;
+            for rule in &chain.rules {
+                if nft_rule_is_unconditional_drop(rule) {
+                    any_unconditional_drop = true;
+                    break;
+                }
+                if nft_rule_has_token(rule, "accept") {
+                    chain_accept = true;
+                }
+            }
+            if !chain_accept {
+                all_have_accept = false;
+            }
+        }
+        !any_unconditional_drop && all_have_accept
+    };
 
     FirewallStatus {
         backend: FirewallBackend::Nftables,
@@ -961,6 +1330,12 @@ pub fn build_nmcli_read_profile_command(profile: &str) -> io::Result<CommandSpec
         ],
         stdin_secret: None,
     })
+}
+
+/// Returns true when a binary's owner UID and POSIX mode bits are safe to invoke
+/// via Polkit (`pkexec`): root-owned (`uid == 0`) and neither group- nor world-writable.
+pub fn is_safe_privileged_binary(uid: u32, mode: u32) -> bool {
+    uid == 0 && (mode & 0o022) == 0
 }
 
 /// Builds a `pkexec` invocation for strictly allowlisted `--admin` repair verbs.
@@ -1436,11 +1811,50 @@ mod linux_os {
         }
 
         fn run_admin(&mut self, verbs: &[&str]) -> io::Result<i32> {
-            let exe = std::env::current_exe()?;
-            let exe_str = exe
-                .to_str()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Non-UTF8 exe path"))?;
-            let spec = build_pkexec_admin_command(exe_str, verbs)?;
+            use std::os::unix::fs::MetadataExt;
+            use std::path::Path;
+
+            const PRIVILEGED_BIN_PATH: &str = "/usr/local/bin/oneclick-hotspot";
+            const UNSAFE_BIN_MSG: &str = "Polkit repairs require a root-owned install at /usr/local/bin/oneclick-hotspot (mode 0755 root:root).";
+
+            let exe = Path::new(PRIVILEGED_BIN_PATH);
+            let raw_meta = fs::symlink_metadata(exe)
+                .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, UNSAFE_BIN_MSG))?;
+            if raw_meta.file_type().is_symlink() || !raw_meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    UNSAFE_BIN_MSG,
+                ));
+            }
+            let canonical = fs::canonicalize(exe)
+                .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, UNSAFE_BIN_MSG))?;
+            if canonical != exe {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    UNSAFE_BIN_MSG,
+                ));
+            }
+            let meta = fs::symlink_metadata(&canonical)
+                .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, UNSAFE_BIN_MSG))?;
+            let parent_safe = canonical
+                .parent()
+                .and_then(|p| fs::symlink_metadata(p).ok())
+                .is_some_and(|pm| {
+                    pm.is_dir()
+                        && !pm.file_type().is_symlink()
+                        && is_safe_privileged_binary(pm.uid(), pm.mode())
+                });
+            if meta.file_type().is_symlink()
+                || !meta.is_file()
+                || !is_safe_privileged_binary(meta.uid(), meta.mode())
+                || !parent_safe
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    UNSAFE_BIN_MSG,
+                ));
+            }
+            let spec = build_pkexec_admin_command(PRIVILEGED_BIN_PATH, verbs)?;
             let status = Command::new(&spec.program)
                 .args(&spec.args)
                 .env("LC_ALL", "C")
@@ -1749,6 +2163,40 @@ Anywhere on eth0 ALLOW FWD Anywhere on wlp2s0
         );
         assert!(nft.active);
         assert_eq!(nft.allows_dhcp, Some(false));
+        assert_eq!(nft.allows_dns, Some(false));
+        assert_eq!(nft.allows_forward, Some(true));
+
+        // Rules in non-input chains must not satisfy input DHCP/DNS checks, and `counter packets 53` must not match DNS.
+        let nft_non_input = parse_nft_ruleset(
+            "table inet filter {\n  chain input { type filter hook input priority 0; policy drop;\n    counter packets 53 bytes 100 accept\n  }\n  chain output { type filter hook output priority 0; policy accept;\n    udp dport { 53, 67 } accept\n  }\n}\n",
+        );
+        assert!(nft_non_input.active);
+        assert_eq!(nft_non_input.allows_dhcp, Some(false));
+        assert_eq!(nft_non_input.allows_dns, Some(false));
+
+        // Forward drop with explicit accept allows forwarding; unconditional drop blocks even with masquerade.
+        let nft_fwd_accept = parse_nft_ruleset(
+            "table inet filter {\n  chain forward { type filter hook forward priority 0; policy drop;\n    iifname \"wlan0\" accept\n  }\n}\n",
+        );
+        assert!(nft_fwd_accept.active);
+        assert_eq!(nft_fwd_accept.allows_forward, Some(true));
+
+        let nft_fwd_hard_drop = parse_nft_ruleset(
+            "table inet filter {\n  chain forward { type filter hook forward priority 0; policy drop;\n    drop\n  }\n}\ntable ip nat {\n  chain postrouting { type nat hook postrouting priority 100; policy accept;\n    masquerade\n  }\n}\n",
+        );
+        assert!(nft_fwd_hard_drop.active);
+        assert_eq!(nft_fwd_hard_drop.allows_forward, Some(false));
+    }
+
+    #[test]
+    fn safe_privileged_binary_requires_root_and_non_writable_bits() {
+        assert!(is_safe_privileged_binary(0, 0o100755));
+        assert!(is_safe_privileged_binary(0, 0o0755));
+        assert!(is_safe_privileged_binary(0, 0o0500));
+        assert!(!is_safe_privileged_binary(1000, 0o100755));
+        assert!(!is_safe_privileged_binary(0, 0o100775));
+        assert!(!is_safe_privileged_binary(0, 0o100757));
+        assert!(!is_safe_privileged_binary(0, 0o100777));
     }
 
     #[test]

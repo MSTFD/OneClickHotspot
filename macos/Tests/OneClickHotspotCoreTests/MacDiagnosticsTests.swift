@@ -96,6 +96,17 @@ final class MacDiagnosticsTests: XCTestCase {
         XCTAssertEqual(byId["subnet-conflict"]?.verdict, .fail)
     }
 
+    func testHelperApprovalCheckUsesLoginItemsDeepLink() {
+        let warn = MacDiagnostics.helperApprovalCheck(approvalRequired: true)
+        XCTAssertEqual(warn.id, "helper-approval")
+        XCTAssertEqual(warn.verdict, .warn)
+        XCTAssertEqual(warn.settingsURL, MacSettingsDeepLink.loginItems)
+
+        let ok = MacDiagnostics.helperApprovalCheck(approvalRequired: false)
+        XCTAssertEqual(ok.verdict, .pass)
+        XCTAssertNil(ok.settingsURL)
+    }
+
     #if os(macOS)
     func testSystemMacPlatformParsers() {
         let ifconfig = """

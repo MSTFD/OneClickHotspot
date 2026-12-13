@@ -10,6 +10,7 @@ OUT_DIR="${OUT_DIR:-${MACOS_DIR}/dist}"
 echo "==> Building static Rust core (libhotspot_core.a) for One Click Hotspot ${VERSION}"
 cargo rustc \
     --manifest-path "${REPO_ROOT}/native/Cargo.toml" \
+    --locked \
     --release \
     --lib \
     --crate-type staticlib
@@ -46,11 +47,17 @@ rm -rf "${APP_BUNDLE}" "${ZIP_PATH}" "${SUMS_PATH}"
 mkdir -p \
     "${APP_BUNDLE}/Contents/MacOS" \
     "${APP_BUNDLE}/Contents/Helpers" \
+    "${APP_BUNDLE}/Contents/Library/LaunchDaemons" \
     "${APP_BUNDLE}/Contents/Resources"
 
 cp "${MACOS_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
+cp "${MACOS_DIR}/Resources/io.github.slowcooker648.oneclickhotspot.helper.plist" \
+    "${APP_BUNDLE}/Contents/Library/LaunchDaemons/io.github.slowcooker648.oneclickhotspot.helper.plist"
 cp "${APP_BIN}" "${APP_BUNDLE}/Contents/MacOS/OneClickHotspotApp"
 cp "${HELPER_BIN}" "${APP_BUNDLE}/Contents/Helpers/oneclick-hotspot-helper"
+chmod 0644 \
+    "${APP_BUNDLE}/Contents/Info.plist" \
+    "${APP_BUNDLE}/Contents/Library/LaunchDaemons/io.github.slowcooker648.oneclickhotspot.helper.plist"
 chmod 0755 \
     "${APP_BUNDLE}/Contents/MacOS/OneClickHotspotApp" \
     "${APP_BUNDLE}/Contents/Helpers/oneclick-hotspot-helper"
@@ -58,6 +65,14 @@ chmod 0755 \
 if [[ -f "${REPO_ROOT}/docs/THIRD-PARTY-NOTICES.txt" ]]; then
     cp "${REPO_ROOT}/docs/THIRD-PARTY-NOTICES.txt" "${APP_BUNDLE}/Contents/Resources/THIRD-PARTY-NOTICES.txt"
 fi
+
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+echo "==> Code signing bundle inside-out (identity: ${CODESIGN_IDENTITY})"
+codesign --force --sign "${CODESIGN_IDENTITY}" \
+    --identifier "io.github.slowcooker648.oneclickhotspot.helper" \
+    "${APP_BUNDLE}/Contents/Helpers/oneclick-hotspot-helper"
+codesign --force --sign "${CODESIGN_IDENTITY}" \
+    "${APP_BUNDLE}"
 
 echo "==> Packaging ${ZIP_PATH}"
 ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${ZIP_PATH}"

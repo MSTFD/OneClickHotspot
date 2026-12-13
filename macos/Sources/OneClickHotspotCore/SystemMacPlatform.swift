@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import Network
 import Security
+import ServiceManagement
 import SharingConfiguration
 import SystemConfiguration
 
@@ -189,13 +190,26 @@ public final class SystemMacPlatform: MacPlatform, @unchecked Sendable {
         let ifconfigOutput = runReadOnlyCommand("/sbin/ifconfig", arguments: [])
         let addresses = Self.parseIfconfigIPv4(ifconfigOutput)
 
-        // Locate active sharing bridge interface (bridge100 or other bridge10x with 192.168.2.x).
+        // Locate active sharing bridge interface (bridge100 or other bridge10x in 192.168.2.0/24).
         var bridgeName: String?
         var gatewayIP: String?
-        if let info = addresses[SharingConstants.defaultSharingInterface] {
+        if let info = addresses[SharingConstants.defaultSharingInterface],
+           NatBridgeMatcher.isValidSharingGateway(
+               interface: SharingConstants.defaultSharingInterface,
+               ip: info.ip,
+               expectedInterface: SharingConstants.defaultSharingInterface,
+               preExistingBridges: []
+           ) {
             bridgeName = SharingConstants.defaultSharingInterface
             gatewayIP = info.ip
-        } else if let match = addresses.first(where: { $0.key.hasPrefix("bridge1") }) {
+        } else if let match = addresses.first(where: {
+            NatBridgeMatcher.isValidSharingGateway(
+                interface: $0.key,
+                ip: $0.value.ip,
+                expectedInterface: SharingConstants.defaultSharingInterface,
+                preExistingBridges: []
+            )
+        }) {
             bridgeName = match.key
             gatewayIP = match.value.ip
         }
@@ -322,30 +336,247 @@ public final class SystemMacPlatform: MacPlatform, @unchecked Sendable {
         }
     }
 
-    /// Executes the allowlisted privileged helper binary, passing ONLY `--action <verb>` on argv
-    /// and delivering JSON + passphrase strictly via stdin pipe (zero secrets on argv or temp files).
+    /// Executes the allowlisted privileged helper:
+    /// - When already root (or an explicit `helperPathOverride` is configured), runs the one-shot
+    ///   binary directly with ONLY `--action <verb>` on argv and JSON over stdin.
+    /// - Otherwise registers/connects to the root `SMAppService.daemon` helper over its
+    ///   root-owned Unix domain socket, verifying `getpeereid == 0` before sending any secrets.
     public func runHelper(_ request: HelperRequest) async -> HelperResponse {
-        guard let helperURL = resolveHelperURL() else {
-            return HelperResponse(
-                ok: false,
-                code: "helper_not_found",
-                message: "OneClickHotspotHelper binary was not found in the application bundle."
-            )
+        if helperPathOverride != nil || geteuid() == 0 {
+            guard let helperURL = resolveHelperURL() else {
+                return HelperResponse(
+                    ok: false,
+                    code: "helper_not_found",
+                    message: "OneClickHotspotHelper binary was not found in the application bundle."
+                )
+            }
+            guard !SupportLogger.isSymlink(helperURL.path) else {
+                return HelperResponse(
+                    ok: false,
+                    code: "helper_symlink_refused",
+                    message: "Refusing to execute helper through a symbolic link."
+                )
+            }
+
+            return await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let response = Self.executeHelperProcess(helperURL: helperURL, request: request)
+                    continuation.resume(returning: response)
+                }
+            }
         }
-        guard !SupportLogger.isSymlink(helperURL.path) else {
+
+        guard Bundle.main.bundleURL.pathExtension == "app" else {
             return HelperResponse(
                 ok: false,
-                code: "helper_symlink_refused",
-                message: "Refusing to execute helper through a symbolic link."
+                code: "app_bundle_required",
+                message: "Run One Click Hotspot from One Click Hotspot.app so macOS can register the background Internet Sharing helper."
             )
         }
 
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let response = Self.executeHelperProcess(helperURL: helperURL, request: request)
-                continuation.resume(returning: response)
+        let service = SMAppService.daemon(plistName: SharingConstants.helperDaemonPlistName)
+        if service.status == .notRegistered {
+            do {
+                try service.register()
+            } catch {
+                if service.status == .requiresApproval {
+                    return HelperResponse(
+                        ok: false,
+                        code: SharingConstants.helperApprovalRequiredCode,
+                        message: "Approve One Click Hotspot's background helper in System Settings -> General -> Login Items, then try again."
+                    )
+                }
+                if service.status == .notFound {
+                    return HelperResponse(
+                        ok: false,
+                        code: "helper_not_found",
+                        message: "The background helper LaunchDaemon plist (\(SharingConstants.helperDaemonPlistName)) was not found in One Click Hotspot.app."
+                    )
+                }
+                return HelperResponse(
+                    ok: false,
+                    code: "helper_registration_failed",
+                    message: "Could not register the background Internet Sharing helper: \(error.localizedDescription)"
+                )
             }
         }
+
+        switch service.status {
+        case .enabled:
+            return await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let response = Self.sendDaemonRequest(request)
+                    continuation.resume(returning: response)
+                }
+            }
+        case .requiresApproval, .notRegistered:
+            return HelperResponse(
+                ok: false,
+                code: SharingConstants.helperApprovalRequiredCode,
+                message: "Approve One Click Hotspot's background helper in System Settings -> General -> Login Items, then try again."
+            )
+        case .notFound:
+            return HelperResponse(
+                ok: false,
+                code: "helper_not_found",
+                message: "The background helper LaunchDaemon plist (\(SharingConstants.helperDaemonPlistName)) was not found in One Click Hotspot.app."
+            )
+        @unknown default:
+            return HelperResponse(
+                ok: false,
+                code: SharingConstants.helperApprovalRequiredCode,
+                message: "Approve One Click Hotspot's background helper in System Settings -> General -> Login Items, then try again."
+            )
+        }
+    }
+
+    private static func sendDaemonRequest(
+        _ request: HelperRequest,
+        socketPath: String = SharingConstants.helperSocketPath
+    ) -> HelperResponse {
+        let pathBytes = Array(socketPath.utf8)
+        let maxSunPath = MemoryLayout.size(ofValue: sockaddr_un().sun_path) - 1
+        guard !pathBytes.isEmpty, pathBytes.count <= maxSunPath else {
+            return HelperResponse(
+                ok: false,
+                code: "invalid_helper_socket",
+                message: "Privileged helper socket path is invalid."
+            )
+        }
+
+        var payloadData: Data
+        do {
+            payloadData = try JSONEncoder().encode(request)
+            payloadData.append(0x0A)
+        } catch {
+            return HelperResponse(
+                ok: false,
+                code: "encode_failed",
+                message: "Could not encode helper request."
+            )
+        }
+        defer { MemoryScrub.zero(&payloadData) }
+
+        var addr = sockaddr_un()
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for (idx, byte) in pathBytes.enumerated() where idx < raw.count - 1 {
+                raw[idx] = byte
+            }
+        }
+
+        var connectedFd: Int32 = -1
+        for attempt in 0..<20 {
+            var st = stat()
+            if lstat(socketPath, &st) == 0 {
+                guard (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == 0 else {
+                    return HelperResponse(
+                        ok: false,
+                        code: "helper_untrusted_peer",
+                        message: "Refusing to connect to a non-root or symlinked helper socket."
+                    )
+                }
+
+                let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+                if fd >= 0 {
+                    var noSigPipe: Int32 = 1
+                    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                    var rtv = timeval(tv_sec: 25, tv_usec: 0)
+                    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, socklen_t(MemoryLayout<timeval>.size))
+                    var wtv = timeval(tv_sec: 5, tv_usec: 0)
+                    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wtv, socklen_t(MemoryLayout<timeval>.size))
+
+                    let res = withUnsafePointer(to: &addr) { ptr in
+                        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                            connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+                        }
+                    }
+                    if res == 0 {
+                        connectedFd = fd
+                        break
+                    }
+                    close(fd)
+                }
+            }
+            if attempt < 19 {
+                usleep(150_000)
+            }
+        }
+
+        guard connectedFd >= 0 else {
+            return HelperResponse(
+                ok: false,
+                code: "helper_unreachable",
+                message: "Could not connect to the privileged background helper. Verify it is allowed in System Settings -> General -> Login Items and try again."
+            )
+        }
+        defer { close(connectedFd) }
+
+        // Verify the connected peer is running as root (uid 0) before transmitting any credentials.
+        var peerUid: uid_t = 0
+        var peerGid: gid_t = 0
+        guard getpeereid(connectedFd, &peerUid, &peerGid) == 0, peerUid == 0 else {
+            return HelperResponse(
+                ok: false,
+                code: "helper_untrusted_peer",
+                message: "Refusing to send hotspot credentials to a non-root helper process."
+            )
+        }
+
+        let writeOk = payloadData.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var written = 0
+            while written < raw.count {
+                let n = write(connectedFd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                written += n
+            }
+            return true
+        }
+        guard writeOk else {
+            return HelperResponse(
+                ok: false,
+                code: "helper_write_failed",
+                message: "Failed to send request to the privileged background helper."
+            )
+        }
+        _ = shutdown(connectedFd, SHUT_WR)
+
+        var responseData = Data()
+        let maxResponseBytes = 64 * 1024
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(connectedFd, &chunk, chunk.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            if responseData.count + n > maxResponseBytes {
+                return HelperResponse(
+                    ok: false,
+                    code: "invalid_helper_response",
+                    message: "Privileged helper response exceeded the maximum allowed size."
+                )
+            }
+            responseData.append(chunk, count: n)
+        }
+
+        if let decoded = try? JSONDecoder().decode(HelperResponse.self, from: responseData) {
+            return decoded
+        }
+
+        return HelperResponse(
+            ok: false,
+            code: "invalid_helper_response",
+            message: "Privileged background helper returned an unreadable response."
+        )
     }
 
     private static func executeHelperProcess(helperURL: URL, request: HelperRequest) -> HelperResponse {

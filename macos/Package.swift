@@ -22,12 +22,12 @@ let package = Package(
                 linkerSettings: [.linkedFramework("Security"), .linkedFramework("SystemConfiguration")]),
         .target(name: "OneClickHotspotCore", dependencies: ["CHotspotCore", "SharingConfiguration"],
                 linkerSettings: ["Foundation", "CoreWLAN", "SystemConfiguration", "Network",
-                                 "Security", "CoreGraphics"].map { .linkedFramework($0) }),
+                                 "Security", "CoreGraphics", "ServiceManagement"].map { .linkedFramework($0) }),
         .executableTarget(name: "OneClickHotspotApp", dependencies: ["OneClickHotspotCore"],
                           linkerSettings: rust + [.linkedFramework("AppKit"), .linkedFramework("ServiceManagement"),
                                                    .linkedFramework("UserNotifications"), .linkedFramework("CoreGraphics")]),
         .executableTarget(name: "OneClickHotspotHelper", dependencies: ["SharingConfiguration", "CHotspotCore"],
-                          linkerSettings: rust),
+                          linkerSettings: rust + [.linkedFramework("Security")]),
         .testTarget(name: "OneClickHotspotCoreTests", dependencies: ["OneClickHotspotCore", "SharingConfiguration"],
                     linkerSettings: rust)
     ]

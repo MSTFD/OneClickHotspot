@@ -5,6 +5,10 @@ import Foundation
 public enum SharingConstants {
     public static let appVersion = "1.3.8"
     public static let bundleIdentifier = "io.github.slowcooker648.OneClickHotspot"
+    public static let helperDaemonLabel = "io.github.slowcooker648.oneclickhotspot.helper"
+    public static let helperDaemonPlistName = "io.github.slowcooker648.oneclickhotspot.helper.plist"
+    public static let helperSocketPath = "/var/run/io.github.slowcooker648.oneclickhotspot.helper.sock"
+    public static let helperApprovalRequiredCode = "helper_approval_required"
     public static let keychainService = "io.github.slowcooker648.OneClickHotspot"
     public static let keychainAccount = "InternetSharingPassphrase"
     public static let natPlistPath = "/Library/Preferences/SystemConfiguration/com.apple.nat.plist"
@@ -210,15 +214,66 @@ public enum SharingValidator {
         return String(decoding: output.prefix(Int(length)), as: UTF8.self)
     }
 
-    /// Validates a BSD interface name such as `en0`, `en5`, `bridge100`.
+    /// Returns true if the IPv4 CIDR overlaps the gateway's /24 subnet via `oh_overlaps`.
+    public static func overlapsGateway(cidr: String, gateway: String) -> Bool {
+        var cidrBytes = Array(cidr.utf8)
+        var gwBytes = Array(gateway.utf8)
+        defer {
+            MemoryScrub.zero(&cidrBytes)
+            MemoryScrub.zero(&gwBytes)
+        }
+        let result = cidrBytes.withUnsafeBufferPointer { c in
+            gwBytes.withUnsafeBufferPointer { g in
+                oh_overlaps(
+                    c.baseAddress,
+                    UInt32(clamping: c.count),
+                    g.baseAddress,
+                    UInt32(clamping: g.count)
+                )
+            }
+        }
+        return result == 1
+    }
+
+    public static let valid5GHzChannels: Set<Int> = [
+        36, 40, 44, 48,
+        52, 56, 60, 64,
+        100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+        149, 153, 157, 161, 165,
+    ]
+
+    /// Validates an IEEE 802.11 2.4 GHz (1...14) or standard 5 GHz Wi-Fi channel.
+    public static func isValidChannel(_ channel: Int) -> Bool {
+        (1...14).contains(channel) || valid5GHzChannels.contains(channel)
+    }
+
+    /// Validates a Keychain reference identifier (1...128 ASCII chars in `[A-Za-z0-9._-]`).
+    public static func isValidKeychainRef(_ ref: String) -> Bool {
+        guard !ref.isEmpty, ref.utf8.count <= 128 else { return false }
+        for scalar in ref.unicodeScalars {
+            let v = scalar.value
+            let allowed = (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2E // '.'
+                || v == 0x5F // '_'
+                || v == 0x2D // '-'
+            if !allowed {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Validates a BSD interface name such as `en0`, `en5`, `bridge100` (`IFNAMSIZ - 1` = 15 ASCII bytes).
     public static func isValidInterfaceName(_ name: String) -> Bool {
-        guard !name.isEmpty, name.count <= 16 else { return false }
+        guard !name.isEmpty, name.utf8.count <= 15 else { return false }
         for scalar in name.unicodeScalars {
             let v = scalar.value
             let isAlphaNum = (v >= 0x30 && v <= 0x39)
                 || (v >= 0x41 && v <= 0x5A)
                 || (v >= 0x61 && v <= 0x7A)
-            if !isAlphaNum && scalar != "_" {
+            if !isAlphaNum && v != 0x5F {
                 return false
             }
         }
@@ -226,7 +281,8 @@ public enum SharingValidator {
     }
 
     /// Canonicalizes MAC strings (including macOS `arp -an` short octets like `1:2:3:4:5:6`).
-    /// Returns uppercase colon-separated form (`AA:BB:CC:DD:EE:FF`) or nil if invalid.
+    /// Accepts strict ASCII hexadecimal digits only; returns uppercase colon-separated form
+    /// (`AA:BB:CC:DD:EE:FF`) or nil if invalid.
     public static func canonicalMac(_ raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -239,7 +295,7 @@ public enum SharingValidator {
             octets.reserveCapacity(6)
             for part in parts {
                 guard part.count == 1 || part.count == 2 else { return nil }
-                guard part.allSatisfy({ $0.isHexDigit }) else { return nil }
+                guard part.allSatisfy(isAsciiHexDigit) else { return nil }
                 let padded = part.count == 1 ? "0\(part)" : String(part)
                 octets.append(padded.uppercased())
             }
@@ -248,14 +304,14 @@ public enum SharingValidator {
 
         if trimmed.count == 14 {
             let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
-            guard parts.count == 3, parts.allSatisfy({ $0.count == 4 && $0.allSatisfy({ $0.isHexDigit }) }) else {
+            guard parts.count == 3, parts.allSatisfy({ $0.count == 4 && $0.allSatisfy(isAsciiHexDigit) }) else {
                 return nil
             }
             let flat = parts.joined().uppercased()
             return formatBareHexMac(flat)
         }
 
-        if trimmed.count == 12, trimmed.allSatisfy({ $0.isHexDigit }) {
+        if trimmed.count == 12, trimmed.allSatisfy(isAsciiHexDigit) {
             return formatBareHexMac(trimmed.uppercased())
         }
 
@@ -265,6 +321,15 @@ public enum SharingValidator {
     /// Returns 12-character uppercase hex MAC (without separators) for session-only set membership.
     public static func compactMac(_ raw: String) -> String? {
         canonicalMac(raw)?.replacingOccurrences(of: ":", with: "")
+    }
+
+    private static func isAsciiHexDigit(_ ch: Character) -> Bool {
+        guard ch.unicodeScalars.count == 1, let v = ch.unicodeScalars.first?.value else {
+            return false
+        }
+        return (v >= 0x30 && v <= 0x39)
+            || (v >= 0x41 && v <= 0x46)
+            || (v >= 0x61 && v <= 0x66)
     }
 
     private static func formatBareHexMac(_ hex12: String) -> String {
@@ -277,5 +342,36 @@ public enum SharingValidator {
             idx = next
         }
         return result.joined(separator: ":")
+    }
+}
+
+public enum NatBridgeMatcher {
+    /// Formats an active interface and IPv4 address pair as a snapshot token (`"bridge100=192.168.2.1"`).
+    public static func snapshotKey(interface: String, ip: String) -> String {
+        "\(interface)=\(ip)"
+    }
+
+    /// Returns true only when `interface` is a macOS Internet Sharing bridge with a valid IPv4
+    /// gateway inside `192.168.2.0/24` that was not already active before Internet Sharing started.
+    public static func isValidSharingGateway(
+        interface: String,
+        ip: String,
+        expectedInterface: String = SharingConstants.defaultSharingInterface,
+        preExistingBridges: Set<String> = []
+    ) -> Bool {
+        guard SharingValidator.isValidInterfaceName(interface) else { return false }
+        let matchesBridgeName = (interface == expectedInterface) || interface.hasPrefix("bridge1")
+        guard matchesBridgeName else { return false }
+        guard !ip.isEmpty, ip != "0.0.0.0", !ip.hasPrefix("169.254.") else { return false }
+        guard ip.hasPrefix("192.168.2."),
+              !ip.hasSuffix(".0"),
+              !ip.hasSuffix(".255"),
+              SharingValidator.overlapsGateway(cidr: "\(ip)/24", gateway: SharingConstants.defaultGatewayIP) else {
+            return false
+        }
+        if preExistingBridges.contains(snapshotKey(interface: interface, ip: ip)) {
+            return false
+        }
+        return true
     }
 }

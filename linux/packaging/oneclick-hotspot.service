@@ -1,6 +1,6 @@
 [Unit]
 Description=One Click Hotspot background service
-Documentation=https://github.com/slowcooker648/One-Click-Hotspot
+Documentation=https://github.com/slowcooker648/OneClickHotspot
 After=graphical-session.target NetworkManager.service
 Wants=NetworkManager.service
 

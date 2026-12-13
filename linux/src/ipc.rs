@@ -1,5 +1,5 @@
 use crate::diagnose::Check;
-use crate::platform::{Client, Network, Sensitive, Source, State};
+use crate::platform::{Client, Network, Sensitive, Source, State, wipe};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -78,6 +78,16 @@ pub enum IpcRequest {
     },
 }
 
+/// Parses a single-line JSON IPC request from a mutable byte buffer and wipes
+/// the raw buffer before returning (whether parsing succeeded or failed).
+pub fn parse_json_request_and_wipe(raw: &mut [u8]) -> io::Result<IpcRequest> {
+    let result = std::str::from_utf8(raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Bad UTF-8"))
+        .and_then(parse_json_request);
+    wipe(raw);
+    result
+}
+
 /// Parses a single-line JSON IPC request from the GTK4 GUI or CLI.
 pub fn parse_json_request(line: &str) -> io::Result<IpcRequest> {
     let trimmed = line.trim();
@@ -87,7 +97,7 @@ pub fn parse_json_request(line: &str) -> io::Result<IpcRequest> {
             "Malformed JSON request",
         ));
     }
-    let obj = parse_flat_json_object(trimmed)?;
+    let mut obj = parse_flat_json_object(trimmed)?;
     let cmd = obj
         .get_str("cmd")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing cmd field"))?;
@@ -107,16 +117,16 @@ pub fn parse_json_request(line: &str) -> io::Result<IpcRequest> {
                 .get_str("ssid")
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing ssid"))?
                 .to_owned();
-            let pass = obj
-                .get_str("password")
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing password"))?
-                .to_owned();
             let band = obj.get_str("band").unwrap_or("auto").to_owned();
             let sae = obj.get_bool("sae").unwrap_or(false);
             let source = obj.get_str("source").map(str::to_owned);
+            let password = obj
+                .take_secret("password")
+                .or_else(|| obj.take_secret("passphrase"))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing password"))?;
             Ok(IpcRequest::Save {
                 ssid,
-                password: Sensitive::from(pass),
+                password,
                 band,
                 sae,
                 source,
@@ -251,26 +261,60 @@ pub fn encode_status_json(p: &StatusPayload<'_>) -> String {
     out
 }
 
-/// Encodes network credentials in a `Sensitive` buffer that is wiped on drop.
+fn append_json_escaped_bytes(out: &mut Vec<u8>, input: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push(b'"');
+    let mut utf8 = [0u8; 4];
+    for c in input.chars() {
+        match c {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            c if (c as u32) < 0x20 => {
+                let code = c as usize;
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(code >> 4) & 0xF],
+                    HEX[code & 0xF],
+                ]);
+            }
+            c => {
+                let s = c.encode_utf8(&mut utf8);
+                out.extend_from_slice(s.as_bytes());
+                wipe(&mut utf8);
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+/// Encodes network credentials in a `Sensitive` buffer that is wiped on drop,
+/// without allocating intermediate unscrubbed heap `String` copies of the passphrase.
 pub fn encode_network_json(net: Option<&Network>) -> Sensitive {
-    let mut out = String::with_capacity(256);
+    let mut out = Sensitive(Vec::with_capacity(256));
     if let Some(n) = net {
         let pass = n.pass.text().unwrap_or("");
-        out.push_str("{\"ok\":true,\"ssid\":");
-        out.push_str(&json_escape(&n.ssid));
-        out.push_str(",\"password\":");
-        out.push_str(&json_escape(pass));
-        out.push_str(",\"band\":");
-        out.push_str(&json_escape(&n.band));
-        out.push_str(",\"sae\":");
-        out.push_str(if n.sae { "true" } else { "false" });
-        out.push('}');
+        out.0.extend_from_slice(b"{\"ok\":true,\"ssid\":");
+        append_json_escaped_bytes(&mut out.0, &n.ssid);
+        out.0.extend_from_slice(b",\"password\":");
+        append_json_escaped_bytes(&mut out.0, pass);
+        out.0.extend_from_slice(b",\"band\":");
+        append_json_escaped_bytes(&mut out.0, &n.band);
+        out.0.extend_from_slice(b",\"sae\":");
+        out.0
+            .extend_from_slice(if n.sae { b"true" } else { b"false" });
+        out.0.push(b'}');
     } else {
-        out.push_str(
-            "{\"ok\":true,\"ssid\":\"\",\"password\":\"\",\"band\":\"auto\",\"sae\":false}",
+        out.0.extend_from_slice(
+            b"{\"ok\":true,\"ssid\":\"\",\"password\":\"\",\"band\":\"auto\",\"sae\":false}",
         );
     }
-    Sensitive::from(out)
+    out
 }
 
 pub fn encode_diagnose_json(checks: &[Check]) -> String {
@@ -319,6 +363,7 @@ pub fn encode_result_json(ok: bool, code: u8, message: &str) -> String {
 #[derive(Debug)]
 enum JsonVal {
     Str(String),
+    Secret(Sensitive),
     Bool(bool),
     Num(u64),
     Arr(Vec<String>),
@@ -333,6 +378,18 @@ impl FlatJson {
             JsonVal::Str(s) if k == key => Some(s.as_str()),
             _ => None,
         })
+    }
+
+    fn take_secret(&mut self, key: &str) -> Option<Sensitive> {
+        for (k, v) in &mut self.0 {
+            if k == key && matches!(v, JsonVal::Secret(_)) {
+                let taken = std::mem::replace(v, JsonVal::Null);
+                if let JsonVal::Secret(secret) = taken {
+                    return Some(secret);
+                }
+            }
+        }
+        None
     }
 
     fn get_bool(&self, key: &str) -> Option<bool> {
@@ -462,6 +519,76 @@ impl<'a> Cursor<'a> {
         ))
     }
 
+    /// Parses a JSON string directly into a scrubbed `Sensitive` byte buffer,
+    /// avoiding any un-wiped heap `String` copies even on parse error.
+    fn parse_sensitive_string(&mut self) -> io::Result<Sensitive> {
+        self.expect(b'"')?;
+        let mut out = Sensitive(Vec::new());
+        let mut utf8_buf = [0u8; 4];
+        while let Some(&b) = self.bytes.get(self.pos) {
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(out);
+            }
+            if b == b'\\' {
+                let esc = *self.bytes.get(self.pos).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Unterminated escape")
+                })?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.0.push(b'"'),
+                    b'\\' => out.0.push(b'\\'),
+                    b'/' => out.0.push(b'/'),
+                    b'n' => out.0.push(b'\n'),
+                    b'r' => out.0.push(b'\r'),
+                    b't' => out.0.push(b'\t'),
+                    b'b' => out.0.push(0x08),
+                    b'f' => out.0.push(0x0C),
+                    b'u' => {
+                        let hex = self.bytes.get(self.pos..self.pos + 4).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "Short unicode escape")
+                        })?;
+                        self.pos += 4;
+                        let s = std::str::from_utf8(hex).map_err(|_| {
+                            io::Error::new(io::ErrorKind::InvalidData, "Bad escape")
+                        })?;
+                        let code = u32::from_str_radix(s, 16)
+                            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Bad hex"))?;
+                        let ch = char::from_u32(code).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "Invalid unicode scalar")
+                        })?;
+                        let encoded = ch.encode_utf8(&mut utf8_buf);
+                        out.0.extend_from_slice(encoded.as_bytes());
+                        wipe(&mut utf8_buf);
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Invalid JSON escape",
+                        ));
+                    }
+                }
+            } else if b < 0x20 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Control char in JSON string",
+                ));
+            } else {
+                let start = self.pos - 1;
+                let rest = std::str::from_utf8(&self.bytes[start..])
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8"))?;
+                let ch = rest.chars().next().unwrap();
+                let end = start + ch.len_utf8();
+                out.0.extend_from_slice(&self.bytes[start..end]);
+                self.pos = end;
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unterminated JSON string",
+        ))
+    }
+
     fn parse_value(&mut self) -> io::Result<JsonVal> {
         self.skip_ws();
         match self.peek() {
@@ -543,7 +670,16 @@ fn parse_flat_json_object(input: &str) -> io::Result<FlatJson> {
     loop {
         let key = cur.parse_string()?;
         cur.expect(b':')?;
-        let val = cur.parse_value()?;
+        let val = if key == "password" || key == "passphrase" {
+            cur.skip_ws();
+            if cur.peek() == Some(b'"') {
+                JsonVal::Secret(cur.parse_sensitive_string()?)
+            } else {
+                cur.parse_value()?
+            }
+        } else {
+            cur.parse_value()?
+        };
         entries.push((key, val));
         cur.skip_ws();
         match cur.peek() {
@@ -573,7 +709,6 @@ fn parse_flat_json_object(input: &str) -> io::Result<FlatJson> {
 #[cfg(target_os = "linux")]
 mod unix_ipc {
     use super::*;
-    use crate::platform::wipe;
     use crate::system::{current_euid, is_effective_root};
     use std::fs;
     use std::io::{Read, Write};
@@ -735,10 +870,8 @@ mod unix_ipc {
                                 Err(_) => break,
                             }
                         }
-                        let req_result = std::str::from_utf8(&buf)
-                            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Bad UTF-8"))
-                            .and_then(parse_json_request);
-                        wipe(&mut buf);
+                        wipe(&mut chunk);
+                        let req_result = parse_json_request_and_wipe(&mut buf);
 
                         match req_result {
                             Ok(req) => match handler(req) {
@@ -865,6 +998,39 @@ mod tests {
         // Malformed inputs rejected
         assert!(parse_json_request(r#"{"cmd":"unknown"}"#).is_err());
         assert!(parse_json_request("not json").is_err());
+    }
+
+    #[test]
+    fn sensitive_json_parsing_handles_passphrase_and_wipes_raw_line() {
+        let mut raw = br#"{"cmd":"save","ssid":"Net","passphrase":"sec\u0072et\"123","band":"auto","sae":false}"#.to_vec();
+        let req = parse_json_request_and_wipe(&mut raw).unwrap();
+        assert!(raw.iter().all(|&b| b == 0), "raw IPC buffer must be wiped");
+        match req {
+            IpcRequest::Save { password, .. } => {
+                assert_eq!(password.text().unwrap(), "secret\"123");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Buffer is also wiped when parsing fails.
+        let mut bad = br#"{"cmd":"save","password":"unterminated"#.to_vec();
+        assert!(parse_json_request_and_wipe(&mut bad).is_err());
+        assert!(
+            bad.iter().all(|&b| b == 0),
+            "raw IPC buffer must be wiped even on parse failure"
+        );
+
+        let net = Network {
+            ssid: "Cafe \"AP\"".to_owned(),
+            pass: Sensitive::from("p\\a\"ss1234".to_owned()),
+            sae: true,
+            band: "5ghz".to_owned(),
+        };
+        let encoded = encode_network_json(Some(&net));
+        let text = encoded.text().unwrap();
+        assert!(text.contains(r#""ssid":"Cafe \"AP\"""#));
+        assert!(text.contains(r#""password":"p\\a\"ss1234""#));
+        assert!(text.contains(r#""sae":true"#));
     }
 
     #[test]

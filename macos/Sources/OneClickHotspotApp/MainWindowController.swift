@@ -18,6 +18,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     private let messageLabel = NSTextField(wrappingLabelWithString: "Reading your macOS sharing settings.")
     private let toggleButton = NSButton(title: "Turn On", target: nil, action: nil)
     private let diagnoseButton = NSButton(title: "Diagnose...", target: nil, action: nil)
+    private let loginItemsButton = NSButton(title: "Open Login Items...", target: nil, action: nil)
 
     private let ssidField = NSTextField()
     private let securePasswordField = NSSecureTextField()
@@ -203,12 +204,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         diagnoseButton.bezelStyle = .rounded
         diagnoseButton.setAccessibilityLabel("Open Diagnose window")
 
+        loginItemsButton.bezelStyle = .rounded
+        loginItemsButton.setAccessibilityLabel("Open Login Items in System Settings")
+        loginItemsButton.isHidden = true
+
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         hStack.addArrangedSubview(statusDot)
         hStack.addArrangedSubview(textStack)
         hStack.addArrangedSubview(spacer)
+        hStack.addArrangedSubview(loginItemsButton)
         hStack.addArrangedSubview(diagnoseButton)
         hStack.addArrangedSubview(toggleButton)
 
@@ -416,6 +422,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         diagnoseButton.target = self
         diagnoseButton.action = #selector(diagnoseClicked)
 
+        loginItemsButton.target = self
+        loginItemsButton.action = #selector(openLoginItemsClicked)
+
         revealButton.target = self
         revealButton.action = #selector(revealClicked)
 
@@ -539,6 +548,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         }
 
         messageLabel.stringValue = controller.message
+        loginItemsButton.isHidden = !controller.helperApprovalRequired
         toggleButton.isEnabled = !controller.busy
         saveButton.isEnabled = !controller.busy
 
@@ -617,6 +627,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
     @objc private func diagnoseClicked() {
         onOpenDiagnose()
+    }
+
+    @objc private func openLoginItemsClicked() {
+        if let url = URL(string: MacSettingsDeepLink.loginItems) {
+            NSWorkspace.shared.open(url)
+        } else {
+            SMAppService.openSystemSettingsLoginItems()
+        }
     }
 
     @objc private func revealClicked() {

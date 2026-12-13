@@ -188,12 +188,44 @@ static const char *json_find_key_value(const char *obj, const char *key) {
     return val;
 }
 
+static size_t trim_incomplete_utf8(const char *buf, size_t len) {
+    if (len == 0) {
+        return 0;
+    }
+    size_t i = len;
+    while (i > 0 && ((unsigned char)buf[i - 1] & 0xC0u) == 0x80u) {
+        i--;
+    }
+    if (i == 0) {
+        return 0;
+    }
+    unsigned char lead = (unsigned char)buf[i - 1];
+    if (lead < 0x80u) {
+        return i;
+    }
+    size_t expected = 0;
+    if ((lead & 0xE0u) == 0xC0u) {
+        expected = 2;
+    } else if ((lead & 0xF0u) == 0xE0u) {
+        expected = 3;
+    } else if ((lead & 0xF8u) == 0xF0u) {
+        expected = 4;
+    }
+    size_t start = i - 1;
+    size_t have = len - start;
+    if (expected == 0 || have < expected) {
+        return start;
+    }
+    return start + expected;
+}
+
 static bool json_parse_string_at(const char *p, char *out, size_t out_cap) {
     if (!p || *p != '"' || !out || out_cap == 0) {
         return false;
     }
     p++;
     size_t pos = 0;
+    bool truncated = false;
     while (*p && *p != '"') {
         if (*p == '\\' && p[1]) {
             p++;
@@ -207,14 +239,21 @@ static bool json_parse_string_at(const char *p, char *out, size_t out_cap) {
             }
             if (pos + 1 < out_cap) {
                 out[pos++] = ch;
+            } else {
+                truncated = true;
             }
             p++;
         } else {
             if (pos + 1 < out_cap) {
                 out[pos++] = *p;
+            } else {
+                truncated = true;
             }
             p++;
         }
+    }
+    if (truncated) {
+        pos = trim_incomplete_utf8(out, pos);
     }
     out[pos] = '\0';
     return *p == '"';
@@ -680,7 +719,7 @@ static void update_devices_from_json(AppState *st, const char *reply) {
         size_t len = (size_t)(obj_end - obj_start + 1);
         char *slice = g_strndup(obj_start, len);
 
-        char raw_name[128] = {0};
+        char raw_name[512] = {0};
         char ip[64] = {0};
         char mac[32] = {0};
         json_get_string(slice, "name", raw_name, sizeof(raw_name));

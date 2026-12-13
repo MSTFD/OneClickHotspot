@@ -98,4 +98,6 @@ fi
 printf '%s\n' "Installed One Click Hotspot into $XDG_BIN_HOME"
 printf '%s\n' "Optional: enable user background daemon with:"
 printf '%s\n' "  systemctl --user daemon-reload && systemctl --user enable --now oneclick-hotspot.service"
-printf '%s\n' "Optional: for one-click Polkit repairs without extra prompts, install packaging/io.github.slowcooker648.oneclickhotspot.policy into /usr/share/polkit-1/actions/."
+printf '%s\n' "Optional: for one-click Polkit repairs (prompts for admin authentication and caches briefly via auth_admin_keep), install a root-owned binary and policy:"
+printf '%s\n' "  sudo install -o root -g root -m 0755 \"$XDG_BIN_HOME/oneclick-hotspot\" /usr/local/bin/oneclick-hotspot"
+printf '%s\n' "  sudo install -o root -g root -m 0644 \"$SRC_DIR/packaging/io.github.slowcooker648.oneclickhotspot.policy\" /usr/share/polkit-1/actions/"

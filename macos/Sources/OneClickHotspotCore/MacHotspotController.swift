@@ -24,6 +24,7 @@ public final class MacHotspotController {
     public private(set) var busy: Bool = false
     public private(set) var message: String = "Reading your macOS sharing settings."
     public private(set) var meteredBlocked: Bool = false
+    public private(set) var helperApprovalRequired: Bool = false
     public private(set) var activeSharingInterface: String?
     public private(set) var activeGatewayIP: String?
     public private(set) var activeUplinkId: String?
@@ -300,6 +301,7 @@ public final class MacHotspotController {
         notifyChanged()
 
         let response = await platform.runHelper(request)
+        helperApprovalRequired = !response.ok && (response.code == SharingConstants.helperApprovalRequiredCode)
         guard response.ok else {
             status = .error
             wanted = false
@@ -315,12 +317,13 @@ public final class MacHotspotController {
 
         guard let iface = verifiedInterface, !iface.isEmpty,
               let gw = verifiedGateway, !gw.isEmpty else {
+            _ = await platform.runHelper(HelperRequest(action: .stop))
             status = .error
             wanted = false
             activeSharingInterface = nil
             activeGatewayIP = nil
             message = Self.unconfirmedStartMessage
-            platform.log("Start unconfirmed: sharing interface did not bring up an IPv4 gateway.")
+            platform.log("Start unconfirmed: sharing interface did not bring up an IPv4 gateway; rolled back with stop.")
             return
         }
 
@@ -358,6 +361,7 @@ public final class MacHotspotController {
         }
 
         let response = await platform.runHelper(HelperRequest(action: .stop))
+        helperApprovalRequired = !response.ok && (response.code == SharingConstants.helperApprovalRequiredCode)
         if response.ok {
             wanted = false
             status = .off
@@ -421,6 +425,7 @@ public final class MacHotspotController {
             keychainRef: SharingConstants.keychainService
         )
         let response = await platform.runHelper(request)
+        helperApprovalRequired = !response.ok && (response.code == SharingConstants.helperApprovalRequiredCode)
         if response.ok {
             message = status == .on
                 ? "Settings saved. Restart the hotspot for changes to take effect."
@@ -444,6 +449,7 @@ public final class MacHotspotController {
             notifyChanged()
         }
         let response = await platform.runHelper(HelperRequest(action: .repairNat))
+        helperApprovalRequired = !response.ok && (response.code == SharingConstants.helperApprovalRequiredCode)
         if response.ok {
             wanted = false
             status = .off

@@ -153,4 +153,86 @@ final class SharingConfigurationTests: XCTestCase {
         MemoryScrub.zero(&secretBytes)
         XCTAssertTrue(secretBytes.isEmpty)
     }
+
+    func testChannelAndKeychainRefValidation() {
+        for validChannel in [1, 6, 11, 14, 36, 40, 44, 48, 52, 64, 100, 116, 144, 149, 161, 165] {
+            XCTAssertTrue(SharingValidator.isValidChannel(validChannel), "channel \(validChannel)")
+        }
+        for invalidChannel in [-1, 0, 15, 20, 35, 37, 50, 99, 148, 166, 200] {
+            XCTAssertFalse(SharingValidator.isValidChannel(invalidChannel), "channel \(invalidChannel)")
+        }
+
+        XCTAssertTrue(SharingValidator.isValidKeychainRef(SharingConstants.keychainService))
+        XCTAssertTrue(SharingValidator.isValidKeychainRef("a"))
+        XCTAssertTrue(SharingValidator.isValidKeychainRef("com.example_1-2.ref"))
+        XCTAssertTrue(SharingValidator.isValidKeychainRef(String(repeating: "a", count: 128)))
+
+        for badRef in [
+            "",
+            String(repeating: "a", count: 129),
+            "bad ref",
+            "path/traversal",
+            "line\nbreak",
+            "null\u{0000}byte",
+            "caf\u{00E9}",
+        ] {
+            XCTAssertFalse(SharingValidator.isValidKeychainRef(badRef), badRef)
+        }
+    }
+
+    func testStrictInterfaceNameLengthAndAsciiOnlyHexMac() {
+        XCTAssertTrue(SharingValidator.isValidInterfaceName(String(repeating: "a", count: 15)))
+        XCTAssertFalse(SharingValidator.isValidInterfaceName(String(repeating: "a", count: 16)))
+        XCTAssertFalse(SharingValidator.isValidInterfaceName("en0\u{FF10}"))
+
+        // Fullwidth Unicode hex digits must be rejected.
+        let fullwidthZero = "\u{FF10}"
+        let fullwidthA = "\u{FF21}"
+        XCTAssertNil(SharingValidator.canonicalMac("\(fullwidthZero)\(fullwidthZero):11:22:33:44:55"))
+        XCTAssertNil(SharingValidator.canonicalMac("\(fullwidthA)\(fullwidthA):bb:cc:dd:ee:ff"))
+        XCTAssertNil(SharingValidator.canonicalMac("\(fullwidthA)\(fullwidthA)\(fullwidthZero)\(fullwidthZero).ccdd.eeff"))
+        XCTAssertNil(SharingValidator.canonicalMac(String(repeating: fullwidthZero, count: 12)))
+    }
+
+    func testNatBridgeMatcherRejectsNonSharingSubnetsAndPreExistingBridges() {
+        XCTAssertTrue(NatBridgeMatcher.isValidSharingGateway(
+            interface: "bridge100",
+            ip: "192.168.2.1",
+            expectedInterface: "bridge100",
+            preExistingBridges: []
+        ))
+
+        let preExisting: Set<String> = [
+            NatBridgeMatcher.snapshotKey(interface: "bridge100", ip: "192.168.2.1"),
+            NatBridgeMatcher.snapshotKey(interface: "bridge102", ip: "192.168.64.1"),
+        ]
+        XCTAssertFalse(NatBridgeMatcher.isValidSharingGateway(
+            interface: "bridge100",
+            ip: "192.168.2.1",
+            expectedInterface: "bridge100",
+            preExistingBridges: preExisting
+        ))
+        XCTAssertTrue(NatBridgeMatcher.isValidSharingGateway(
+            interface: "bridge101",
+            ip: "192.168.2.1",
+            expectedInterface: "bridge100",
+            preExistingBridges: preExisting
+        ))
+
+        for nonSharingIp in ["192.168.64.1", "10.0.0.1", "172.17.0.1", "169.254.1.1", "192.168.2.0", "192.168.2.255", "192.168.2.999", "0.0.0.0", ""] {
+            XCTAssertFalse(NatBridgeMatcher.isValidSharingGateway(
+                interface: "bridge100",
+                ip: nonSharingIp,
+                expectedInterface: "bridge100",
+                preExistingBridges: []
+            ), nonSharingIp)
+        }
+
+        XCTAssertFalse(NatBridgeMatcher.isValidSharingGateway(
+            interface: "en0",
+            ip: "192.168.2.1",
+            expectedInterface: "bridge100",
+            preExistingBridges: []
+        ))
+    }
 }

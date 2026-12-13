@@ -24,7 +24,7 @@ ALL_LIBS := $(GTK_LIBS) -lm -lpthread -ldl
 all: $(TARGET)
 
 # native/Cargo.toml defaults to cdylib+rlib; build the staticlib explicitly when absent.
-$(HOTSPOT_CORE_A): $(NATIVE_MANIFEST) $(NATIVE_DIR)/src/lib.rs $(NATIVE_DIR)/src/support.rs
+$(HOTSPOT_CORE_A): $(NATIVE_MANIFEST) $(NATIVE_DIR)/Cargo.lock $(NATIVE_DIR)/src/lib.rs $(NATIVE_DIR)/src/support.rs $(NATIVE_DIR)/src/support/categories.rs
 	$(CARGO) rustc --manifest-path $(NATIVE_MANIFEST) --locked --release --lib --crate-type staticlib
 
 $(TARGET): main.c $(NATIVE_INCLUDE)/hotspot_core.h $(HOTSPOT_CORE_A)

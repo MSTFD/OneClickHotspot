@@ -108,6 +108,9 @@ final class DiagnoseWindowController: NSWindowController {
             platform: platform,
             selectedUplinkId: controller.selectedUplinkId
         )
+        if controller.helperApprovalRequired {
+            lastChecks.insert(MacDiagnostics.helperApprovalCheck(approvalRequired: true), at: 0)
+        }
 
         let fails = lastChecks.filter { $0.verdict == .fail }.count
         let warns = lastChecks.filter { $0.verdict == .warn }.count

@@ -1090,3 +1090,228 @@ fn driver_date_is_zero_padded_or_empty_when_too_wide() {
         );
     }
 }
+
+// Independent cross-model checks of 77981d7: exact boundaries, not samples.
+
+#[test]
+fn cross_ssid_limit_counts_utf8_bytes_at_exactly_32() {
+    let three = "\u{65e5}"; // 3 UTF-8 bytes, 1 UTF-16 unit
+    let four = "\u{1f4f6}"; // 4 UTF-8 bytes, 2 UTF-16 units
+    let cases = [
+        (format!("{}{three}", "a".repeat(29)), Ok(())),
+        (
+            format!("{}{three}", "a".repeat(30)),
+            Err(CredentialError::InvalidSsid),
+        ),
+        (format!("{}{four}", "a".repeat(28)), Ok(())),
+        (
+            format!("{}{four}", "a".repeat(29)),
+            Err(CredentialError::InvalidSsid),
+        ),
+        ("a".repeat(32), Ok(())),
+        ("a".repeat(33), Err(CredentialError::InvalidSsid)),
+        // Eight 4-byte characters fill 32 bytes while staying well under 32 chars.
+        (four.repeat(8), Ok(())),
+        (four.repeat(8) + "a", Err(CredentialError::InvalidSsid)),
+    ];
+    for (ssid, expected) in cases {
+        assert_eq!(validate_credentials(&ssid, "password"), expected, "{ssid}");
+        let code =
+            unsafe { oh_validate(ssid.as_ptr(), ssid.len() as u32, b"password".as_ptr(), 8) };
+        assert_eq!(code, expected.map_or_else(|e| e as i32, |()| 0), "{ssid}");
+    }
+}
+
+#[test]
+fn cross_every_bidi_and_line_control_is_refused_but_visible_text_is_not() {
+    let refused = [
+        '\u{061c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{202b}',
+        '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        '\u{feff}', '\u{0000}', '\u{001f}', '\u{007f}', '\u{0080}', '\u{009f}',
+    ];
+    for c in refused {
+        for ssid in [format!("{c}net"), format!("net{c}"), format!("n{c}et")] {
+            assert_eq!(
+                validate_credentials(&ssid, "password"),
+                Err(CredentialError::InvalidSsid),
+                "U+{:04X}",
+                c as u32
+            );
+        }
+    }
+    // Neighbours of the refused ranges stay valid.
+    for c in [
+        '\u{2065}', '\u{206a}', '\u{2027}', '\u{202f}', '\u{00a0}', '\u{00e9}',
+    ] {
+        assert_eq!(validate_credentials(&format!("n{c}t"), "password"), Ok(()));
+    }
+}
+
+#[test]
+fn cross_passphrase_is_exactly_printable_ascii_8_to_63_bytes() {
+    for byte in 0u8..=255 {
+        let pass = [b'a', b'a', b'a', b'a', b'a', b'a', b'a', byte];
+        let ok = (32..=126).contains(&byte);
+        let code = unsafe { oh_validate(b"net".as_ptr(), 3, pass.as_ptr(), 8) };
+        assert_eq!(code, if ok { 0 } else { 2 }, "byte {byte}");
+        if let Ok(text) = std::str::from_utf8(&pass) {
+            assert_eq!(validate_credentials("net", text).is_ok(), ok, "byte {byte}");
+        }
+    }
+    for (len, ok) in [(7, false), (8, true), (63, true), (64, false)] {
+        let pass = " ~".repeat(32)[..len].to_owned();
+        assert_eq!(validate_credentials("net", &pass).is_ok(), ok, "len {len}");
+    }
+    // Eight characters but sixteen bytes: still refused, as Windows counts bytes.
+    assert_eq!(
+        validate_credentials("net", &"\u{e9}".repeat(8)),
+        Err(CredentialError::InvalidPassphrase)
+    );
+    // An SSID error wins over a passphrase error, through Rust and C alike.
+    assert_eq!(
+        validate_credentials("", "x"),
+        Err(CredentialError::InvalidSsid)
+    );
+    assert_eq!(unsafe { oh_validate(null(), 0, null(), 0) }, 1);
+}
+
+#[test]
+fn cross_password_bytes_are_accepted_only_below_31_after_masking() {
+    for low in 0u8..=255 {
+        let block = [low; 16];
+        let expected = (low & 31) < 31;
+        assert_eq!(
+            password_from_random16(&block).is_some(),
+            expected,
+            "byte {low}"
+        );
+    }
+    let all_thirty = password_from_random16(&[30; 16]).unwrap();
+    assert_eq!(all_thirty, "9999-9999-9999-9999");
+    for bad in [31u8, 63, 95, 127, 159, 191, 223, 255] {
+        for position in [0, 7, 15] {
+            let mut block = [30u8; 16];
+            block[position] = bad;
+            assert_eq!(password_from_random16(&block), None, "{bad} at {position}");
+            let mut out = [0x5a; 24];
+            let code = unsafe { oh_generate_password(block.as_ptr(), 16, out.as_mut_ptr(), 24) };
+            assert_eq!(code, RETRY);
+            assert_eq!(out, [0x5a; 24], "nothing written on retry");
+        }
+    }
+    // The masked value, not the raw byte, picks the character, and every password is
+    // a valid passphrase.
+    let mixed: [u8; 16] = std::array::from_fn(|i| (i as u8) * 32 + (i as u8 % 31));
+    let password = password_from_random16(&mixed).unwrap();
+    assert_eq!(password.len(), 19);
+    assert!(validate_credentials("net", &password).is_ok());
+    assert!(!password.contains(['0', '1', 'i', 'l', 'o']));
+}
+
+#[test]
+fn cross_display_names_count_utf16_and_drop_invisible_text() {
+    let emoji = "\u{1f600}";
+    // A 2-unit character that would end at unit 65 is dropped whole, never split.
+    assert_eq!(
+        sanitize_display_name(&format!("{}{emoji}", "a".repeat(63))),
+        "a".repeat(63)
+    );
+    assert_eq!(
+        sanitize_display_name(&format!("{}{emoji}", "a".repeat(62))),
+        format!("{}{emoji}", "a".repeat(62))
+    );
+    // Thirty-two emoji are exactly 64 units; a thirty-third is cut.
+    assert_eq!(sanitize_display_name(&emoji.repeat(33)), emoji.repeat(32));
+    // 3-byte BMP characters count one unit each.
+    assert_eq!(
+        sanitize_display_name(&"\u{65e5}".repeat(70)),
+        "\u{65e5}".repeat(64)
+    );
+    for hidden in [
+        '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{202e}', '\u{2066}', '\u{feff}',
+        '\u{1b}', '\u{7f}',
+    ] {
+        let raw = format!("{hidden}Ph{hidden}one{hidden}");
+        assert_eq!(
+            sanitize_display_name(&raw),
+            "Phone",
+            "U+{:04X}",
+            hidden as u32
+        );
+    }
+    // .NET Framework 4.8 files U+00AD under DashPunctuation, not Format, so the host
+    // keeps a soft hyphen; the shared core must agree rather than follow newer Unicode.
+    assert_eq!(sanitize_display_name("a\u{ad}b"), "a\u{ad}b");
+    // Hidden characters never count toward the limit.
+    let padded = format!("{}{}", "\u{200b}".repeat(100), "b".repeat(64));
+    assert_eq!(sanitize_display_name(&padded), "b".repeat(64));
+    assert_eq!(sanitize_display_name(" \t\u{3000} "), "");
+    assert_eq!(sanitize_display_name("a \u{3000}\u{2003} b"), "a b");
+    // Output is always valid for a C# string of at most 64 UTF-16 units.
+    for raw in [emoji.repeat(40), format!("x{}", emoji.repeat(40))] {
+        assert!(sanitize_display_name(&raw).encode_utf16().count() <= 64);
+    }
+}
+
+#[test]
+fn cross_redaction_prefers_the_longest_overlapping_secret() {
+    assert_eq!(
+        redact_support_text(
+            "key=hunter2hunter22",
+            &["hunter2", "hunter22", "hunter2hunter22"]
+        ),
+        "key=[password]"
+    );
+    // The passphrase goes first, so a network name inside it can't leave a fragment.
+    assert_eq!(
+        redact_support_text_with_names(
+            "join CafeNet with CafeNet-pass",
+            &["CafeNet"],
+            "CafeNet-pass"
+        ),
+        "join [network name] with [password]"
+    );
+    assert_eq!(
+        redact_support_text_with_names("Home-5G then Home", &["Home", "Home-5G"], ""),
+        "[network name] then [network name]"
+    );
+    // Symbol edges match anywhere; letter edges need a word boundary.
+    assert_eq!(
+        redact_support_text_with_names("x#!net!#y net network", &["#!net!#", "net"], ""),
+        "x[network name]y [network name] network"
+    );
+    // Duplicates and empty names change nothing.
+    assert_eq!(
+        redact_support_text_with_names("plain", &["", "", "plain", "plain"], ""),
+        "[network name]"
+    );
+}
+
+#[test]
+fn cross_mac_and_ip_redaction_resists_times_versions_and_ids() {
+    for (text, expected) in [
+        ("mac 00:1A:2b:3C:4d:5E end", "mac [MAC address] end"),
+        ("mac 00-1A-2B-3C-4D-5E end", "mac [MAC address] end"),
+        ("mac 001a2b3c4d5e end", "mac [MAC address] end"),
+        ("at 2026-12-13T14:21:43Z", "at 2026-12-13T14:21:43Z"),
+        ("took 12:34:56.789", "took 12:34:56.789"),
+        ("build 10.0.19041.1", "build 10.0.19041.1"),
+        ("version 192.168.0.1", "version 192.168.0.1"),
+        ("id 001a2b3c4d5e6f", "id 001a2b3c4d5e6f"),
+        ("x001a2b3c4d5e", "x001a2b3c4d5e"),
+        ("gw 10.42.0.1/24", "gw [IPv4 address]/24"),
+        ("dns 2001:db8::53 ok", "dns [IPv6 address] ok"),
+        ("ll fe80::a%wlan0 ok", "ll [IPv6 address] ok"),
+        ("lo ::1.", "lo [IPv6 address]."),
+        ("bad 999.1.1.1", "bad 999.1.1.1"),
+    ] {
+        assert_eq!(redact_support_text(text, &[]), expected, "{text}");
+    }
+    // Nothing that looks like an address survives in a mixed line.
+    let line = "client aa:bb:cc:dd:ee:ff at 192.168.137.50 via fe80::1 at 09:15:00";
+    let redacted = redact_support_text(line, &[]);
+    assert!(
+        !redacted.contains("aa:bb") && !redacted.contains("192.168") && !redacted.contains("fe80")
+    );
+    assert!(redacted.ends_with("09:15:00"));
+}
