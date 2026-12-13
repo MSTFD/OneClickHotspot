@@ -361,6 +361,7 @@ public class OptimizationTests
             string bundle = Path.Combine(dir, "snapshot.zip");
             Support.Append(dir, "Status: On");
             Support.Append(dir, "raw secret from an older network");
+            File.AppendAllText(Path.Combine(dir, Support.LogName), "2026-12-01 13:12:11  Status: Off");
             using (new FileStream(Path.Combine(dir, Support.LogName), FileMode.Append,
                 FileAccess.Write, FileShare.Read))
             {
@@ -373,6 +374,32 @@ public class OptimizationTests
             var text = reader.ReadToEnd();
             Assert.Contains("  Status: On", text);
             Assert.DoesNotContain("secret", text);
+            Assert.DoesNotContain("Status: Off", text);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public async Task CancelDuringCredentialReadSkipsSourceLookup()
+    {
+        string dir = TempDir();
+        try
+        {
+            var os = SyntheticWindows(dir);
+            using var cancel = new CancellationTokenSource();
+            using var entered = os.ApEntered = new ManualResetEventSlim();
+            using var gate = os.ApGate = new ManualResetEventSlim();
+            var write = Task.Run(() => Support.WriteBundle(Path.Combine(dir, "canceled.zip"),
+                os, Array.Empty<Check>(), Array.Empty<string>(), null, cancel.Token));
+            try
+            {
+                Assert.True(entered.Wait(5000));
+                cancel.Cancel();
+            }
+            finally { gate.Set(); }
+            await Assert.ThrowsAsync<OperationCanceledException>(() => write);
+            Assert.Equal(0, os.SourcesReads);
+            Assert.Empty(Directory.GetFiles(dir));
         }
         finally { Directory.Delete(dir, true); }
     }

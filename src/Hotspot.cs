@@ -3423,7 +3423,8 @@ static class Support
         {
             Directory.CreateDirectory(folder);
             string path = Path.Combine(folder, LogName);
-            if (IsLink(folder) || File.Exists(path) && IsLink(path)) { return; }
+            if (LocalPath.HasReparsePoint(folder) ||
+                File.Exists(path) && LocalPath.HasReparsePoint(path)) { return; }
             if (File.Exists(path) && new FileInfo(path).Length >= LogLimit)
             {
                 string old = Path.Combine(folder, OldLogName);
@@ -3511,9 +3512,6 @@ static class Support
     internal static bool Named(SourceInfo s) =>
         s.IanaType == 71 || s.IanaType == 243 || s.IanaType == 244;
 
-    static bool IsLink(string path) =>
-        (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-
     // Only read ordinary local log files. The app rotates at LogLimit plus
     // the final line. Keep an oversized, locked or redirected log out of a ZIP.
     static byte[] ReadLog(string folder, string name)
@@ -3522,14 +3520,17 @@ static class Support
         try
         {
             string path = Path.Combine(folder, name);
-            if (!File.Exists(path) || IsLink(folder) || IsLink(path)) { return null; }
+            if (!File.Exists(path) || LocalPath.HasReparsePoint(folder) ||
+                LocalPath.HasReparsePoint(path)) { return null; }
             using (var file = new FileStream(path, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete))
             {
                 // Allow rotation and appends without following a growing log.
                 long length = file.Length;
                 if (length > LogLimit + 8192) { return null; }
-                using (var reader = new BinaryReader(file)) { return reader.ReadBytes((int)length); }
+                using var reader = new BinaryReader(file);
+                byte[] snapshot = reader.ReadBytes((int)length);
+                return snapshot.Length == length ? snapshot : null;
             }
         }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
@@ -3557,7 +3558,10 @@ static class Support
             results.Add("Warning: " + check.Name);
         }
         var clean = new StringBuilder();
-        using (var reader = new StreamReader(new MemoryStream(log, false)))
+        // Append writes UTF-8 with a line terminator. An in-progress event
+        // could have an allowlisted prefix and a suffix still to come.
+        int complete = Array.LastIndexOf(log, (byte)'\n') + 1;
+        using (var reader = new StreamReader(new MemoryStream(log, 0, complete, false)))
         {
             string line;
             while ((line = reader.ReadLine()) != null)
@@ -3598,7 +3602,7 @@ static class Support
         string folder = Path.GetDirectoryName(fullPath);
         if (string.IsNullOrEmpty(folder)) { throw new IOException("Invalid destination path."); }
         if (Directory.Exists(fullPath)) { throw new UnauthorizedAccessException("The destination path is a folder."); }
-        if (File.Exists(fullPath) && IsLink(fullPath))
+        if (File.Exists(fullPath) && LocalPath.HasReparsePoint(fullPath))
         {
             throw new IOException("The destination file is redirected.");
         }
@@ -3685,7 +3689,7 @@ static class Support
 
     static void ReplaceFile(string source, string destination)
     {
-        if (File.Exists(destination) && IsLink(destination))
+        if (File.Exists(destination) && LocalPath.HasReparsePoint(destination))
         {
             throw new IOException("The destination file is redirected.");
         }
