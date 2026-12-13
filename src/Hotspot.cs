@@ -124,6 +124,10 @@ sealed class HotspotForm : DpiForm
     internal HotspotForm(IWindows platform = null, IClock clock = null, bool showTray = true)
     {
         SuspendLayout();
+        // Building the nested, autosized tables otherwise remeasures all prior rows
+        // every time another field is attached.
+        var panels = new[] { content, network, header, heading, fields, join, options, signIn, devices };
+        foreach (var panel in panels) { panel.SuspendLayout(); }
         os = platform ?? new WindowsPlatform();
         clock = clock ?? new SystemClock();
         hotspot = new HotspotController(os, clock);
@@ -538,6 +542,7 @@ sealed class HotspotForm : DpiForm
                 // Another copy may own the name; the window works without it.
             }
         }
+        for (int i = panels.Length - 1; i >= 0; i--) { panels[i].ResumeLayout(true); }
         ResumeLayout(true);
     }
 
@@ -738,6 +743,7 @@ sealed class HotspotForm : DpiForm
     // and secondary text.
     void Restyle()
     {
+        using var layout = new LayoutBatch(content);
         Theme.Apply(this);
         Theme.Apply(tray.ContextMenuStrip);
         Theme.Apply(clients.ContextMenuStrip);
@@ -801,6 +807,8 @@ sealed class HotspotForm : DpiForm
         base.OnLayout(e);
     }
 
+    protected override LayoutBatch PauseDpiLayout() => new LayoutBatch(content, network);
+
     protected override void BeforeDpiScale(int newDpi)
     {
         // OnLayout sets it again from the scaled client height.
@@ -863,9 +871,8 @@ sealed class HotspotForm : DpiForm
     // As it's shown, each panel lays out the whole window again; held, it's laid out once.
     protected override void SetVisibleCore(bool value)
     {
-        content.SuspendLayout();
+        using var layout = new LayoutBatch(content);
         base.SetVisibleCore(value);
-        content.ResumeLayout();
     }
 
     void ArrangeNetwork()
@@ -1535,6 +1542,7 @@ sealed class HotspotForm : DpiForm
 
     void Render()
     {
+        using var layout = new LayoutBatch(content, header);
         var now = hotspot.Status;
         status.Text = now == HotspotStatus.On ? "Hotspot is on" :
             hotspot.WaitSeconds > 0 ? "Waiting for internet: " + hotspot.WaitSeconds + " s" :
@@ -2158,6 +2166,7 @@ sealed class DiagnoseForm : DpiForm
         LogicalMinimumSize = MinimumSize;
         StartPosition = FormStartPosition.CenterScreen;
         var content = UiLayout.Column();
+        content.SuspendLayout();
         content.AutoSize = false;
         content.Dock = DockStyle.Fill;
         // 20 at the bottom with the buttons' margin, which spaces their rows when they wrap.
@@ -2236,6 +2245,7 @@ sealed class DiagnoseForm : DpiForm
             ActiveControl = list;
             await Run(null);
         };
+        content.ResumeLayout(true);
         ResumeLayout(true);
     }
 
@@ -2297,6 +2307,8 @@ sealed class DiagnoseForm : DpiForm
         base.OnLoad(e);
         UiLayout.FitToScreen(this);
     }
+
+    protected override LayoutBatch PauseDpiLayout() => new LayoutBatch(list);
 
     // The bold headings follow the font in OnFontChanged; these sizes come from their
     // 96 DPI values, and the results wrap again at the new width.
@@ -2384,19 +2396,17 @@ sealed class DiagnoseForm : DpiForm
         os.Log("Diagnose: " + string.Join("; ", checks
             .Where(c => c.Problem)
             .Select(c => Words[c.Verdict] + ": " + c.Name).DefaultIfEmpty("no problems")) + ".");
-        list.SuspendLayout();
-        while (list.Controls.Count > 0)
+        using (new LayoutBatch(list))
         {
-            list.Controls[0].Dispose();
+            for (int i = list.Controls.Count - 1; i >= 0; i--) { list.Controls[i].Dispose(); }
+            // Problems first, then warnings, so they're seen without scrolling.
+            foreach (var check in checks.OrderBy(c => c.Verdict == Verdict.Fail ? 0 :
+                c.Verdict == Verdict.Warn ? 1 : 2))
+            {
+                Add(check, fixes?.FirstOrDefault(c => c.Name == check.Name));
+            }
+            list.AutoScrollPosition = Point.Empty;
         }
-        // Problems first, then warnings, so they're seen without scrolling.
-        foreach (var check in checks.OrderBy(c => c.Verdict == Verdict.Fail ? 0 :
-            c.Verdict == Verdict.Warn ? 1 : 2))
-        {
-            Add(check, fixes?.FirstOrDefault(c => c.Name == check.Name));
-        }
-        list.AutoScrollPosition = Point.Empty;
-        list.ResumeLayout();
         list.Invalidate();
         // The new fix buttons.
         Theme.Apply(list);
