@@ -11,10 +11,78 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Xunit;
+using static WinFormsCollection;
 
 [Collection("WinForms")]
 public class OptimizationTests
 {
+    [Fact]
+    public async Task ShareDiagnoseExportAndStopRoundTrip()
+    {
+        string dir = TempDir();
+        try
+        {
+            var os = SyntheticWindows(dir);
+            var clock = new FakeClock();
+            var controller = new HotspotController(os, clock);
+            Assert.Equal(LocalCommandPipe.ReplyOk, await controller.RunHeadlessCommand(LocalCommandPipe.CmdOn));
+            os.SharedId = os.InternetId;
+            os.TetherNow.Clients = 1;
+            var phone = new ClientInfo { Name = "Phone", Address = "192.168.137.28", Mac = "00:11:22:33:44:55" };
+            os.ClientList.Add(phone);
+            clock.Ms += 3000;
+            await controller.Poll();
+            Assert.Equal("state=on clients=1 max=8",
+                CliCommand.FormatStatus(controller.Status, controller.DeviceCount, controller.MaxClients));
+            Assert.Equal(phone.Mac, Assert.Single(controller.Clients).Mac);
+            var names = new List<string>();
+            var checks = await Diagnostics.Run(os, controller, false, names);
+            Assert.NotEmpty(checks);
+            File.WriteAllText(Path.Combine(dir, Support.LogName),
+                "2026-01-01 09:00:00  Status: On\r\n2026-01-01 09:00:01  " + os.Ap.Passphrase + "\r\n");
+            var path = Path.Combine(dir, "support.zip");
+            Support.WriteBundle(path, os, checks, names);
+            using (var zip = new ZipArchive(File.OpenRead(path)))
+            {
+                foreach (string file in new[] { Support.LogName, "diagnostics.txt" })
+                using (var reader = new StreamReader(zip.GetEntry(file).Open()))
+                {
+                    var text = reader.ReadToEnd();
+                    Assert.NotEmpty(text);
+                    if (file == Support.LogName) { Assert.Contains("Status: On", text); }
+                    foreach (string value in new[] { os.Ap.Ssid, os.Ap.Passphrase, phone.Mac, phone.Address })
+                    {
+                        Assert.DoesNotContain(value, text);
+                    }
+                }
+            }
+            Assert.Equal(LocalCommandPipe.ReplyOk, await controller.RunHeadlessCommand(LocalCommandPipe.CmdOff));
+            Assert.Equal(TetherState.Off, os.TetherNow.State);
+            Assert.Equal(new[] { "start {eth}", "stop" }, os.Calls);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void StandaloneExeRejectsInvalidArgumentsWithoutOpeningAWindow()
+    {
+        var info = new System.Diagnostics.ProcessStartInfo(typeof(HotspotForm).Assembly.Location, "--invalid")
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardError = true, RedirectStandardOutput = true
+        };
+        using (var process = System.Diagnostics.Process.Start(info))
+        {
+            if (!process.WaitForExit(15000))
+            {
+                process.Kill();
+                throw new TimeoutException("The invalid command did not exit.");
+            }
+            Assert.Equal(CliExit.InvalidArgs, process.ExitCode);
+            Assert.Contains("Usage:", process.StandardError.ReadToEnd());
+        }
+    }
+
     static string TempDir()
     {
         string dir = Path.Combine(Path.GetTempPath(), "HotspotOptTest-" + Guid.NewGuid().ToString("N"));
@@ -76,15 +144,6 @@ public class OptimizationTests
             BindingFlags.NonPublic | BindingFlags.Instance);
         Assert.NotNull(onDeactivate);
         onDeactivate.Invoke(form, new object[] { EventArgs.Empty });
-    }
-
-    static void Pump(Task task)
-    {
-        while (!task.IsCompleted)
-        {
-            Application.DoEvents();
-        }
-        task.GetAwaiter().GetResult();
     }
 
     static void OnUiThread(Action action)
