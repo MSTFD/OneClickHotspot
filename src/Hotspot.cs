@@ -7257,17 +7257,22 @@ sealed class WindowsPlatform : IWindows
             }
             using (var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete))
-            using (var reader = new StreamReader(stream))
-            {
-                var buffer = new char[256 * 1024 + 1];
-                int read = reader.ReadBlock(buffer, 0, buffer.Length);
-                return read > 256 * 1024 ? "" : new string(buffer, 0, read);
-            }
+                return ReadHostsText(stream);
         }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
             ex is System.Security.SecurityException)
         {
             return "";
+        }
+    }
+
+    internal static string ReadHostsText(Stream stream)
+    {
+        using (var reader = new StreamReader(stream))
+        {
+            var buffer = new char[256 * 1024 + 1];
+            int read = reader.ReadBlock(buffer, 0, buffer.Length);
+            return read > 256 * 1024 ? "" : new string(buffer, 0, read);
         }
     }
 
