@@ -1460,6 +1460,44 @@ public class BackendTests
     }
 
     [Fact]
+    public void HostsTextScalesWithTheFileAndHonorsTheByteLimit()
+    {
+        static string Read(byte[] bytes)
+        {
+            using var stream = new MemoryStream(bytes);
+            return WindowsPlatform.ReadHostsText(stream);
+        }
+        const int limit = 256 * 1024;
+        Assert.Empty(Read(Array.Empty<byte>()));
+        Assert.Equal(limit, Read(new byte[limit]).Length);
+        Assert.Empty(Read(new byte[limit + 1]));
+        const string text = "192.168.137.11  Caf\u00e9.mshome.net\r\n";
+        foreach (var encoding in new[] { System.Text.Encoding.Unicode, System.Text.Encoding.UTF8 })
+        {
+            Assert.Equal(text, Read(encoding.GetPreamble().Concat(encoding.GetBytes(text)).ToArray()));
+            Assert.Empty(Read(encoding.GetPreamble().Concat(new byte[limit]).ToArray()));
+        }
+        var small = new byte[256];
+        long bytes = GC.GetAllocatedBytesForCurrentThread();
+        string result = Read(small);
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - bytes, 1L, 32768L);
+        Assert.Equal(256, result.Length);
+    }
+
+    sealed class GrowingHosts : MemoryStream
+    {
+        public GrowingHosts() : base(new byte[512]) { }
+        public override long Length => Position == 0 ? 256 : base.Length;
+    }
+
+    [Fact]
+    public void HostsTextDropsAnInconsistentRead()
+    {
+        using var stream = new GrowingHosts();
+        Assert.Empty(WindowsPlatform.ReadHostsText(stream));
+    }
+
+    [Fact]
     public void HostsIcsNamesDevicesInTheHotspotsRange()
     {
         string content = string.Join("\r\n", new[]

@@ -97,6 +97,12 @@ public sealed class Workloads
         var hotspot = new HotspotController(os, clock);
         Time("poll", 1000, () => { clock.Ms += 3000; hotspot.Poll().GetAwaiter().GetResult(); });
         Time("checks", 100, () => Diagnostics.Run(os, hotspot).GetAwaiter().GetResult());
+        var hosts = new byte[256];
+        Time("hosts", 20, () =>
+        {
+            using (var stream = new MemoryStream(hosts, false))
+                Assert.Equal(hosts.Length, WindowsPlatform.ReadHostsText(stream).Length);
+        });
         if (Selected("fresh-cache") || Selected("cache"))
         {
             string manifest;
