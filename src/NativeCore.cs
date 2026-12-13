@@ -42,8 +42,6 @@ static class NativeCore
     static string loadedNativeRoot, loadedDigest;
     static readonly IntPtr module = Load();
     static readonly ValidateFn validate = Function<ValidateFn>("oh_validate");
-    static readonly PayloadFn payload = Function<PayloadFn>("oh_wifi_payload");
-    static readonly QrFn render = Function<QrFn>("oh_qr_render");
     static readonly WifiQrFn renderWifiQr = Function<WifiQrFn>("oh_wifi_qr_render");
     static readonly PairFn overlaps = Function<PairFn>("oh_overlaps");
     static readonly PickFn pick = Function<PickFn>("oh_pick_source");
@@ -65,12 +63,8 @@ static class NativeCore
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate uint AbiFn();
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int ValidateFn(byte[] a, uint alen, byte[] b, uint blen);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    delegate int PayloadFn(byte[] a, uint alen, byte[] b, uint blen, uint sae, [Out] byte[] output,
-        uint capacity);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int QrFn(byte[] text, uint length, uint pixels, [Out] byte[] output, uint capacity);
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     delegate int WifiQrFn(byte[] a, uint alen, byte[] b, uint blen, uint sae, uint pixels,
-        [Out] byte[] output, uint capacity);
+        IntPtr output, uint capacity);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int PairFn(byte[] a, uint alen, byte[] b, uint blen);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int PickFn(uint[] flags, uint count);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int BandFn(uint kilohertz);
@@ -391,24 +385,24 @@ static class NativeCore
         return loaded;
     }
 
-    static T Function<T>(string name) where T : Delegate
+    internal static T Function<T>(string name) where T : Delegate
     {
         var address = GetProcAddress(module, name);
         if (address == IntPtr.Zero) { throw new EntryPointNotFoundException(name); }
         return (T)Marshal.GetDelegateForFunctionPointer(address, typeof(T));
     }
-    static int Checked(int result)
+    internal static int Checked(int result)
     {
         if (result < 0) { throw new Win32Exception(-result); }
         return result;
     }
     static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
-    static byte[] Utf8(string value)
+    internal static byte[] Utf8(string value)
     {
         try { return StrictUtf8.GetBytes(value ?? ""); }
         catch (EncoderFallbackException) { throw new Win32Exception(87); }
     }
-    static void Clear(byte[] buffer)
+    internal static void Clear(byte[] buffer)
     {
         if (buffer != null) { Array.Clear(buffer, 0, buffer.Length); }
     }
@@ -430,74 +424,68 @@ static class NativeCore
             Clear(b);
         }
     }
-    public static string WifiPayload(string ssid, string passphrase, bool sae)
+    internal static Bitmap BitmapFromBgra(IntPtr data, int side, int maximumSide)
     {
-        byte[] a = null, b = null, output = null;
-        try
+        if (side <= 0 || side > maximumSide)
         {
-            a = Utf8(ssid); b = Utf8(passphrase);
-            output = new byte[4096 + 32];
-            int count = Checked(payload(a, (uint)a.Length, b, (uint)b.Length, sae ? 1u : 0u, output,
-                (uint)output.Length));
-            return Encoding.UTF8.GetString(output, 0, count);
+            throw new InvalidDataException("Invalid QR dimensions.");
         }
-        finally
-        {
-            Clear(a);
-            Clear(b);
-            Clear(output);
-        }
-    }
-    static Bitmap BitmapFromBgra(byte[] data, int side)
-    {
         var image = new Bitmap(side, side, PixelFormat.Format32bppArgb);
         try
         {
             var bits = image.LockBits(new Rectangle(0, 0, side, side), ImageLockMode.WriteOnly,
                 PixelFormat.Format32bppArgb);
-            try { Marshal.Copy(data, 0, bits.Scan0, checked(side * side * 4)); }
+            try
+            {
+                int rowBytes = checked(side * 4);
+                if (bits.Stride == rowBytes)
+                {
+                    RtlMoveMemory(bits.Scan0, data, (UIntPtr)checked(rowBytes * side));
+                }
+                else
+                {
+                    for (int y = 0; y < side; y++)
+                    {
+                        RtlMoveMemory(IntPtr.Add(bits.Scan0, y * bits.Stride),
+                            IntPtr.Add(data, y * rowBytes), (UIntPtr)rowBytes);
+                    }
+                }
+            }
             finally { image.UnlockBits(bits); }
             return image;
         }
         catch { image.Dispose(); throw; }
     }
-    public static Bitmap RenderQr(string text, int pixels)
+    internal static void ScrubAndFree(IntPtr data, int capacity)
     {
-        if (pixels < 1 || pixels > 4096) { throw new ArgumentOutOfRangeException(nameof(pixels)); }
-        byte[] input = null, data = null;
-        try
+        if (data != IntPtr.Zero)
         {
-            input = Utf8(text);
-            int maximumSide = Math.Max(61, pixels);
-            data = new byte[checked(maximumSide * maximumSide * 4)];
-            int side = Checked(render(input, (uint)input.Length, (uint)pixels, data, (uint)data.Length));
-            return BitmapFromBgra(data, side);
-        }
-        finally
-        {
-            Clear(input);
-            Clear(data);
+            RtlZeroMemory(data, (UIntPtr)capacity);
+            Marshal.FreeHGlobal(data);
         }
     }
     public static Bitmap RenderWifiQr(string ssid, string passphrase, bool sae, int pixels)
     {
         if (pixels < 1 || pixels > 4096) { throw new ArgumentOutOfRangeException(nameof(pixels)); }
-        byte[] a = null, b = null, data = null;
+        byte[] a = null, b = null;
+        IntPtr data = IntPtr.Zero;
+        int capacity = 0;
         try
         {
             a = Utf8(ssid);
             b = Utf8(passphrase);
             int maximumSide = Math.Max(61, pixels);
-            data = new byte[checked(maximumSide * maximumSide * 4)];
+            capacity = checked(maximumSide * maximumSide * 4);
+            data = Marshal.AllocHGlobal(capacity);
             int side = Checked(renderWifiQr(a, (uint)a.Length, b, (uint)b.Length, sae ? 1u : 0u,
-                (uint)pixels, data, (uint)data.Length));
-            return BitmapFromBgra(data, side);
+                (uint)pixels, data, (uint)capacity));
+            return BitmapFromBgra(data, side, maximumSide);
         }
         finally
         {
             Clear(a);
             Clear(b);
-            Clear(data);
+            ScrubAndFree(data, capacity);
         }
     }
     public static bool Overlaps(string cidr, string gateway)
@@ -655,4 +643,10 @@ static class NativeCore
     static extern bool FreeLibrary(IntPtr module);
     [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
     static extern IntPtr GetProcAddress(IntPtr module, string name);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern void RtlMoveMemory(IntPtr destination, IntPtr source, UIntPtr length);
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern void RtlZeroMemory(IntPtr destination, UIntPtr length);
 }

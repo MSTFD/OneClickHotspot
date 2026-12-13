@@ -6,6 +6,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -466,8 +467,8 @@ public class NativeCoreTests
     [InlineData("12345678901234567890123456789012", "123456789012345678901234567890123456789012345678901234567890123", 232)]
     public void NativeQrHasOpaquePixelsAndAWhiteQuietZone(string ssid, string password, int pixels)
     {
-        string payload = WifiQr.Payload(ssid, password, "Wpa2");
-        using (var bitmap = WifiQr.Render(payload, pixels))
+        string payload = LegacyWifiQr.Payload(ssid, password, "Wpa2");
+        using (var bitmap = LegacyWifiQr.Render(payload, pixels))
         {
             string folder = Environment.GetEnvironmentVariable("ONECLICK_NATIVE_ARTIFACTS");
             if (!string.IsNullOrEmpty(folder))
@@ -635,5 +636,62 @@ public class NativeCoreTests
             Assert.Empty(Directory.GetFileSystemEntries(root));
         }
         finally { Directory.Delete(root, true); }
+    }
+}
+
+// Legacy two-step QR wrappers retained for ABI v4 parity tests without loading unused
+// delegates in production startup.
+internal static class LegacyWifiQr
+{
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int PayloadFn(byte[] a, uint alen, byte[] b, uint blen, uint sae, [Out] byte[] output,
+        uint capacity);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    delegate int QrFn(byte[] text, uint length, uint pixels, IntPtr output, uint capacity);
+
+    static readonly PayloadFn payload = NativeCore.Function<PayloadFn>("oh_wifi_payload");
+    static readonly QrFn render = NativeCore.Function<QrFn>("oh_qr_render");
+
+    public static string Payload(string ssid, string passphrase, string security)
+    {
+        byte[] a = null, b = null, output = null;
+        try
+        {
+            a = NativeCore.Utf8(ssid);
+            b = NativeCore.Utf8(passphrase);
+            output = new byte[4096 + 32];
+            int count = NativeCore.Checked(payload(a, (uint)a.Length, b, (uint)b.Length,
+                security == "Wpa3" ? 1u : 0u, output, (uint)output.Length));
+            return Encoding.UTF8.GetString(output, 0, count);
+        }
+        finally
+        {
+            NativeCore.Clear(a);
+            NativeCore.Clear(b);
+            NativeCore.Clear(output);
+        }
+    }
+
+    public static Bitmap Render(string text, int pixels)
+    {
+        if (pixels < 1 || pixels > 4096) { throw new ArgumentOutOfRangeException(nameof(pixels)); }
+        byte[] input = null;
+        IntPtr data = IntPtr.Zero;
+        int capacity = 0;
+        try
+        {
+            input = NativeCore.Utf8(text);
+            int maximumSide = Math.Max(61, pixels);
+            capacity = checked(maximumSide * maximumSide * 4);
+            data = Marshal.AllocHGlobal(capacity);
+            int side = NativeCore.Checked(render(input, (uint)input.Length, (uint)pixels, data,
+                (uint)capacity));
+            return NativeCore.BitmapFromBgra(data, side, maximumSide);
+        }
+        finally
+        {
+            NativeCore.Clear(input);
+            NativeCore.ScrubAndFree(data, capacity);
+        }
     }
 }

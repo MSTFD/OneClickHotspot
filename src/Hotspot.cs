@@ -8048,9 +8048,6 @@ static class Wlan
 static class WifiQr
 {
     // A WPA3-only hotspot is named SAE, as phones can't join it as WPA.
-    public static string Payload(string ssid, string pass, string security) =>
-        NativeCore.WifiPayload(ssid, pass, security == "Wpa3");
-    public static Bitmap Render(string payload, int pixels) => NativeCore.RenderQr(payload, pixels);
     public static Bitmap Render(string ssid, string pass, string security, int pixels) =>
         NativeCore.RenderWifiQr(ssid, pass, security == "Wpa3", pixels);
 }
