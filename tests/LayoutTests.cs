@@ -39,6 +39,58 @@ public class WinFormsCollection
 [Collection("WinForms")]
 public class LayoutTests
 {
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(true, -1)]
+    [InlineData(false, 1)]
+    public void TitleBarFallsBackOnlyWhenTheModernAttributeFails(bool dark, int result)
+    {
+        var attributes = new List<int>();
+        var handle = new IntPtr(42);
+        Theme.ApplyTitleBarDarkMode(handle, dark, (window, attribute, value) =>
+        {
+            Assert.Equal(handle, window);
+            Assert.Equal(dark ? 1 : 0, value);
+            attributes.Add(attribute);
+            return result;
+        });
+        Assert.Equal(result == 0 ? new[] { 20 } : new[] { 20, 19 }, attributes);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CredentialsCanBeEditedAndSavedWithoutBandSupport(bool nullList)
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            os.Ap.Band = os.Ap.Security = null;
+            os.Ap.Bands = nullList ? null : Array.Empty<string>();
+            os.Ap.Securities = Array.Empty<string>();
+            using var form = new HotspotForm(os, new FakeClock(), false);
+            Pump(Run(form, "ReadNetwork"));
+            var band = Field<ComboBox>(form, "band");
+            var save = Field<Button>(form, "save");
+            Assert.False(band.Enabled);
+            Assert.Empty(band.Items);
+            Assert.False(save.Enabled);
+            Assert.Empty(Field<Control>(form, "posture").Text);
+            Field<TextBox>(form, "ssid").Text = "New network";
+            Assert.True(save.Enabled);
+            Pump(Run(form, "SaveSettings"));
+            Assert.Equal("New network", os.Ap.Ssid);
+            Assert.False(save.Enabled);
+            Field<TextBox>(form, "password").Text = "new password";
+            Assert.True(save.Enabled);
+            Pump(Run(form, "SaveSettings"));
+            Assert.Equal("new password", os.Ap.Passphrase);
+            Assert.Null(os.Ap.Band);
+            Assert.False(band.Enabled);
+            Assert.False(save.Enabled);
+        });
+    }
+
     static IEnumerable<Control> All(Control parent)
     {
         yield return parent;
@@ -787,6 +839,30 @@ public class LayoutTests
                 }
             }
         });
+    }
+
+    [Fact]
+    public void OptionalWinRtCallsStayOutOfLine()
+    {
+        foreach (var name in new[] { "ReadBand", "WriteBand", "ReadNoConnectionsTimeout",
+            "StartNoConnectionsTimeoutChange" })
+        {
+            var method = typeof(WindowsPlatform).GetMethod(name,
+                BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.NotNull(method);
+            Assert.True(method.GetMethodImplementationFlags().HasFlag(MethodImplAttributes.NoInlining), name);
+        }
+    }
+
+    [Fact]
+    public void ManifestDeclaresWindows10Compatibility()
+    {
+        var manifest = XDocument.Load(Path.Combine(ReleaseMetadataTests.RepositoryRoot(),
+            "src", "app.manifest"));
+        XNamespace ns = "urn:schemas-microsoft-com:compatibility.v1";
+        var application = manifest.Root.Element(ns + "compatibility").Element(ns + "application");
+        Assert.Contains(application.Elements(ns + "supportedOS"), element =>
+            (string)element.Attribute("Id") == "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}");
     }
 
     [Fact]

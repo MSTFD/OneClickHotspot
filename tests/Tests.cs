@@ -2608,6 +2608,17 @@ public class DiagnosticsTests
     }
 
     [Fact]
+    public async Task MissingBandApiOffersNoRepair()
+    {
+        os.Ap.Band = null;
+        os.Ap.Bands = null;
+        var check = await Find("Wi-Fi band");
+        Assert.Equal(Verdict.CantCheck, check.Verdict);
+        Assert.Contains("didn't report", check.Text);
+        Assert.Null(check.Fix);
+    }
+
+    [Fact]
     public async Task SixGigahertzWithoutWpa3FallsBackToAnyBand()
     {
         os.Ap.Bands = new[] { "Auto", "TwoPointFourGigahertz", "SixGigahertz" };

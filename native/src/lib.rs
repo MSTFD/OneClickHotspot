@@ -1,8 +1,12 @@
-//! Native processing for the portable WinForms host. Buffers stay caller-owned.
+//! Shared hotspot logic. Buffers passed through the C ABI stay caller-owned.
 //! Every export validates lengths and catches panics before returning through C ABI.
+mod support;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
 mod windows;
+
+pub use support::{redact_support_text, redact_support_text_with_names, sanitize_display_name};
 
 use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -13,6 +17,8 @@ use std::time::Duration;
 
 const INVALID: i32 = -87;
 const FAILED: i32 = -31;
+const RETRY: i32 = -2;
+const TOO_SMALL: i32 = -122;
 
 fn guarded(action: impl FnOnce() -> i32) -> i32 {
     catch_unwind(AssertUnwindSafe(action)).unwrap_or(FAILED)
@@ -50,11 +56,29 @@ fn is_disallowed_ssid_char(c: char) -> bool {
         )
 }
 
-fn is_valid_ssid(ssid: &str) -> bool {
-    !ssid.is_empty()
-        && ssid.len() <= 32
-        && !ssid.trim().is_empty()
-        && !ssid.chars().any(is_disallowed_ssid_char)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialError {
+    InvalidSsid = 1,
+    InvalidPassphrase = 2,
+}
+
+fn validate_ssid(ssid: &str) -> Result<(), CredentialError> {
+    if ssid.len() > 32 || ssid.trim().is_empty() || ssid.chars().any(is_disallowed_ssid_char) {
+        return Err(CredentialError::InvalidSsid);
+    }
+    Ok(())
+}
+
+fn validate_passphrase(pass: &[u8]) -> Result<(), CredentialError> {
+    if !(8..=63).contains(&pass.len()) || !pass.iter().all(|c| (32..=126).contains(c)) {
+        return Err(CredentialError::InvalidPassphrase);
+    }
+    Ok(())
+}
+
+pub fn validate_credentials(ssid: &str, pass: &str) -> Result<(), CredentialError> {
+    validate_ssid(ssid)?;
+    validate_passphrase(pass.as_bytes())
 }
 
 /// # Safety
@@ -76,8 +100,8 @@ pub unsafe extern "C" fn oh_validate(
         let Ok(ssid) = std::str::from_utf8(ssid) else {
             return 1;
         };
-        if !is_valid_ssid(ssid) {
-            return 1;
+        if let Err(error) = validate_ssid(ssid) {
+            return error as i32;
         }
         if !(8..=63).contains(&pass_len) {
             return 2;
@@ -85,10 +109,7 @@ pub unsafe extern "C" fn oh_validate(
         let Ok(pass) = (unsafe { input(pass, pass_len, 63) }) else {
             return INVALID;
         };
-        if !(8..=63).contains(&pass.len()) || !pass.iter().all(|c| (32..=126).contains(c)) {
-            return 2;
-        }
-        0
+        validate_passphrase(pass).map_or_else(|error| error as i32, |()| 0)
     })
 }
 
@@ -99,12 +120,97 @@ fn scrub(bytes: &mut [u8]) {
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
-struct SecretBytes(Vec<u8>);
+/// Erases the owned bytes when dropped. Callers must erase their own copies.
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 impl Drop for SecretBytes {
     fn drop(&mut self) {
         scrub(&mut self.0);
     }
+}
+
+pub const PASSWORD_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+
+/// Supply 16 OS CSPRNG bytes. On rejection, retry with an entirely fresh block.
+pub fn password_from_random16(random16: &[u8; 16]) -> Option<String> {
+    if random16
+        .iter()
+        .any(|b| (b & 31) as usize >= PASSWORD_ALPHABET.len())
+    {
+        return None;
+    }
+    let mut password = String::with_capacity(19);
+    for (i, b) in random16.iter().enumerate() {
+        if i != 0 && i % 4 == 0 {
+            password.push('-');
+        }
+        password.push(PASSWORD_ALPHABET[(b & 31) as usize] as char);
+    }
+    Some(password)
+}
+
+// The caller provides disjoint writable storage for capacity bytes.
+unsafe fn write_output(bytes: &[u8], output: *mut u8, capacity: u32) -> i32 {
+    if output.is_null() || (capacity as usize) < bytes.len() {
+        return TOO_SMALL;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+    bytes.len() as i32
+}
+
+/// Returns 19 on success or -2 to retry with 16 fresh OS CSPRNG bytes.
+/// # Safety
+/// Input must be readable for 16 bytes and disjoint from the writable output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oh_generate_password(
+    random16: *const u8,
+    len: u32,
+    output: *mut u8,
+    capacity: u32,
+) -> i32 {
+    guarded(|| {
+        if random16.is_null() || len != 16 || output.is_null() {
+            return INVALID;
+        }
+        if capacity < 19 {
+            return TOO_SMALL;
+        }
+        let random16 = unsafe { &*random16.cast::<[u8; 16]>() };
+        let Some(password) = password_from_random16(random16) else {
+            return RETRY;
+        };
+        let password = SecretBytes(password.into_bytes());
+        unsafe { write_output(password.as_bytes(), output, capacity) }
+    })
+}
+
+/// # Safety
+/// Input must be readable for len bytes and disjoint from the writable output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oh_sanitize_name(
+    raw: *const u8,
+    len: u32,
+    output: *mut u8,
+    capacity: u32,
+) -> i32 {
+    guarded(|| {
+        if output.is_null() {
+            return INVALID;
+        }
+        let Ok(bytes) = (unsafe { input(raw, len, i32::MAX as u32) }) else {
+            return INVALID;
+        };
+        let Ok(name) = std::str::from_utf8(bytes) else {
+            return INVALID;
+        };
+        unsafe { write_output(sanitize_display_name(name).as_bytes(), output, capacity) }
+    })
 }
 
 fn push_escaped_wifi(value: &str, output: &mut Vec<u8>) {
@@ -117,7 +223,7 @@ fn push_escaped_wifi(value: &str, output: &mut Vec<u8>) {
     }
 }
 
-fn build_wifi_payload(ssid: &str, pass: &str, sae: bool) -> SecretBytes {
+pub fn wifi_qr_payload(ssid: &str, pass: &str, sae: bool) -> SecretBytes {
     // A WPA3-only network is SAE; WPA covers WPA2 and WPA3 transition mode.
     let prefix: &[u8] = if sae {
         b"WIFI:T:SAE;S:"
@@ -157,18 +263,15 @@ pub unsafe extern "C" fn oh_wifi_payload(
         let (Ok(ssid), Ok(pass)) = (std::str::from_utf8(ssid), std::str::from_utf8(pass)) else {
             return INVALID;
         };
-        let payload = build_wifi_payload(ssid, pass, sae != 0);
-        if output.is_null() || capacity < payload.0.len() as u32 {
-            return -122;
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(payload.0.as_ptr(), output, payload.0.len());
-        }
-        payload.0.len() as i32
+        let payload = wifi_qr_payload(ssid, pass, sae != 0);
+        unsafe { write_output(payload.as_bytes(), output, capacity) }
     })
 }
 
 fn qr(payload: &[u8]) -> Result<QrCode, i32> {
+    if payload.len() > 1024 {
+        return Err(INVALID);
+    }
     let mut segments = Vec::with_capacity(2);
     if !payload.is_ascii() {
         segments.push(QrSegment::make_eci(26));
@@ -185,39 +288,105 @@ fn qr(payload: &[u8]) -> Result<QrCode, i32> {
     .map_err(|_| INVALID)
 }
 
-// The caller supplies writable storage disjoint from the payload.
-unsafe fn render_qr_bytes(payload: &[u8], pixels: u32, output: *mut u8, capacity: u32) -> i32 {
-    if payload.len() > 1024 || pixels == 0 || pixels > 4096 || output.is_null() {
-        return INVALID;
+const QUIET: usize = 4;
+
+fn wifi_qr(ssid: &str, pass: &str, sae: bool) -> Result<QrCode, i32> {
+    if ssid.len() > 1024 || pass.len() > 1024 {
+        return Err(INVALID);
     }
-    let Ok(code) = qr(payload) else {
-        return INVALID;
-    };
-    let modules = code.size() as usize + 8;
-    let scale = (pixels as usize / modules).max(1);
-    let side = modules * scale;
-    let length = side * side * 4;
-    if (capacity as usize) < length {
-        return -122;
-    }
-    // Initialize before forming &mut [u8] so uninitialized caller buffers are strictly valid.
-    unsafe { std::ptr::write_bytes(output, 255, length) };
-    let data = unsafe { slice::from_raw_parts_mut(output, length) };
-    // BGRA, integer-sized modules and a four-module quiet zone; no interpolation.
+    qr(wifi_qr_payload(ssid, pass, sae).as_bytes())
+}
+
+/// Returns the full side and row-major dark modules, including the quiet zone.
+pub fn render_wifi_qr_modules(
+    ssid: &str,
+    pass: &str,
+    sae: bool,
+) -> Result<(usize, Vec<bool>), i32> {
+    let code = wifi_qr(ssid, pass, sae)?;
+    let side = code.size() as usize + 2 * QUIET;
+    let mut modules = vec![false; side * side];
+    for_each_dark(&code, |x, y| modules[y * side + x] = true);
+    Ok((side, modules))
+}
+
+fn for_each_dark(code: &QrCode, mut draw: impl FnMut(usize, usize)) {
     for y in 0..code.size() {
         for x in 0..code.size() {
             if code.get_module(x, y) {
-                for dy in 0..scale {
-                    let offset =
-                        (((y as usize + 4) * scale + dy) * side + (x as usize + 4) * scale) * 4;
-                    for pixel in data[offset..offset + scale * 4].as_chunks_mut::<4>().0 {
-                        pixel[..3].fill(0);
-                    }
-                }
+                draw(x as usize + QUIET, y as usize + QUIET);
             }
         }
     }
-    side as i32
+}
+
+struct QrImage {
+    code: QrCode,
+    side: usize,
+    scale: usize,
+}
+
+impl QrImage {
+    fn new(code: QrCode, pixels: u32) -> Result<Self, i32> {
+        if !(1..=4096).contains(&pixels) {
+            return Err(INVALID);
+        }
+        let modules = code.size() as usize + 2 * QUIET;
+        let scale = (pixels as usize / modules).max(1);
+        Ok(Self {
+            code,
+            side: modules * scale,
+            scale,
+        })
+    }
+
+    fn length(&self) -> usize {
+        self.side * self.side * 4
+    }
+
+    // Draw whole black modules on an opaque white BGRA buffer.
+    fn draw(&self, data: &mut [u8]) {
+        let scale = self.scale;
+        for_each_dark(&self.code, |x, y| {
+            for dy in 0..scale {
+                let offset = ((y * scale + dy) * self.side + x * scale) * 4;
+                for pixel in data[offset..offset + scale * 4].as_chunks_mut::<4>().0 {
+                    pixel[..3].fill(0);
+                }
+            }
+        });
+    }
+}
+
+/// Returns the actual side and packed opaque BGRA pixels at integral module scale.
+pub fn render_wifi_qr_bgra(
+    ssid: &str,
+    pass: &str,
+    sae: bool,
+    pixels: u32,
+) -> Result<(u32, Vec<u8>), i32> {
+    let image = QrImage::new(wifi_qr(ssid, pass, sae)?, pixels)?;
+    let mut data = vec![255; image.length()];
+    image.draw(&mut data);
+    Ok((image.side as u32, data))
+}
+
+// The caller supplies writable storage disjoint from the inputs.
+unsafe fn render_qr(code: Result<QrCode, i32>, pixels: u32, output: *mut u8, capacity: u32) -> i32 {
+    let Ok(image) = code.and_then(|code| QrImage::new(code, pixels)) else {
+        return INVALID;
+    };
+    if output.is_null() {
+        return INVALID;
+    }
+    let length = image.length();
+    if (capacity as usize) < length {
+        return TOO_SMALL;
+    }
+    // Initialize before forming &mut [u8] so uninitialized caller buffers are strictly valid.
+    unsafe { std::ptr::write_bytes(output, 255, length) };
+    image.draw(unsafe { slice::from_raw_parts_mut(output, length) });
+    image.side as i32
 }
 
 /// # Safety
@@ -235,7 +404,7 @@ pub unsafe extern "C" fn oh_qr_render(
         let Ok(payload) = (unsafe { input(payload, len, 1024) }) else {
             return INVALID;
         };
-        unsafe { render_qr_bytes(payload, pixels, output, capacity) }
+        unsafe { render_qr(qr(payload), pixels, output, capacity) }
     })
 }
 
@@ -262,12 +431,13 @@ pub unsafe extern "C" fn oh_wifi_qr_render(
         let (Ok(ssid), Ok(pass)) = (std::str::from_utf8(ssid), std::str::from_utf8(pass)) else {
             return INVALID;
         };
-        let payload = build_wifi_payload(ssid, pass, sae != 0);
-        unsafe { render_qr_bytes(&payload.0, pixels, output, capacity) }
+        unsafe { render_qr(wifi_qr(ssid, pass, sae != 0), pixels, output, capacity) }
     })
 }
 
-fn overlaps(cidr: &str, gateway: &str) -> Result<bool, ()> {
+/// Tests an IPv4 CIDR against the gateway's /24, rejecting malformed inputs.
+#[allow(clippy::result_unit_err)]
+pub fn cidr_overlaps_gateway(cidr: &str, gateway: &str) -> Result<bool, ()> {
     let (address, prefix) = cidr.split_once('/').ok_or(())?;
     let address: Ipv4Addr = address.parse().map_err(|_| ())?;
     let gateway: Ipv4Addr = gateway.parse().map_err(|_| ())?;
@@ -307,8 +477,28 @@ pub unsafe extern "C" fn oh_overlaps(
         else {
             return INVALID;
         };
-        overlaps(cidr, gateway).map(|v| v as i32).unwrap_or(INVALID)
+        cidr_overlaps_gateway(cidr, gateway)
+            .map(i32::from)
+            .unwrap_or(INVALID)
     })
+}
+
+/// Bits 0..3 indicate online, physical, system default and user choice.
+/// Only online sources qualify. Ties favor the first source.
+pub fn pick_best_source(flags: &[u32]) -> Option<usize> {
+    let mut best = None;
+    let mut best_score = 0;
+    for (i, flags) in flags.iter().enumerate() {
+        if flags & 1 == 0 {
+            continue;
+        }
+        let score = 1 + (flags & 2) * 2 + (flags & 4) / 4 + (flags & 8) * 2;
+        if score > best_score {
+            best = Some(i);
+            best_score = score;
+        }
+    }
+    best
 }
 
 /// # Safety
@@ -323,34 +513,33 @@ pub unsafe extern "C" fn oh_pick_source(flags: *const u32, count: u32) -> i32 {
             return INVALID;
         }
         let flags = unsafe { slice::from_raw_parts(flags, count as usize) };
-        let mut best = -1;
-        let mut best_score = 0;
-        for (i, flags) in flags.iter().enumerate() {
-            // Online, physical, Windows' default, user's choice.
-            if flags & 1 == 0 {
-                continue;
-            }
-            let score = 1 + (flags & 2) * 2 + (flags & 4) / 4 + (flags & 8) * 2;
-            if score > best_score {
-                best = i as i32;
-                best_score = score;
-            }
-        }
-        best
+        pick_best_source(flags).map_or(-1, |i| i as i32)
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiBand {
+    Unknown = 0,
+    Band24 = 24,
+    Band5 = 5,
+    Band6 = 6,
+}
+
+pub fn band_of_khz(kilohertz: u32) -> WifiBand {
+    if !(2_400_000..=7_200_000).contains(&kilohertz) {
+        WifiBand::Unknown
+    } else if kilohertz < 3_000_000 {
+        WifiBand::Band24
+    } else if kilohertz < 5_925_000 {
+        WifiBand::Band5
+    } else {
+        WifiBand::Band6
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn oh_band_of(kilohertz: u32) -> i32 {
-    if !(2_400_000..=7_200_000).contains(&kilohertz) {
-        0
-    } else if kilohertz < 3_000_000 {
-        24
-    } else if kilohertz < 5_925_000 {
-        5
-    } else {
-        6
-    }
+    band_of_khz(kilohertz) as i32
 }
 
 fn skip_dns_name(packet: &[u8], start: usize) -> Option<usize> {
@@ -458,22 +647,29 @@ fn dns_with_fallback(mut probe: impl FnMut(&str) -> i32) -> i32 {
     }
 }
 
-fn dns_probe(gateway: &str, timeout_ms: u32) -> i32 {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsProbeStatus {
+    NoReply = 0,
+    Ok = 1,
+    RefusedOrNoA = 2,
+}
+
+pub fn probe_dns_gateway(gateway: &str, timeout_ms: u32) -> DnsProbeStatus {
     static NEXT_ID: AtomicU16 = AtomicU16::new(0x4a71);
     let Ok(gateway) = gateway.parse::<Ipv4Addr>() else {
-        return 0;
+        return DnsProbeStatus::NoReply;
     };
     let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-        return 0;
+        return DnsProbeStatus::NoReply;
     };
     let timeout = Some(Duration::from_millis(timeout_ms.clamp(1, 2000) as u64));
     if socket.set_read_timeout(timeout).is_err()
         || socket.set_write_timeout(timeout).is_err()
         || socket.connect(SocketAddrV4::new(gateway, 53)).is_err()
     {
-        return 0;
+        return DnsProbeStatus::NoReply;
     }
-    dns_with_fallback(|host| {
+    let status = dns_with_fallback(|host| {
         let mut query = [0u8; 64];
         query[..2].copy_from_slice(&NEXT_ID.fetch_add(1, Ordering::Relaxed).to_be_bytes());
         query[2] = 1; // Recursion desired.
@@ -495,7 +691,12 @@ fn dns_probe(gateway: &str, timeout_ms: u32) -> i32 {
             Ok(len) => dns_reply_status(&response[..len], query),
             Err(_) => 0,
         }
-    })
+    });
+    match status {
+        1 => DnsProbeStatus::Ok,
+        2 => DnsProbeStatus::RefusedOrNoA,
+        _ => DnsProbeStatus::NoReply,
+    }
 }
 
 /// # Safety
@@ -509,6 +710,6 @@ pub unsafe extern "C" fn oh_dns_probe(gateway: *const u8, len: u32, timeout_ms: 
         let Ok(gateway) = std::str::from_utf8(gateway) else {
             return INVALID;
         };
-        dns_probe(gateway, timeout_ms)
+        probe_dns_gateway(gateway, timeout_ms) as i32
     })
 }

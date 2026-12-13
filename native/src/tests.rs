@@ -32,6 +32,12 @@ fn credentials_measure_utf8_bytes_and_printable_ascii() {
         ("wifi", "password\n", 2),
     ] {
         assert_eq!(
+            validate_credentials(ssid, pass)
+                .err()
+                .map_or(0, |error| error as i32),
+            expected
+        );
+        assert_eq!(
             unsafe {
                 oh_validate(
                     ssid.as_ptr(),
@@ -167,6 +173,11 @@ fn invalid_buffers_are_rejected_before_dereferencing() {
     assert_eq!(output, [91; 4]);
     assert_eq!(unsafe { oh_pick_source(null(), 2) }, INVALID);
     assert_eq!(unsafe { oh_pick_source(null(), 0) }, -1);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_exports_reject_null_buffers() {
     assert_eq!(unsafe { windows::oh_wifi_adapter(null_mut()) }, INVALID);
     assert_eq!(
         unsafe { windows::oh_hardware_guids(null_mut(), 0) },
@@ -184,6 +195,7 @@ fn source_choice_is_stable_and_prefers_online_user_choice_then_hardware() {
         (vec![1 | 2, 1 | 2], 0),
         (vec![8, 1], 1),
     ] {
+        assert_eq!(pick_best_source(&flags), usize::try_from(expected).ok());
         assert_eq!(
             unsafe { oh_pick_source(flags.as_ptr(), flags.len() as u32) },
             expected
@@ -193,10 +205,22 @@ fn source_choice_is_stable_and_prefers_online_user_choice_then_hardware() {
 
 #[test]
 fn subnet_validation_and_boundaries() {
-    assert_eq!(overlaps("192.168.136.10/23", "192.168.137.1"), Ok(true));
-    assert_eq!(overlaps("192.168.136.10/24", "192.168.137.1"), Ok(false));
-    assert_eq!(overlaps("192.168.137.1/24", "192.168.137.1"), Ok(true));
-    assert_eq!(overlaps("1.2.3.4/0", "192.168.137.1"), Ok(true));
+    assert_eq!(
+        cidr_overlaps_gateway("192.168.136.10/23", "192.168.137.1"),
+        Ok(true)
+    );
+    assert_eq!(
+        cidr_overlaps_gateway("192.168.136.10/24", "192.168.137.1"),
+        Ok(false)
+    );
+    assert_eq!(
+        cidr_overlaps_gateway("192.168.137.1/24", "192.168.137.1"),
+        Ok(true)
+    );
+    assert_eq!(
+        cidr_overlaps_gateway("1.2.3.4/0", "192.168.137.1"),
+        Ok(true)
+    );
     for invalid in [
         "x/24",
         "192.168.0.1/-1",
@@ -204,7 +228,7 @@ fn subnet_validation_and_boundaries() {
         "1.2.3.4",
         "::1/24",
     ] {
-        assert!(overlaps(invalid, "192.168.137.1").is_err());
+        assert!(cidr_overlaps_gateway(invalid, "192.168.137.1").is_err());
     }
 }
 
@@ -232,6 +256,7 @@ fn dns_health_requires_a_matching_successful_nontruncated_answer() {
     assert!(!dns_reply_matches(&reply, &query));
 }
 
+#[cfg(windows)]
 #[test]
 fn wifi_adapters_are_judged_by_their_driver_and_working_ones_come_first() {
     use crate::windows::{Driver, rank, virtual_rank};
@@ -349,6 +374,25 @@ fn direct_wifi_qr_render_matches_two_step_and_scrubs_bytes() {
         };
         assert_eq!(direct_side, expected_side);
         assert_eq!(direct, expected);
+        assert_eq!(
+            wifi_qr_payload(ssid, pass, sae != 0).as_bytes(),
+            &payload[..payload_len as usize]
+        );
+        let (side, image) = render_wifi_qr_bgra(ssid, pass, sae != 0, 200).unwrap();
+        assert_eq!(side as i32, direct_side);
+        assert_eq!(image, direct[..side as usize * side as usize * 4]);
+        let (modules, dark) = render_wifi_qr_modules(ssid, pass, sae != 0).unwrap();
+        assert_eq!(dark.len(), modules * modules);
+        assert!(dark[4 * modules + 4]);
+        let scale = side as usize / modules;
+        for (i, &black) in dark.iter().enumerate() {
+            let (x, y) = (i % modules, i / modules);
+            if x < 4 || y < 4 || x >= modules - 4 || y >= modules - 4 {
+                assert!(!black);
+            }
+            let offset = (y * scale * side as usize + x * scale) * 4;
+            assert_eq!(black, image[offset] == 0);
+        }
     }
 
     let mut sensitive = b"super-secret-passphrase".to_vec();
@@ -356,6 +400,7 @@ fn direct_wifi_qr_render_matches_two_step_and_scrubs_bytes() {
     assert!(sensitive.iter().all(|b| *b == 0));
 }
 
+#[cfg(windows)]
 #[test]
 fn copy_text_keeps_surrogate_pairs_whole_and_always_terminates() {
     use crate::windows::copy_text;
@@ -379,6 +424,7 @@ fn copy_text_keeps_surrogate_pairs_whole_and_always_terminates() {
 #[test]
 fn band_of_rejects_frequencies_outside_wifi() {
     for kilohertz in [0, 1, 2_399_999, 7_200_001, u32::MAX] {
+        assert_eq!(band_of_khz(kilohertz), WifiBand::Unknown);
         assert_eq!(oh_band_of(kilohertz), 0, "{kilohertz}");
     }
     for (kilohertz, band) in [
@@ -392,7 +438,145 @@ fn band_of_rejects_frequencies_outside_wifi() {
         (7_200_000, 6),
     ] {
         assert_eq!(oh_band_of(kilohertz), band, "{kilohertz}");
+        assert_eq!(band_of_khz(kilohertz) as i32, band);
     }
+}
+
+#[test]
+fn invalid_gateway_and_qr_requests_fail_without_network_io() {
+    assert_eq!(probe_dns_gateway("not an IP", 100), DnsProbeStatus::NoReply);
+    assert_eq!(
+        render_wifi_qr_bgra("net", "password", false, 0),
+        Err(INVALID)
+    );
+    assert_eq!(
+        render_wifi_qr_modules(&"x".repeat(1025), "password", true),
+        Err(INVALID)
+    );
+    let (modules, _) = render_wifi_qr_modules("net", "password", false).unwrap();
+    assert_eq!(
+        render_wifi_qr_bgra("net", "password", false, 1).unwrap().0 as usize,
+        modules
+    );
+}
+
+#[test]
+fn password_generation_rejects_the_unused_value_and_has_bounded_output() {
+    let mut bytes = std::array::from_fn(|i| 224 + i as u8);
+    let mut out = [42; 20];
+    assert_eq!(PASSWORD_ALPHABET.len(), 31);
+    assert_eq!(
+        password_from_random16(&bytes).unwrap(),
+        "abcd-efgh-jkmn-pqrs"
+    );
+    unsafe {
+        assert_eq!(
+            oh_generate_password(null(), 16, out.as_mut_ptr(), 20),
+            INVALID
+        );
+        assert_eq!(
+            oh_generate_password(bytes.as_ptr(), 15, out.as_mut_ptr(), 20),
+            INVALID
+        );
+        assert_eq!(
+            oh_generate_password(bytes.as_ptr(), 16, null_mut(), 20),
+            INVALID
+        );
+        assert_eq!(
+            oh_generate_password(bytes.as_ptr(), 16, out.as_mut_ptr(), 18),
+            TOO_SMALL
+        );
+        bytes[15] = 255;
+        assert_eq!(password_from_random16(&bytes), None);
+        assert_eq!(
+            oh_generate_password(bytes.as_ptr(), 16, out.as_mut_ptr(), 20),
+            -2
+        );
+        assert_eq!(out, [42; 20]);
+        bytes[15] = 30;
+        assert_eq!(
+            oh_generate_password(bytes.as_ptr(), 16, out.as_mut_ptr(), 19),
+            19
+        );
+        assert_eq!(&out, b"abcd-efgh-jkmn-pqr9*");
+    }
+}
+
+#[test]
+fn display_names_strip_controls_and_limit_whole_utf16_pairs() {
+    let raw = " \u{202e}a\t\0b\u{0085}\u{200b}\u{2028}\u{2029}\u{feff}\u{e0001}\u{a0}  é ";
+    assert_eq!(sanitize_display_name(raw), "ab é");
+    let base = "x".repeat(63);
+    assert_eq!(sanitize_display_name(&format!("{base}📶")), base);
+    assert_eq!(sanitize_display_name(&format!("{base} y")), base);
+    let pair = format!("{}📶", "x".repeat(62));
+    assert_eq!(sanitize_display_name(&format!("{pair}z")), pair);
+    let mut out = [42; 6];
+    unsafe {
+        assert_eq!(oh_sanitize_name(null(), 0, out.as_mut_ptr(), 6), 0);
+        assert_eq!(oh_sanitize_name(null(), 1, out.as_mut_ptr(), 6), INVALID);
+        assert_eq!(
+            oh_sanitize_name([255].as_ptr(), 1, out.as_mut_ptr(), 6),
+            INVALID
+        );
+        assert_eq!(
+            oh_sanitize_name(raw.as_ptr(), raw.len() as u32, null_mut(), 6),
+            INVALID
+        );
+        assert_eq!(
+            oh_sanitize_name(raw.as_ptr(), raw.len() as u32, out.as_mut_ptr(), 4),
+            TOO_SMALL
+        );
+        assert_eq!(out, [42; 6]);
+        assert_eq!(
+            oh_sanitize_name(raw.as_ptr(), raw.len() as u32, out.as_mut_ptr(), 5),
+            5
+        );
+        assert_eq!(&out, "ab é*".as_bytes());
+    }
+}
+
+#[test]
+fn support_redaction_keeps_times_versions_and_guid_suffixes() {
+    let unchanged = "2026-12-10 07:53:12 driver version 23.40.0.4 {4d36e972-e325-11ce-bfc1-08002be10318} 256.2.3.4";
+    assert_eq!(redact_support_text(unchanged, &[]), unchanged);
+    for (values, replacement) in [
+        (
+            "aa-bB:cc-DD:eE-FF aabbccddeeff abcd.abcd.abcd aa:bb:cc:00:11:22 AA-BB-CC-00-11-22",
+            "[MAC address]",
+        ),
+        (
+            "192.168.137.23 255.0.00.1 ١٠.٢٠.٣٠.٤٠ 1٩٢.1٦٨.١.١",
+            "[IPv4 address]",
+        ),
+        (
+            ":: a::b%scope a:b:c:d fe80::1c2b:3d4e:5f60:7182%12 2001:db8:85a3:0:0:8a2e:370:7334 ::1",
+            "[IPv6 address]",
+        ),
+    ] {
+        for value in values.split_whitespace() {
+            assert_eq!(redact_support_text(value, &[]), replacement, "{value}");
+        }
+    }
+}
+
+#[test]
+fn support_secrets_are_literal_and_names_respect_word_edges() {
+    assert_eq!(
+        redact_support_text(
+            "myCorpGuest Corp corp 1.2.3.4",
+            &["Corp", "CorpGuest", "Corp", ""]
+        ),
+        "my[password] [password] corp [IPv4 address]"
+    );
+    assert_eq!(
+        redact_support_text_with_names(
+            "Home Home WiFi Homework x(Home)!y (Café)+ 09:00:00 ::1",
+            &["Home", "(Home)!", "Home WiFi", "(Café)+", "Home", ""],
+            "09:00:00"
+        ),
+        "[network name] [network name] Homework x[network name]y [network name] [password] [IPv6 address]"
+    );
 }
 
 #[test]
@@ -506,6 +690,13 @@ fn unaligned_pointers_are_rejected_before_use() {
     let mut words = [0_u64; 512];
     let odd = unsafe { words.as_mut_ptr().cast::<u8>().add(1) };
     assert_eq!(unsafe { oh_pick_source(odd.cast::<u32>(), 2) }, INVALID);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_exports_reject_unaligned_pointers() {
+    let mut words = [0_u64; 512];
+    let odd = unsafe { words.as_mut_ptr().cast::<u8>().add(1) };
     assert_eq!(
         unsafe { windows::oh_hardware_guids(odd.cast(), 4) },
         INVALID
@@ -545,6 +736,7 @@ fn unaligned_pointers_are_rejected_before_use() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn admin_exports_reject_invalid_arguments_without_opening_any_handles() {
     use windows::{oh_device_change, oh_service_set_start, oh_service_stop};
@@ -569,6 +761,7 @@ fn admin_exports_reject_invalid_arguments_without_opening_any_handles() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn adapter_kinds_use_driver_identity_and_exclude_virtual_hardware() {
     use windows::{Driver, classify_adapter, copy_text};
@@ -651,6 +844,7 @@ fn adapter_kinds_use_driver_identity_and_exclude_virtual_hardware() {
     assert_eq!(classify_adapter(&row, &Driver::default()), (6, 2));
 }
 
+#[cfg(windows)]
 #[test]
 fn vpn_routes_compare_metrics_and_require_both_halves_on_one_interface() {
     use windows::{Route, vpn_route_flags};
@@ -765,6 +959,7 @@ fn dns_retries_only_negative_responses_and_retains_proof_of_reachability() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn channel_fallback_uses_khz_and_does_not_infer_six_ghz_from_he_alone() {
     use windows::channel_frequency_khz;
@@ -785,6 +980,7 @@ fn channel_fallback_uses_khz_and_does_not_infer_six_ghz_from_he_alone() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn neighbor_selection_prefers_subnet_then_reachability_and_deduplicates_mac() {
     use windows::{best_neighbors, neighbor_priority};
@@ -829,6 +1025,7 @@ fn neighbor_selection_prefers_subnet_then_reachability_and_deduplicates_mac() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn guid_text_is_36_lowercase_hex_characters_in_field_order() {
     use crate::windows::guid_text;
@@ -869,6 +1066,7 @@ fn guid_text_is_36_lowercase_hex_characters_in_field_order() {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn driver_date_is_zero_padded_or_empty_when_too_wide() {
     use crate::windows::format_driver_date;

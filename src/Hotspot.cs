@@ -1407,7 +1407,7 @@ sealed class HotspotForm : DpiForm
                 if (saveNetwork)
                 {
                     problem = await hotspot.SaveNetwork(ssid.Text, password.Text,
-                        Selected(band), Selected(security)) ?? problem;
+                        SelectedBand(), Selected(security)) ?? problem;
                 }
             }
             finally
@@ -1432,15 +1432,19 @@ sealed class HotspotForm : DpiForm
         }
     }
 
+    string SelectedBand() => string.IsNullOrEmpty(saved?.Band) ? null : Selected(band);
+
     bool NetworkEdited() => saved != null && (ssid.Text != (saved.Ssid ?? "") ||
-        password.Text != (saved.Passphrase ?? "") || Selected(band) != saved.Band ||
+        password.Text != (saved.Passphrase ?? "") ||
+        (!string.IsNullOrEmpty(saved.Band) && SelectedBand() != saved.Band) ||
         Selected(security) != saved.Security);
 
     bool SourceEdited() => source.Items.Count > 0 && Selected(source) != hotspot.ChosenSource;
 
     void Buttons()
     {
-        ssid.Enabled = password.Enabled = band.Enabled = saved != null && !saving;
+        ssid.Enabled = password.Enabled = saved != null && !saving;
+        band.Enabled = ssid.Enabled && !string.IsNullOrEmpty(saved.Band) && band.Items.Count > 1;
         reveal.Enabled = copyPassword.Enabled = qrToggle.Enabled = generate.Enabled =
             password.Enabled;
         Posture();
@@ -1451,7 +1455,7 @@ sealed class HotspotForm : DpiForm
         bool editing = !filling && NetworkEdited();
         string invalid = !editing ? null :
             HotspotController.NetworkProblem(ssid.Text, password.Text) ??
-            (Selected(band) == "SixGigahertz" && Selected(security) != null &&
+            (SelectedBand() == "SixGigahertz" && Selected(security) != null &&
                     Selected(security) != "Wpa3" ?
                 "The 6 GHz band needs WPA3 security. Choose WPA3, or another band." : null);
         // Only on a change, so a read that changes nothing doesn't lay out the window.
@@ -1499,7 +1503,9 @@ sealed class HotspotForm : DpiForm
     // one set now.
     internal static List<Choice> BandChoices(AccessPoint ap)
     {
-        var bands = ap.Bands.Length > 0 ? ap.Bands :
+        if (string.IsNullOrEmpty(ap.Band)) { return new List<Choice>(); }
+        var supported = ap.Bands ?? Array.Empty<string>();
+        var bands = supported.Length > 0 ? supported :
             new[] { "Auto", "TwoPointFourGigahertz", "FiveGigahertz" };
         return bands.Union(new[] { ap.Band }).Select(b =>
         {
@@ -1508,7 +1514,7 @@ sealed class HotspotForm : DpiForm
             {
                 Id = b,
                 Text = char.ToUpperInvariant(name[0]) + name.Substring(1) +
-                    (ap.Bands.Length == 0 || ap.Bands.Contains(b) ? "" : " (not supported)")
+                    (supported.Length == 0 || supported.Contains(b) ? "" : " (not supported)")
             };
         }).ToList();
     }
@@ -1646,7 +1652,10 @@ sealed class HotspotForm : DpiForm
         {
             if (saved.Security != null) { parts.Add(Diagnostics.SecurityName(saved.Security)); }
             string band = Diagnostics.BandName(saved.Band);
-            parts.Add(char.ToUpperInvariant(band[0]) + band.Substring(1));
+            if (!string.IsNullOrEmpty(band))
+            {
+                parts.Add(char.ToUpperInvariant(band[0]) + band.Substring(1));
+            }
             if (saved.Security == "Wpa2" &&
                 saved.Securities.Any(s => s == "Wpa3" || s == "Wpa3TransitionMode"))
             {
@@ -3347,9 +3356,7 @@ static class Theme
         if (control is ChoiceBox choice) { choice.Restyle(); }
         if (control is Form && control.IsHandleCreated)
         {
-            // DWMWA_USE_IMMERSIVE_DARK_MODE
-            int dark = Dark ? 1 : 0;
-            DwmSetWindowAttribute(control.Handle, 20, ref dark, sizeof(int));
+            ApplyTitleBarDarkMode(control.Handle, Dark);
         }
         else if (control.IsHandleCreated)
         {
@@ -3372,6 +3379,19 @@ static class Theme
         {
             Apply(child);
         }
+    }
+
+    internal static void ApplyTitleBarDarkMode(IntPtr handle, bool dark,
+        Func<IntPtr, int, int, int> setAttribute = null)
+    {
+        int Set(int attribute)
+        {
+            int value = dark ? 1 : 0;
+            return setAttribute != null ? setAttribute(handle, attribute, value) :
+                DwmSetWindowAttribute(handle, attribute, ref value, sizeof(int));
+        }
+        // Windows 10 1809 through 1909 used 19 for DWMWA_USE_IMMERSIVE_DARK_MODE.
+        if (Set(20) != 0) { Set(19); }
     }
 
     [DllImport("dwmapi.dll")]
@@ -4981,7 +5001,7 @@ sealed class HotspotController
             return null;
         }
         if (band == "TwoPointFourGigahertz" &&
-            (!ap.Bands.Contains(band) || ap.Security != null &&
+            (ap.Bands?.Contains(band) != true || ap.Security != null &&
                 ap.Securities.Length > 0 && !ap.Securities.Contains(ap.Security)))
         {
             return "This adapter can't use 2.4 GHz with the current security settings.";
@@ -5728,7 +5748,7 @@ static class Diagnostics
     };
 
     internal static string BandName(string band) =>
-        BandNames.TryGetValue(band, out var name) ? name : band;
+        band != null && BandNames.TryGetValue(band, out var name) ? name : band;
 
     internal static string SecurityName(string security) =>
         security == "Wpa3TransitionMode" ? "WPA3/WPA2" : security.ToUpperInvariant();
@@ -6217,11 +6237,18 @@ static class Diagnostics
     static void Band(Check c, AccessPoint ap, IReadOnlyList<SourceInfo> sources,
         HotspotController hotspot, TetherState state)
     {
+        if (string.IsNullOrEmpty(ap.Band))
+        {
+            c.Verdict = Verdict.CantCheck;
+            c.Text = "Windows didn't report the hotspot's Wi-Fi band.";
+            return;
+        }
+        var bands = ap.Bands ?? Array.Empty<string>();
         // Don't undo a working 2.4 GHz setting because the upstream band
         // differs or is unavailable. Startup has already succeeded when On.
         var wifi = sources.FirstOrDefault(s => s.IanaType == 71 && s.Hardware);
         string band = BandName(ap.Band);
-        if (ap.Bands.Length > 0 && !ap.Bands.Contains(ap.Band))
+        if (bands.Length > 0 && !bands.Contains(ap.Band))
         {
             c.Verdict = Verdict.Fail;
             c.Text = "The hotspot is set to " + band + ", which this Wi-Fi adapter can't use.";
@@ -6237,7 +6264,7 @@ static class Diagnostics
         else if (state != TetherState.On && wifi != null &&
             wifi.WifiFrequencyKhz >= 5250000 && wifi.WifiFrequencyKhz <= 5730000 &&
             (ap.Band == "FiveGigahertz" || ap.Band == "Auto" && hotspot.StartFailed) &&
-            ap.Bands.Contains("TwoPointFourGigahertz"))
+            bands.Contains("TwoPointFourGigahertz"))
         {
             c.Verdict = Verdict.Warn;
             c.Text = "This PC's Wi-Fi network is on a 5 GHz channel shared with radar " +
@@ -6266,7 +6293,7 @@ static class Diagnostics
         else
         {
             c.Text = "The hotspot is set to " + band + ".";
-            if (ap.Band == "TwoPointFourGigahertz" || !ap.Bands.Contains("TwoPointFourGigahertz"))
+            if (ap.Band == "TwoPointFourGigahertz" || !bands.Contains("TwoPointFourGigahertz"))
             {
                 return;
             }
@@ -6700,7 +6727,7 @@ enum AccessPointRead { Settings, Diagnosis, Credentials }
 
 sealed class AccessPoint
 {
-    public string Ssid = "", Passphrase = "", Band = "Auto", Security;
+    public string Ssid = "", Passphrase = "", Band, Security;
     public string[] Bands = new string[0], Securities = new string[0];
 }
 
@@ -7356,19 +7383,33 @@ sealed class WindowsPlatform : IWindows
         bool diagnosis = read == AccessPointRead.Diagnosis;
         if (ApiInformation.IsPropertyPresent(ApConfig, "Band"))
         {
-            var current = config.Band;
-            ap.Band = current.ToString();
-            var bands = (TetheringWiFiBand[])Enum.GetValues(typeof(TetheringWiFiBand));
-            bool Supported(TetheringWiFiBand band) => BandSupported(config, band);
-            ap.Bands = diagnosis
-                ? DiagnosticBands(bands, current, TetheringWiFiBand.TwoPointFourGigahertz, Supported)
-                : bands.Where(Supported).Select(band => band.ToString()).ToArray();
+            ReadBand(config, ap, diagnosis);
         }
         if (ApiInformation.IsPropertyPresent(ApConfig, "AuthenticationKind"))
         {
             ReadSecurity(config, ap, diagnosis);
         }
         return ap;
+    }
+
+    // Keep the newer WinRT enum out of methods JIT-compiled on older Windows builds.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void ReadBand(NetworkOperatorTetheringAccessPointConfiguration config,
+        AccessPoint ap, bool diagnosis)
+    {
+        var current = config.Band;
+        ap.Band = current.ToString();
+        var bands = (TetheringWiFiBand[])Enum.GetValues(typeof(TetheringWiFiBand));
+        bool Supported(TetheringWiFiBand band) => BandSupported(config, band);
+        ap.Bands = diagnosis
+            ? DiagnosticBands(bands, current, TetheringWiFiBand.TwoPointFourGigahertz, Supported)
+            : bands.Where(Supported).Select(band => band.ToString()).ToArray();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void WriteBand(NetworkOperatorTetheringAccessPointConfiguration config, string band)
+    {
+        config.Band = (TetheringWiFiBand)Enum.Parse(typeof(TetheringWiFiBand), band);
     }
 
     // The band check needs current support, the 2.4 GHz fallback and the
@@ -7425,9 +7466,9 @@ sealed class WindowsPlatform : IWindows
         var config = manager.GetCurrentAccessPointConfiguration();
         config.Ssid = ap.Ssid;
         config.Passphrase = ap.Passphrase;
-        if (ApiInformation.IsPropertyPresent(ApConfig, "Band"))
+        if (ap.Band != null && ApiInformation.IsPropertyPresent(ApConfig, "Band"))
         {
-            config.Band = (TetheringWiFiBand)Enum.Parse(typeof(TetheringWiFiBand), ap.Band);
+            WriteBand(config, ap.Band);
         }
         if (ap.Security != null && ApiInformation.IsPropertyPresent(ApConfig, "AuthenticationKind"))
         {
@@ -7593,7 +7634,7 @@ sealed class WindowsPlatform : IWindows
         }
         try
         {
-            return NetworkOperatorTetheringManager.IsNoConnectionsTimeoutEnabled();
+            return ReadNoConnectionsTimeout();
         }
         catch (Exception)
         {
@@ -7601,11 +7642,25 @@ sealed class WindowsPlatform : IWindows
         }
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static bool ReadNoConnectionsTimeout() =>
+        NetworkOperatorTetheringManager.IsNoConnectionsTimeoutEnabled();
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static Windows.Foundation.IAsyncAction StartNoConnectionsTimeoutChange(bool enabled) =>
+        enabled ? NetworkOperatorTetheringManager.EnableNoConnectionsTimeoutAsync() :
+            NetworkOperatorTetheringManager.DisableNoConnectionsTimeoutAsync();
+
     public Task SetPowerSaving(bool enabled)
     {
-        var operation = enabled ?
-            NetworkOperatorTetheringManager.EnableNoConnectionsTimeoutAsync() :
-            NetworkOperatorTetheringManager.DisableNoConnectionsTimeoutAsync();
+        if (!ApiInformation.IsMethodPresent(
+            "Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager",
+            enabled ? "EnableNoConnectionsTimeoutAsync" : "DisableNoConnectionsTimeoutAsync"))
+        {
+            return Task.FromException(new NotSupportedException(
+                "Windows 10 2004 or newer is required for idle power saving."));
+        }
+        var operation = StartNoConnectionsTimeoutChange(enabled);
         return Wait.Within(token => operation.AsTask(token), 15000, "Changing power saving");
     }
 
