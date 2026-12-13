@@ -104,18 +104,19 @@ public class NativeCoreTests
         try
         {
             File.WriteAllBytes(path, new byte[] { 1, 2, 3 });
+            using var wrote = new ManualResetEventSlim();
             using var watcher = new FileSystemWatcher(folder, "*.tmp");
-            var wrote = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            watcher.Created += (_, e) => wrote.TrySetResult(true);
+            watcher.Created += (_, e) => wrote.Set();
             watcher.EnableRaisingEvents = true;
-            Task<long> Repair() => Task.Run(() =>
-                NativeCore.WithVerifiedCore(folder, "x64", hash, size, file => file.Length));
+            Task<long> Repair() => Task.Factory.StartNew(
+                () => NativeCore.WithVerifiedCore(folder, "x64", hash, size, file => file.Length),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             Task<long>[] repairs;
             using (var held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 repairs = new[] { Repair(), Repair() };
-                Assert.Same(wrote.Task, await Task.WhenAny(wrote.Task, Task.Delay(5000)));
-                await Task.Delay(45);
+                Assert.True(wrote.Wait(5000));
+                Thread.Sleep(45);
             }
             var completed = Task.WhenAll(repairs);
             Assert.Same(completed, await Task.WhenAny(completed, Task.Delay(5000)));
