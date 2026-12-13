@@ -12,7 +12,7 @@ run PowerShell on your PC. The repository link is included.
 
 ```text
 Install One Click Hotspot for my Windows account from
-https://github.com/MSTFD/OneClickHotspot
+https://github.com/slowcooker648/OneClickHotspot
 
 1. Check for .NET Framework 4.8 or newer. If the app is already running,
    ask me to exit it from the tray before updating.
@@ -28,9 +28,9 @@ https://github.com/MSTFD/OneClickHotspot
 The EXE is **unsigned**. Browser downloads may show a downloaded-app warning, and
 Windows Smart App Control evaluates unsigned binaries regardless. The checksums
 confirm the files match the release; if you have the GitHub CLI (`gh`), you can also
-verify build provenance with `gh attestation verify OneClickHotspot.exe --repo MSTFD/OneClickHotspot --signer-workflow MSTFD/OneClickHotspot/.github/workflows/release.yml`.
+verify build provenance with `gh attestation verify OneClickHotspot.exe --repo slowcooker648/OneClickHotspot --signer-workflow slowcooker648/OneClickHotspot/.github/workflows/release.yml`.
 If your assistant can only chat, use the commands below or
-[download the portable EXE](https://github.com/MSTFD/OneClickHotspot/releases/latest).
+[download the portable EXE](https://github.com/slowcooker648/OneClickHotspot/releases/latest).
 
 <details>
 <summary>PowerShell instructions for the assistant or manual setup</summary>
@@ -64,7 +64,7 @@ to a temporary folder and checks all four files before installing them.
             throw 'Choose Exit from the One Click Hotspot tray menu, then run this block again.'
         }
 
-        $repo = 'MSTFD/OneClickHotspot'
+        $repo = 'slowcooker648/OneClickHotspot'
         try {
             $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -UseBasicParsing
         } catch {
@@ -340,8 +340,8 @@ must preserve the `x64`, `x86` and `arm64` directories.
 
 - Only release EXEs built by this repository's GitHub Actions workflow from its own
   source are signed. Each signing request is approved manually.
-- Committers and reviewers: [MSTFD](https://github.com/MSTFD).
-  Approvers: [MSTFD](https://github.com/MSTFD).
+- Committers and reviewers: [slowcooker648](https://github.com/slowcooker648).
+  Approvers: [slowcooker648](https://github.com/slowcooker648).
 - Privacy: this program will not transfer any information to other networked systems
   unless specifically requested by the user or the person installing or operating it.
   Its only network request is the DNS health check sent to the hotspot's own gateway;

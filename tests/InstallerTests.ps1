@@ -125,13 +125,13 @@ function New-ReleaseFixture {
         if ($MissingDigestArtifact -eq $name) {
             $assets += [PSCustomObject]@{
                 name                 = $name
-                browser_download_url = "https://github.com/MSTFD/OneClickHotspot/releases/download/$Tag/$name"
+                browser_download_url = "https://github.com/slowcooker648/OneClickHotspot/releases/download/$Tag/$name"
             }
         } else {
             $assets += [PSCustomObject]@{
                 name                 = $name
                 digest               = "sha256:$digestHex"
-                browser_download_url = "https://github.com/MSTFD/OneClickHotspot/releases/download/$Tag/$name"
+                browser_download_url = "https://github.com/slowcooker648/OneClickHotspot/releases/download/$Tag/$name"
             }
         }
     }
@@ -248,7 +248,7 @@ function Invoke-SandboxedInstaller {
             )
             $restCalls.Add($Uri) | Out-Null
             $tls.During = [Net.ServicePointManager]::SecurityProtocol
-            if ($Uri -ne 'https://api.github.com/repos/MSTFD/OneClickHotspot/releases/latest') {
+            if ($Uri -ne 'https://api.github.com/repos/slowcooker648/OneClickHotspot/releases/latest') {
                 throw "Unexpected Invoke-RestMethod URI: $Uri"
             }
             if ($RateLimitStatus -ne 0) {
@@ -270,7 +270,7 @@ function Invoke-SandboxedInstaller {
                 $Extra
             )
             $downloadCalls.Add($Uri) | Out-Null
-            $prefix = "https://github.com/MSTFD/OneClickHotspot/releases/download/$($Fixture.Tag)/"
+            $prefix = "https://github.com/slowcooker648/OneClickHotspot/releases/download/$($Fixture.Tag)/"
             if (-not $Uri.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
                 throw "Unexpected Invoke-WebRequest URI: $Uri"
             }

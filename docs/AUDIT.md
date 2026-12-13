@@ -27,6 +27,9 @@
 - **Native cache repair hardening (`NativeCore.ExtractCore`):** guards `.tmp` cleanup in `finally`
   against transient scanner locks and retries via `FileNotFoundException` if a damaged
   `hotspot_core.dll` vanishes mid-repair, while still failing fast on reparse points.
+- **Repository reroute (`README.md`, `tests/InstallerTests.ps1`):** updates repository, release,
+  installer, and provenance attestation links to `slowcooker648/OneClickHotspot` after the
+  GitHub account rename.
 
 ## Version 1.3.7 review
 
