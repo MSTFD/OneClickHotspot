@@ -272,12 +272,19 @@ administrator prompt. Diagnose checks again and shows each result. If the intern
 sharing driver stays stuck, you can choose to restart the PC. See
 [Troubleshooting](docs/TROUBLESHOOTING.md) for the checks and manual steps.
 
-Requires Windows 10/11 with .NET Framework 4.8 and a compatible Wi-Fi adapter. The
+Requires Windows 10 (version 1607+; best on 1903+ and 2004–22H2 / LTSC) or Windows 11 with .NET Framework 4.8 and a compatible Wi-Fi adapter. Pre-1903/pre-2004 Windows 10 builds isolate unsupported band and power-saving WinRT types out of line so settings editing still runs, and dark title bars fall back to attribute `19` on Windows 10 1809–1909. The
 EXE carries x86, x64 and ARM64 builds of its native core; the ARM64 build is compiled
 but untested on real ARM64 hardware. Each release includes the unsigned EXE,
 `LICENSE`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS.txt`. Windows may display
 its usual downloaded-app warning.
 Updates are manual: exit the app and replace the EXE at the same path.
+
+## Native Linux and macOS ports
+
+One Click Hotspot v1.3.8 also includes native ports built on the same shared Rust `hotspot-core` crate (`native/`):
+
+- **Linux (`linux/`):** Native Rust CLI/daemon (`oneclick-hotspot`) integrated with NetworkManager (`nmcli`), sysfs `rfkill`, `iw`, `ip`, `dnsmasq`, firewall rules, and Polkit (`pkexec`), paired with a native C11 **GTK4 + libadwaita** GUI (`oneclick-hotspot-gui`). Zero third-party Rust crates beyond `hotspot-core` + `std`. See [linux/README.md](linux/README.md).
+- **macOS (`macos/`):** Native macOS 13+ Swift 5.9+ **AppKit** menu-bar app (`OneClickHotspotApp`), `SharingConfiguration`, and a narrow stdin-only privileged helper (`oneclick-hotspot-helper`) built against `libhotspot_core.a` with zero external Swift dependencies. Sharing requires a non-Wi-Fi uplink (Ethernet, USB/Thunderbolt NIC, or iPhone USB tether) because macOS's built-in Wi-Fi radio cannot act as client and access point simultaneously; on macOS 14+, reading the current SSID requires Location Services. See [macos/README.md](macos/README.md).
 
 ## Local data and removal
 

@@ -1,0 +1,128 @@
+# Cross-platform build and test workflow for native Linux and macOS ports.
+# Windows release packaging and SignPath/provenance attestation remain in release.yml.
+name: platforms
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install GTK4 and libadwaita build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev pkg-config
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt clippy
+
+      - name: Test shared Rust core
+        run: |
+          cargo +1.100.1 fmt --manifest-path native/Cargo.toml --check
+          cargo +1.100.1 clippy --manifest-path native/Cargo.toml --locked --all-targets -- -D warnings
+          cargo +1.100.1 test --manifest-path native/Cargo.toml --locked
+
+      - name: Test and build Linux CLI & daemon
+        run: |
+          cargo +1.100.1 fmt --manifest-path linux/Cargo.toml --check
+          cargo +1.100.1 clippy --manifest-path linux/Cargo.toml --locked --all-targets -- -D warnings
+          cargo +1.100.1 test --manifest-path linux/Cargo.toml --locked
+          cargo +1.100.1 build --manifest-path linux/Cargo.toml --locked --release
+
+      - name: Build native GTK4 + libadwaita GUI
+        run: make -C linux/gui CARGO="cargo +1.100.1"
+
+      - name: Smoke test Linux CLI
+        run: |
+          ./linux/target/release/oneclick-hotspot --version
+          set +e
+          ./linux/target/release/oneclick-hotspot --bogus
+          status=$?
+          set -e
+          test "$status" -eq 2
+
+      - name: Package and verify Linux release archive
+        run: |
+          rm -rf linux-dist
+          mkdir -p linux-dist
+          cp linux/target/release/oneclick-hotspot linux-dist/
+          cp linux/gui/oneclick-hotspot-gui linux-dist/
+          cp linux/install.sh linux-dist/
+          cp -r linux/packaging linux-dist/
+          cp LICENSE docs/THIRD-PARTY-NOTICES.txt linux-dist/
+          (
+            cd linux-dist
+            sha256sum oneclick-hotspot oneclick-hotspot-gui LICENSE THIRD-PARTY-NOTICES.txt > SHA256SUMS-linux.txt
+          )
+          tmp_home=$(mktemp -d)
+          HOME="$tmp_home" sh linux-dist/install.sh linux-dist
+          test -x "$tmp_home/.local/bin/oneclick-hotspot"
+          test -x "$tmp_home/.local/bin/oneclick-hotspot-gui"
+          test -f "$tmp_home/.local/share/applications/oneclick-hotspot.desktop"
+          tar -C linux-dist -czf OneClickHotspot-linux-x64.tar.gz .
+          cp linux-dist/SHA256SUMS-linux.txt SHA256SUMS-linux.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: OneClickHotspot-linux
+          path: |
+            OneClickHotspot-linux-x64.tar.gz
+            SHA256SUMS-linux.txt
+
+  macos:
+    runs-on: macos-latest
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt clippy
+
+      - name: Test and build shared Rust core staticlib
+        run: |
+          cargo +1.100.1 fmt --manifest-path native/Cargo.toml --check
+          cargo +1.100.1 clippy --manifest-path native/Cargo.toml --locked --all-targets -- -D warnings
+          cargo +1.100.1 test --manifest-path native/Cargo.toml --locked
+          cargo +1.100.1 rustc --manifest-path native/Cargo.toml --locked --release --lib --crate-type staticlib
+
+      - name: Run macOS Swift package tests
+        env:
+          HOTSPOT_CORE_LIB_DIR: ${{ github.workspace }}/native/target/release
+        run: swift test --package-path macos
+
+      - name: Build macOS app bundle and ZIP
+        run: |
+          CARGO_BIN_DIR="$(dirname "$(rustup which --toolchain 1.100.1 cargo)")"
+          PATH="${CARGO_BIN_DIR}:$PATH" bash macos/scripts/build-app.sh
+
+      - name: Smoke test macOS CLI
+        run: |
+          "macos/dist/One Click Hotspot.app/Contents/MacOS/OneClickHotspotApp" --version
+          set +e
+          "macos/dist/One Click Hotspot.app/Contents/MacOS/OneClickHotspotApp" --bogus
+          status=$?
+          set -e
+          test "$status" -eq 2
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: OneClickHotspot-macos
+          path: |
+            macos/dist/OneClickHotspot-macos.zip
+            macos/dist/SHA256SUMS-macos.txt

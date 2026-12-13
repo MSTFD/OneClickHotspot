@@ -224,7 +224,7 @@ pass, fail or not run, with the build number.
 
 | Axis | Values |
 |------|--------|
-| OS | Windows 10 22H2 x64; Windows 11 23H2 x64; Windows 11 24H2+ x64; Windows 11 ARM64 |
+| OS | Windows 10 1607–1809 / LTSC 2019 (x64); Windows 10 22H2 x64; Windows 11 23H2 x64; Windows 11 24H2+ x64; Windows 11 ARM64; Linux (NetworkManager + GTK4/libadwaita); macOS 13–15 |
 | Wi-Fi chipset | Realtek; Intel; MediaTek; Qualcomm |
 | Source | Ethernet; Wi-Fi 2.4 GHz; Wi-Fi 5 GHz; VPN (WireGuard, Surfshark, Tailscale); cellular/metered |
 | Account | Administrator (UAC); standard user (over-the-shoulder UAC) |
@@ -283,4 +283,7 @@ to an empty directory and run it, then:
 This PC covers Windows 11 x64, Realtek and Ethernet. Its displays run at 100%.
 Automated layout checks simulate larger fonts and scaled controls; changing Windows'
 actual display scaling and moving between monitors still need manual checks.
-Other hardware and account combinations remain untested.
+Automated CI covers Windows (`windows-2025` in `.github/workflows/release.yml`),
+Linux (`ubuntu-latest` Rust unit tests + C11 GTK4/libadwaita build + CLI/installer smoke checks), and
+macOS (`macos-latest` Swift `XCTest` + AppKit app/helper build + CLI smoke checks in `.github/workflows/platforms.yml`).
+Other hardware, older Windows 10 builds (1607–22H2), and live Linux/macOS Wi-Fi chipset combinations remain untested on physical hardware here.

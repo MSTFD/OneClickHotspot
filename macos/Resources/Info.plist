@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>One Click Hotspot</string>
+    <key>CFBundleExecutable</key>
+    <string>OneClickHotspotApp</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.slowcooker648.OneClickHotspot</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>One Click Hotspot</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.3.8</string>
+    <key>CFBundleVersion</key>
+    <string>1.3.8</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSLocationUsageDescription</key>
+    <string>One Click Hotspot optionally uses Location Services on macOS 14 and later solely to inspect local Wi-Fi radio diagnostics (current SSID/BSSID). Location data is never stored, logged, or transmitted.</string>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+</dict>
+</plist>

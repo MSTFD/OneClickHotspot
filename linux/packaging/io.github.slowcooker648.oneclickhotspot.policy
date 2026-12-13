@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>One Click Hotspot</vendor>
+  <vendor_url>https://github.com/slowcooker648/One-Click-Hotspot</vendor_url>
+
+  <action id="io.github.slowcooker648.oneclickhotspot.admin">
+    <description>Apply One Click Hotspot network repairs</description>
+    <message>Authentication is required to repair NetworkManager, Wi-Fi radio, power saving, or firewall hotspot rules.</message>
+    <icon_name>network-wireless-hotspot</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/oneclick-hotspot</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">false</annotate>
+  </action>
+</policyconfig>

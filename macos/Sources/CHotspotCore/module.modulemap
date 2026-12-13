@@ -1,0 +1,4 @@
+module CHotspotCore [system] {
+    header "include/chotspot_core.h"
+    export *
+}
