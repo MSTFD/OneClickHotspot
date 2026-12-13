@@ -6756,23 +6756,33 @@ sealed class WindowsPlatform : IWindows
         return descriptions;
     }
 
+    // NetworkAdapter is a WinRT call. Hold its result only for this enumeration.
+    internal static IEnumerable<(T Profile, A Adapter)> WithAdapters<T, A>(
+        IEnumerable<T> profiles, Func<T, A> getAdapter) where A : class
+    {
+        foreach (var profile in profiles)
+        {
+            var adapter = getAdapter(profile);
+            if (adapter != null) { yield return (profile, adapter); }
+        }
+    }
+
     // A diagnosis reads the adapters again.
     public IReadOnlyList<SourceInfo> Sources(bool diagnostic = false)
     {
         var (kinds, descriptions) = adapterCache.Get(CurrentEpoch(), Epoch, diagnostic,
             NativeCore.AdapterKinds, Descriptions);
         var sources = new List<SourceInfo>();
-        var profiles = NetworkInformation.GetConnectionProfiles()
-            .Where(p => p.NetworkAdapter != null)
-            .Select(p => (Profile: p, Level: p.GetNetworkConnectivityLevel()));
-        foreach (var (profile, level) in BestPerAdapter(profiles,
-            p => p.Profile.NetworkAdapter.NetworkAdapterId, p => (int)p.Level))
+        var profiles = WithAdapters(NetworkInformation.GetConnectionProfiles(), p => p.NetworkAdapter)
+            .Select(p => (p.Profile, p.Adapter, Id: p.Adapter.NetworkAdapterId,
+                Level: p.Profile.GetNetworkConnectivityLevel()));
+        foreach (var (profile, adapter, id, level) in BestPerAdapter(profiles, p => p.Id, p => (int)p.Level))
         {
             if (level == NetworkConnectivityLevel.None)
             {
                 continue;
             }
-            var source = Describe(profile, level, diagnostic);
+            var source = Describe(profile, adapter, id, level, diagnostic);
             source.Description = descriptions.TryGetValue(source.Id, out var description) ?
                 description : "";
             Classify(source, kinds);
@@ -6804,11 +6814,12 @@ sealed class WindowsPlatform : IWindows
     public SourceInfo InternetSource()
     {
         var profile = NetworkInformation.GetInternetConnectionProfile();
-        if (profile?.NetworkAdapter == null)
+        var adapter = profile?.NetworkAdapter;
+        if (adapter == null)
         {
             return null;
         }
-        var source = Describe(profile, profile.GetNetworkConnectivityLevel(), false);
+        var source = Describe(profile, adapter, adapter.NetworkAdapterId, profile.GetNetworkConnectivityLevel(), false);
         try
         {
             Classify(source, adapterCache.Get(CurrentEpoch(), Epoch, false,
@@ -6821,14 +6832,13 @@ sealed class WindowsPlatform : IWindows
         return source;
     }
 
-    static SourceInfo Describe(ConnectionProfile profile, NetworkConnectivityLevel level,
-        bool diagnostic)
+    static SourceInfo Describe(ConnectionProfile profile, NetworkAdapter adapter, Guid id,
+        NetworkConnectivityLevel level, bool diagnostic)
     {
-        var adapter = profile.NetworkAdapter;
         var cost = profile.GetConnectionCost();
         var source = new SourceInfo
         {
-            Id = adapter.NetworkAdapterId.ToString("B"),
+            Id = id.ToString("B"),
             Name = profile.ProfileName ?? "",
             NetworkId = NetworkId(adapter),
             IanaType = (int)adapter.IanaInterfaceType,
@@ -6843,7 +6853,7 @@ sealed class WindowsPlatform : IWindows
             source.Capability = Capability(profile);
             if (profile.IsWlanConnectionProfile)
             {
-                var (khz, denied) = Wlan.Frequency(adapter.NetworkAdapterId);
+                var (khz, denied) = Wlan.Frequency(id);
                 source.WifiFrequencyKhz = khz;
                 source.WifiLocationDenied = denied;
                 source.WifiBand = NativeCore.BandOf(khz);
@@ -6886,12 +6896,8 @@ sealed class WindowsPlatform : IWindows
             .ToArray();
     }
 
-    public string InternetSourceId()
-    {
-        var profile = NetworkInformation.GetInternetConnectionProfile();
-        return profile == null || profile.NetworkAdapter == null ? null :
-            profile.NetworkAdapter.NetworkAdapterId.ToString("B");
-    }
+    public string InternetSourceId() =>
+        NetworkInformation.GetInternetConnectionProfile()?.NetworkAdapter?.NetworkAdapterId.ToString("B");
 
     // The manager for a connection's profile: the profile connected now, as a Wi-Fi
     // adapter keeps one for each network it joined before. Without a connection, the one
@@ -6916,10 +6922,9 @@ sealed class WindowsPlatform : IWindows
         {
             // The best connected profile, so a stale local-only one never hides an online
             // one; else any.
-            profile = NetworkInformation.GetConnectionProfiles()
-                .Where(p => p.NetworkAdapter != null && (sourceId == null ||
-                    p.NetworkAdapter.NetworkAdapterId.ToString("B") == sourceId))
-                .Select(p => (Profile: p, Level: (int)p.GetNetworkConnectivityLevel()))
+            profile = WithAdapters(NetworkInformation.GetConnectionProfiles(), p => p.NetworkAdapter)
+                .Where(p => sourceId == null || p.Adapter.NetworkAdapterId.ToString("B") == sourceId)
+                .Select(p => (p.Profile, Level: (int)p.Profile.GetNetworkConnectivityLevel()))
                 .Aggregate(((ConnectionProfile)null, -1), (best, p) =>
                     p.Level > best.Item2 ? (p.Profile, p.Level) : best).Item1;
         }

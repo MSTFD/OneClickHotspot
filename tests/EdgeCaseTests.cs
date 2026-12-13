@@ -1511,6 +1511,21 @@ public class BackendTests
         Assert.Equal(new[] { "Home", "Office" }, best.Select(p => p.Name));
     }
 
+    [Fact]
+    public void ProfileScanReadsEachAdapterOnceAndKeepsTheFirstTiedProfile()
+    {
+        var id = Guid.NewGuid();
+        int reads = 0;
+        var pairs = WindowsPlatform.WithAdapters(new[] { "missing", "first", "second" },
+            name => { reads++; return name == "missing" ? null : new { Id = id }; });
+        var winner = Assert.Single(WindowsPlatform.BestPerAdapter(pairs, p => p.Adapter.Id, p => 3));
+        Assert.Equal("first", winner.Profile);
+        Assert.Equal(id, winner.Adapter.Id);
+        Assert.Equal(3, reads);
+        Assert.Throws<InvalidOperationException>(() => WindowsPlatform.WithAdapters<string, object>(
+            new[] { "gone" }, p => throw new InvalidOperationException()).ToList());
+    }
+
     [Theory]
     [InlineData(null, "unknown")]
     [InlineData(0, "allowed")]
