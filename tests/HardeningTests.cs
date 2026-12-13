@@ -224,6 +224,30 @@ public class HardeningTests
     }
 
     [Theory]
+    [InlineData("aa-bB:cc-DD:eE-FF", "[MAC address]")]
+    [InlineData("aabbccddeeff", "[MAC address]")]
+    [InlineData("abcd.abcd.abcd", "[MAC address]")]
+    [InlineData("1.1.1.1", "[IPv4 address]")]
+    [InlineData("\u0661.\u0662.\u0663.\u0664", "[IPv4 address]")]
+    [InlineData("::", "[IPv6 address]")]
+    [InlineData("a::b%scope", "[IPv6 address]")]
+    [InlineData("a:b:c:d", "[IPv6 address]")]
+    public void OneAddressAtTheEndOfAnOtherwiseOrdinaryLogIsMasked(string value, string replacement)
+    {
+        string events = string.Concat(Enumerable.Repeat("2026-12-01 19:08:00  Status: On\r\n", 2048));
+        Assert.Equal(events + replacement, Support.Redact(events + value, Array.Empty<string>(), null));
+    }
+
+    [Fact]
+    public void CredentialMaskingStillAppliesToAddressFreeEvents()
+    {
+        string text = "2026-01-01 09:00:00  Status: Starting\r\nStatus: On\r\n(Caf\u00e9)+ (Cafe) Testing";
+        string[] names = { "Test", "Status", "Status: On", "(Caf\u00e9)+", null, "" };
+        Assert.Equal("2026-01-01 [password]  [network name]: Starting\r\n[network name]\r\n" +
+            "[network name] (Cafe) Testing", Support.Redact(text, names, "09:00:00"));
+    }
+
+    [Theory]
     [InlineData("aaBB.ccDD.eeFF")]
     [InlineData("aa:bb:cc:dd:ee:ff")]
     [InlineData("192.168.137.12")]

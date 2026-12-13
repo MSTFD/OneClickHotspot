@@ -3468,6 +3468,7 @@ static class Support
                 name[name.Length - 1] == '_' ? @"(?!\w)" : "";
             text = Regex.Replace(text, start + Regex.Escape(name) + end, "[network name]");
         }
+        if (!MayContainAddress(text)) { return text; }
         text = Regex.Replace(text, @"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b|" +
             @"\b(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}\b|" +
             @"(?<!-)\b[0-9A-Fa-f]{12}\b", "[MAC address]");
@@ -3478,6 +3479,32 @@ static class Support
         return Regex.Replace(text, @"(?<![\w:])(?=[0-9A-Fa-f:]*(?:::|:[0-9A-Fa-f]*:" +
             @"[0-9A-Fa-f]*:))[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%\w+)?(?![\w:])",
             "[IPv6 address]");
+    }
+
+    // Reject only runs that cannot match any of the patterns above. A MAC
+    // needs twelve hex digits, IPv4 three dots and IPv6 three colons or "::".
+    // Include Unicode digits for \d. Ordinary timestamps satisfy none of these.
+    static bool MayContainAddress(string text)
+    {
+        int digits = 0, dots = 0, colons = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsDigit(c) || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f')
+            {
+                if (++digits == 12) { return true; }
+            }
+            else if (c == ':')
+            {
+                if (++colons == 3 || i > 0 && text[i - 1] == ':') { return true; }
+            }
+            else if (c == '.')
+            {
+                if (++dots == 3) { return true; }
+            }
+            else if (c != '-') { digits = dots = colons = 0; }
+        }
+        return false;
     }
 
     // Windows names Wi-Fi and cellular connections after their networks.
