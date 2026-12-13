@@ -2007,6 +2007,41 @@ public class ControllerTests
         Assert.False(hotspot.Steady);
     }
 
+    [Fact]
+    public async Task OnlyAnIdleUnknownStateCanSettleIntoSlowPolling()
+    {
+        os.TetherNow.State = TetherState.Unknown;
+        hotspot.ShowsClients = false;
+        await Run(48);
+        Assert.False(hotspot.Steady);
+        await Run(3);
+        Assert.True(hotspot.Steady);
+        hotspot.WatchClients = true;
+        Assert.False(hotspot.Steady);
+        hotspot.WatchClients = false;
+        hotspot.SetAutoOffMinutes(30);
+        Assert.False(hotspot.Steady);
+        hotspot.SetAutoOffMinutes(0);
+        Assert.True(hotspot.Steady);
+        os.ChangeNetwork();
+        Assert.False(hotspot.Steady);
+        await hotspot.Poll();
+        Assert.True(hotspot.Steady);
+        hotspot.Resumed();
+        Assert.False(hotspot.Steady);
+    }
+
+    [Fact]
+    public async Task UnknownFollowingExternalSharingStillNeedsFastPolls()
+    {
+        os.TetherNow.State = TetherState.On;
+        await hotspot.Poll();
+        os.TetherNow.State = TetherState.Unknown;
+        await Run(90);
+        Assert.False(hotspot.Steady);
+        Assert.Equal(HotspotStatus.Checking, hotspot.Status);
+    }
+
     // Out of sight, the devices aren't listed; Windows' count still shows in the tray.
     [Fact]
     public async Task UnlistedDevicesAreStillCounted()
