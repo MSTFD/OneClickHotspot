@@ -2190,7 +2190,7 @@ public class QrTests
     [Fact]
     public void JoinPayloadEscapesSpecialCharacters()
     {
-        Assert.Equal(@"WIFI:T:WPA;S:a\;b;P:p\:w\\;;", WifiQr.Payload("a;b", @"p:w\", "Wpa2"));
+        Assert.Equal(@"WIFI:T:WPA;S:a\;b;P:p\:w\\;;", LegacyWifiQr.Payload("a;b", @"p:w\", "Wpa2"));
     }
 
     // A WPA3-only network is SAE, which a phone can't join as WPA.
@@ -2201,7 +2201,7 @@ public class QrTests
     [InlineData("Wpa3", "SAE")]
     public void TheJoinCodeNamesWpa3OnlyAsSae(string security, string type)
     {
-        Assert.StartsWith("WIFI:T:" + type + ";S:Home;", WifiQr.Payload("Home", "password123",
+        Assert.StartsWith("WIFI:T:" + type + ";S:Home;", LegacyWifiQr.Payload("Home", "password123",
             security));
     }
 }

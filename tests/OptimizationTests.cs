@@ -990,8 +990,8 @@ public class OptimizationTests
     public void DirectWifiQrRenderMatchesTwoStepRenderPixelForPixel(string ssid, string pass,
         string security)
     {
-        string payload = WifiQr.Payload(ssid, pass, security);
-        using (var expected = WifiQr.Render(payload, 200))
+        string payload = LegacyWifiQr.Payload(ssid, pass, security);
+        using (var expected = LegacyWifiQr.Render(payload, 200))
         using (var actual = WifiQr.Render(ssid, pass, security, 200))
         {
             Assert.Equal(expected.Width, actual.Width);

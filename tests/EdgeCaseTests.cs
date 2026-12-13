@@ -276,17 +276,17 @@ public class EdgeCaseTests : IDisposable
         string pass = "pass" + (char)0xDC00 + "word123";
         foreach (var call in new Action[]
         {
-            () => WifiQr.Payload(ssid, "password123", "Wpa2"),
-            () => WifiQr.Payload("Home", pass, "Wpa3"),
+            () => LegacyWifiQr.Payload(ssid, "password123", "Wpa2"),
+            () => LegacyWifiQr.Payload("Home", pass, "Wpa3"),
             () => WifiQr.Render(ssid, "password123", "Wpa2", 200).Dispose(),
             () => WifiQr.Render("Home", pass, "Wpa2", 200).Dispose(),
-            () => WifiQr.Render("Home" + (char)0xDBFF, 200).Dispose()
+            () => LegacyWifiQr.Render("Home" + (char)0xDBFF, 200).Dispose()
         })
         {
             Assert.Equal(87, Assert.Throws<Win32Exception>(call).NativeErrorCode);
         }
         string pair = "Wifi " + (char)0xD83D + (char)0xDCF6;
-        Assert.StartsWith("WIFI:T:WPA;S:" + pair + ";", WifiQr.Payload(pair, "password123",
+        Assert.StartsWith("WIFI:T:WPA;S:" + pair + ";", LegacyWifiQr.Payload(pair, "password123",
             "Wpa2"));
     }
 
