@@ -3516,17 +3516,20 @@ static class Support
 
     // Only read ordinary local log files. The app rotates at LogLimit plus
     // the final line. Keep an oversized, locked or redirected log out of a ZIP.
-    static string ReadLog(string folder, string name)
+    static byte[] ReadLog(string folder, string name)
     {
         if (string.IsNullOrEmpty(folder) || !LocalPath.IsLocalRoot(folder)) { return null; }
         try
         {
             string path = Path.Combine(folder, name);
             if (!File.Exists(path) || IsLink(folder) || IsLink(path)) { return null; }
-            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete))
             {
-                if (file.Length > LogLimit + 8192) { return null; }
-                using (var reader = new StreamReader(file)) { return reader.ReadToEnd(); }
+                // Allow rotation and appends without following a growing log.
+                long length = file.Length;
+                if (length > LogLimit + 8192) { return null; }
+                using (var reader = new BinaryReader(file)) { return reader.ReadBytes((int)length); }
             }
         }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
@@ -3537,7 +3540,7 @@ static class Support
 
     // Old logs may contain connection names and credentials that are no longer
     // available for redaction. Only export events with a known, fixed vocabulary.
-    static string ExportEvents(string log, IEnumerable<Check> checks)
+    internal static string ExportEvents(byte[] log, IEnumerable<Check> checks)
     {
         var events = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -3554,7 +3557,7 @@ static class Support
             results.Add("Warning: " + check.Name);
         }
         var clean = new StringBuilder();
-        using (var reader = new StringReader(log))
+        using (var reader = new StreamReader(new MemoryStream(log, false)))
         {
             string line;
             while ((line = reader.ReadLine()) != null)
@@ -3590,6 +3593,7 @@ static class Support
         IEnumerable<string> seen, Action<ZipArchive> beforeCommit,
         System.Threading.CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         string fullPath = Path.GetFullPath(path);
         string folder = Path.GetDirectoryName(fullPath);
         if (string.IsNullOrEmpty(folder)) { throw new IOException("Invalid destination path."); }
@@ -3610,6 +3614,7 @@ static class Support
             ap = null;
         }
         // The log and checks name the connection shared.
+        cancellation.ThrowIfCancellationRequested();
         bool complete = !string.IsNullOrEmpty(ap?.Ssid) && !string.IsNullOrEmpty(ap.Passphrase);
         var names = new List<string>(seen) { ap?.Ssid };
         try
@@ -3635,7 +3640,8 @@ static class Support
         };
         foreach (string name in new[] { OldLogName, LogName })
         {
-            string log = complete ? ReadLog(os.LogFolder(), name) : null;
+            cancellation.ThrowIfCancellationRequested();
+            byte[] log = complete ? ReadLog(os.LogFolder(), name) : null;
             if (log != null) { files[name] = ExportEvents(log, report); }
         }
         // Write to a sibling temporary file so a failure never leaves a partial ZIP

@@ -352,6 +352,49 @@ public class OptimizationTests
     // --- 2. Support.WriteBundle allowlisted log export ---
 
     [Fact]
+    public void ExportIncludesCompletedEventsWhileAnAppenderHoldsTheLog()
+    {
+        string dir = TempDir();
+        try
+        {
+            var os = SyntheticWindows(dir);
+            string bundle = Path.Combine(dir, "snapshot.zip");
+            Support.Append(dir, "Status: On");
+            Support.Append(dir, "raw secret from an older network");
+            using (new FileStream(Path.Combine(dir, Support.LogName), FileMode.Append,
+                FileAccess.Write, FileShare.Read))
+            {
+                Support.WriteBundle(bundle, os, Array.Empty<Check>(), Array.Empty<string>());
+            }
+            using var zip = new ZipArchive(File.OpenRead(bundle));
+            var entry = zip.GetEntry(Support.LogName);
+            Assert.NotNull(entry);
+            using var reader = new StreamReader(entry.Open());
+            var text = reader.ReadToEnd();
+            Assert.Contains("  Status: On", text);
+            Assert.DoesNotContain("secret", text);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void CanceledExportDoesNotStartAnotherWindowsRead()
+    {
+        string dir = TempDir();
+        try
+        {
+            var os = SyntheticWindows(dir);
+            int initial = os.SourcesReads;
+            Assert.Throws<OperationCanceledException>(() =>
+                Support.WriteBundle(Path.Combine(dir, "canceled.zip"), os, Array.Empty<Check>(),
+                    Array.Empty<string>(), null, new CancellationToken(true)));
+            Assert.Equal(initial, os.SourcesReads);
+            Assert.Empty(Directory.GetFiles(dir));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void WriteBundleKeepsRecognizedLogLinesAndDropsArbitraryAndPriorNetworkText()
     {
         string dir = TempDir();
