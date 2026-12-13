@@ -842,6 +842,63 @@ public class LayoutTests
         Assert.All(Typefaces(UiLayout.FontSet.Shared), AssertLive);
     }
 
+    [Fact]
+    public void InterruptedDpiChangeRestoresFontsBeforeDisposal()
+    {
+        OnUiThread(() =>
+        {
+            using var form = new HotspotForm(new FakeWindows(), new FakeClock(), false);
+            _ = form.Handle;
+            int dpi = form.CurrentDpi;
+            int target = dpi == 192 || UiLayout.SystemDpi == 192 ? 144 : 192;
+            var original = form.Fonts;
+            var minimum = form.MinimumSize;
+            void FailOnce(object sender, EventArgs args)
+            {
+                form.FontChanged -= FailOnce;
+                throw new InvalidOperationException("Interrupted during font reassignment");
+            }
+            form.FontChanged += FailOnce;
+            Assert.Throws<InvalidOperationException>(() => form.ApplyDpi(target, null));
+            Assert.Same(original, form.Fonts);
+            Assert.All(All(form), control => AssertLive(control.Font));
+            Assert.Same(original.Body, form.Font);
+            Assert.Equal(minimum, form.MinimumSize);
+            form.ApplyDpi(target, null);
+            Assert.All(All(form), control => AssertLive(control.Font));
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LayoutResumesEvenWhenADpiListenerFails(bool diagnose)
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using DpiForm form = diagnose
+                ? new DiagnoseForm(os, new HotspotController(os, new FakeClock()))
+                : new HotspotForm(os, new FakeClock(), false);
+            _ = form.Handle;
+            int dpi = form.CurrentDpi;
+            var panels = diagnose ? new[] { form, Field<Control>(form, "list") }
+                : new[] { form, Field<Control>(form, "content"), Field<Control>(form, "network") };
+            form.Rescaled = value => throw new InvalidOperationException("Simulated listener error");
+            Assert.Throws<InvalidOperationException>(() => form.ApplyDpi(dpi == 144 ? 96 : 144, null));
+            form.Rescaled = null;
+            foreach (var panel in panels)
+            {
+                bool ran = false;
+                panel.Layout += (s, e) => ran = true;
+                panel.PerformLayout();
+                Assert.True(ran);
+            }
+            form.ApplyDpi(dpi, null);
+            Assert.All(All(form), c => AssertLive(c.Font));
+        });
+    }
+
     [Theory]
     [InlineData(144, 192)]
     [InlineData(192, 120)]

@@ -5,6 +5,26 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Windows.Foundation.Metadata;
 
+// WinForms suspends only the specified container, not its nested autosizing panels.
+// Resume inside-out even when a layout or theme callback fails.
+readonly struct LayoutBatch : IDisposable
+{
+    readonly Control outer, inner;
+    public LayoutBatch(Control outer, Control inner = null)
+    {
+        this.outer = outer;
+        this.inner = inner;
+        outer.SuspendLayout();
+        inner?.SuspendLayout();
+    }
+
+    public void Dispose()
+    {
+        try { inner?.ResumeLayout(true); }
+        finally { outer?.ResumeLayout(true); }
+    }
+}
+
 // Content determines row heights; the window determines the available width. Spacing
 // is on a 4 px grid.
 static class UiLayout
@@ -325,27 +345,37 @@ class DpiForm : Form
         float ratio = (float)newDpi / CurrentDpi;
         var nextFonts = UiLayout.FontSet.ForDpi(newDpi);
         var previousFonts = Fonts;
-        SuspendLayout();
-        AutoScaleMode = AutoScaleMode.None;
-        // Cleared, so a minimum at the old DPI can't hold the window large while it shrinks.
-        MinimumSize = Size.Empty;
-        BeforeDpiScale(newDpi);
-        ApplyFonts(previousFonts, nextFonts);
-        RemapFonts(this, previousFonts, nextFonts);
-        Font = nextFonts.Body;
-        // Fonts set to the same one as their parent's; those inherited now follow it.
-        RemapFonts(this, previousFonts, nextFonts);
-        Scale(new SizeF(ratio, ratio));
-        CurrentDpi = newDpi;
-        Fonts = nextFonts;
-        MinimumSize = LogicalMinimumSize == Size.Empty ? Size.Empty :
-            new Size(UiLayout.ScalePixels(LogicalMinimumSize.Width, newDpi),
-                UiLayout.ScalePixels(LogicalMinimumSize.Height, newDpi));
-        AfterDpiScale(newDpi);
-        Rescaled?.Invoke(newDpi);
-        ResumeLayout(true);
-        // No control holds them now.
-        previousFonts.Dispose();
+        var previousMinimum = MinimumSize;
+        try
+        {
+            using var form = new LayoutBatch(this);
+            using var panels = PauseDpiLayout();
+            AutoScaleMode = AutoScaleMode.None;
+            // Cleared, so a minimum at the old DPI can't hold the window large while it shrinks.
+            MinimumSize = Size.Empty;
+            BeforeDpiScale(newDpi);
+            ChangeFonts(previousFonts, nextFonts);
+            Scale(new SizeF(ratio, ratio));
+            CurrentDpi = newDpi;
+            Fonts = nextFonts;
+            MinimumSize = LogicalMinimumSize == Size.Empty ? Size.Empty :
+                new Size(UiLayout.ScalePixels(LogicalMinimumSize.Width, newDpi),
+                    UiLayout.ScalePixels(LogicalMinimumSize.Height, newDpi));
+            AfterDpiScale(newDpi);
+            Rescaled?.Invoke(newDpi);
+        }
+        finally
+        {
+            if (ReferenceEquals(Fonts, nextFonts)) { previousFonts.Dispose(); }
+            else
+            {
+                // A FontChanged or SizeChanged listener interrupted the swap.
+                // A control may already reference a font from the new set.
+                ChangeFonts(nextFonts, previousFonts);
+                MinimumSize = previousMinimum;
+                nextFonts.Dispose();
+            }
+        }
         if (suggestedBounds.HasValue && IsHandleCreated)
         {
             var r = suggestedBounds.Value;
@@ -370,11 +400,18 @@ class DpiForm : Form
         }
     }
 
+    protected virtual LayoutBatch PauseDpiLayout() => default;
+
     // Before scaling, with layout suspended and the minimum size cleared.
     protected virtual void BeforeDpiScale(int newDpi) { }
 
-    // For fonts outside the shared set, before the window's font changes.
-    protected virtual void ApplyFonts(UiLayout.FontSet previous, UiLayout.FontSet next) { }
+    void ChangeFonts(UiLayout.FontSet previous, UiLayout.FontSet next)
+    {
+        RemapFonts(this, previous, next);
+        Font = next.Body;
+        // Explicit fonts equal to their parent's become distinguishable after the parent changes.
+        RemapFonts(this, previous, next);
+    }
 
     // After scaling, before layout resumes: sizes that must be exact at the new DPI.
     protected virtual void AfterDpiScale(int newDpi) { }
