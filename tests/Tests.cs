@@ -1029,6 +1029,23 @@ public class ControllerTests
     }
 
     [Fact]
+    public async Task ConnectionWaitHasASecondBoundIfTheClockStops()
+    {
+        Disconnect();
+        int delays = 0;
+        clock.Tick = () =>
+        {
+            clock.Ms = 0;
+            Assert.True(++delays <= 60);
+        };
+        await hotspot.TurnOn();
+        Assert.Equal(60, delays);
+        Assert.Equal(0, Starts);
+        Assert.Equal(0, hotspot.WaitSeconds);
+        Assert.False(hotspot.Wanted);
+    }
+
+    [Fact]
     public async Task TurningOnWaitsForAnInternetConnection()
     {
         Disconnect();
