@@ -212,13 +212,20 @@ static class NativeCore
                     }
                     catch (IOException) when (File.Exists(path))
                     {
-                        // Another reader may still hold the damaged entry. Retry
-                        // with up to 310 ms of backoff if the entry is still bad.
+                        // Another reader or scanner may still hold the damaged entry. Retry
+                        // with up to 1.27 s of backoff if the entry is still bad.
                         if (!repair) { return; }
                         CheckCacheEntry(path);
-                        using (var winner = File.OpenRead(path))
-                            if (Matches(winner, expectedLength, digest)) { return; }
-                        if (delay > 160) { throw; }
+                        try
+                        {
+                            using (var winner = new FileStream(path, FileMode.Open, FileAccess.Read,
+                                FileShare.ReadWrite))
+                            {
+                                if (Matches(winner, expectedLength, digest)) { return; }
+                            }
+                        }
+                        catch (IOException) { }
+                        if (delay > 640) { throw; }
                         System.Threading.Thread.Sleep(delay);
                     }
                 }
