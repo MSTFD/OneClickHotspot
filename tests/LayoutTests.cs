@@ -1755,6 +1755,38 @@ public class LayoutTests
     }
 
     [Fact]
+    public void UpdatingADeviceKeepsTheRowFocusAndSelection()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            os.TetherNow.State = TetherState.On;
+            os.ClientList.Add(Device(1));
+            using var form = new HotspotForm(os, new FakeClock(), false);
+            var clients = Field<DeviceList>(form, "clients");
+            _ = clients.Handle;
+            var hotspot = Field<HotspotController>(form, "hotspot");
+            Pump(hotspot.Poll());
+            var first = clients.Items[0];
+            first.Selected = first.Focused = true;
+            os.ClientList[0].Name = "Renamed phone";
+            os.ClientList[0].Address = "192.168.137.101";
+            Pump(hotspot.Poll());
+            Application.DoEvents();
+            Assert.Same(first, clients.Items[0]);
+            Assert.Same(first, clients.FocusedItem);
+            Assert.True(first.Selected);
+            Assert.Equal("Renamed phone", first.Text);
+            Assert.Equal("192.168.137.101", first.SubItems[1].Text);
+            Assert.Equal(clients.ClientSize.Width, clients.Columns.Cast<ColumnHeader>().Sum(c => c.Width));
+            os.ClientList.Clear();
+            Pump(hotspot.Poll());
+            Assert.Empty(clients.Items);
+            Assert.Equal(DeviceList.Note, clients.AccessibleDescription);
+        });
+    }
+
+    [Fact]
     public void TheDeviceListKeepsItsSelectionAndCopiesIt()
     {
         OnUiThread(() =>
