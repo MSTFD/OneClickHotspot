@@ -247,6 +247,7 @@ internal sealed class LocalCommandPipe : IDisposable
     const uint DefaultTimeoutMs = 5000u;
     const uint SddlRevision1 = 1u;
     const string OwnerOnlySddl = "D:P(A;;GA;;;OW)";
+    internal const int CommandTimeoutMs = 30000;
     const int ReadTimeoutMs = 1000;
     const int ConnectTimeoutMaxMs = 3000;
     const int WriteTimeoutMs = 2000;
@@ -256,7 +257,7 @@ internal sealed class LocalCommandPipe : IDisposable
     readonly Func<byte, Task<byte>> handler;
     readonly CancellationTokenSource cts = new CancellationTokenSource();
     readonly object ctsGate = new object();
-    readonly Task loopTask;
+    internal Task Completion { get; }
     bool ctsDisposed;
     int disposed;
 
@@ -265,8 +266,10 @@ internal sealed class LocalCommandPipe : IDisposable
         this.stream = stream;
         this.handler = handler;
         CancellationToken token = cts.Token;
-        loopTask = Task.Run(() => RunLoopAsync(token));
-        loopTask.ContinueWith(
+        // Arm the first overlapped accept before a client can consume its
+        // connection budget waiting for a free thread-pool worker.
+        Completion = RunLoopAsync(token);
+        Completion.ContinueWith(
             _ => DisposeCancellationSource(),
             CancellationToken.None,
             TaskContinuationOptions.None,
@@ -392,6 +395,19 @@ internal sealed class LocalCommandPipe : IDisposable
         }
     }
 
+    // IsConnected alone remains true until the next I/O. A zero-length peek
+    // on our overlapped handle checks for a caller that closed while the UI
+    // was busy, without consuming another command or waiting for more bytes.
+    internal bool CallerWaiting()
+    {
+        try
+        {
+            return Volatile.Read(ref disposed) == 0 && stream.IsConnected &&
+                PeekNamedPipe(stream.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        }
+        catch (InvalidOperationException) { return false; }
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0)
@@ -422,9 +438,6 @@ internal sealed class LocalCommandPipe : IDisposable
 
     async Task RunLoopAsync(CancellationToken token)
     {
-        byte[] request = new byte[1];
-        byte[] reply = new byte[1];
-
         while (!token.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
         {
             bool connected = false;
@@ -441,19 +454,23 @@ internal sealed class LocalCommandPipe : IDisposable
                     break;
                 }
 
-                int bytesRead = await ReadOneByteWithTimeoutAsync(stream, request, ReadTimeoutMs, token)
-                    .ConfigureAwait(false);
-                if (bytesRead == 1 && !token.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
+                // Never reuse a buffer that a cancelled overlapped operation could still own.
+                var buffer = new byte[1];
+                var read = stream.ReadAsync(buffer, 0, 1);
+                if (await CompleteIo(stream, read, ReadTimeoutMs, token).ConfigureAwait(false) &&
+                    read.Result == 1 && !token.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
                 {
                     byte replyByte = ReplyFailed;
-                    if (IsValidCommand(request[0]))
+                    if (IsValidCommand(buffer[0]))
                     {
                         try
                         {
-                            Task<byte> handlerTask = handler(request[0]);
-                            replyByte = handlerTask != null
-                                ? await handlerTask.ConfigureAwait(false)
-                                : ReplyFailed;
+                            var command = handler(buffer[0]);
+                            if (command != null)
+                            {
+                                replyByte = await Finished(command, CommandTimeoutMs, token).ConfigureAwait(false)
+                                    ? await command.ConfigureAwait(false) : ReplyBusy;
+                            }
                         }
                         catch (Exception ex) when (!IsFatal(ex))
                         {
@@ -463,10 +480,9 @@ internal sealed class LocalCommandPipe : IDisposable
 
                     if (!token.IsCancellationRequested && Volatile.Read(ref disposed) == 0)
                     {
-                        reply[0] = replyByte;
-                        bool wrote = await WriteOneByteWithTimeoutAsync(stream, reply, WriteTimeoutMs, token)
-                            .ConfigureAwait(false);
-                        if (wrote)
+                        buffer[0] = replyByte;
+                        var write = stream.WriteAsync(buffer, 0, 1);
+                        if (await CompleteIo(stream, write, WriteTimeoutMs, token).ConfigureAwait(false))
                         {
                             stream.Flush();
                             await DrainWithTimeoutAsync(stream, DrainTimeoutMs, token).ConfigureAwait(false);
@@ -485,17 +501,6 @@ internal sealed class LocalCommandPipe : IDisposable
                     break;
                 }
             }
-            catch (IOException)
-            {
-                if (token.IsCancellationRequested || Volatile.Read(ref disposed) != 0 || IsHandleClosed(stream))
-                {
-                    break;
-                }
-                if (!connected)
-                {
-                    TryDisconnectRaw(stream);
-                }
-            }
             catch (Exception ex) when (!IsFatal(ex))
             {
                 if (token.IsCancellationRequested || Volatile.Read(ref disposed) != 0 || IsHandleClosed(stream))
@@ -505,6 +510,9 @@ internal sealed class LocalCommandPipe : IDisposable
                 if (!connected)
                 {
                     TryDisconnectRaw(stream);
+                    // A broken instance can fail synchronously on every accept.
+                    // Keep shutdown responsive and never spin on the caller's thread.
+                    await Task.Delay(50, token).ConfigureAwait(false);
                 }
             }
             finally
@@ -593,109 +601,43 @@ internal sealed class LocalCommandPipe : IDisposable
         }
     }
 
-    static async Task<int> ReadOneByteWithTimeoutAsync(
-        NamedPipeServerStream pipe,
-        byte[] buffer,
-        int timeoutMs,
-        CancellationToken shutdownToken)
+    // Limit how long a silent client or missing UI callback can occupy the only
+    // pipe instance. The operation is awaited by the caller only on success.
+    internal static async Task<bool> Finished(Task operation, int timeoutMs, CancellationToken shutdown)
     {
-        Task<int> readTask = pipe.ReadAsync(buffer, 0, 1);
-        using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken))
+        if (operation.IsCompleted) { return true; }
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(shutdown))
         {
-            Task delayTask = Task.Delay(timeoutMs, timeoutCts.Token);
-            Task winner = await Task.WhenAny(readTask, delayTask).ConfigureAwait(false);
-            if (winner == readTask)
+            var delay = Task.Delay(timeoutMs, timeout.Token);
+            if (await Task.WhenAny(operation, delay).ConfigureAwait(false) == operation)
             {
-                timeoutCts.Cancel();
-                return await readTask.ConfigureAwait(false);
-            }
-
-            CancelPendingIo(pipe);
-            try
-            {
-                await readTask.ConfigureAwait(false);
-            }
-            catch (IOException)
-            {
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            return -1;
-        }
-    }
-
-    static async Task<bool> WriteOneByteWithTimeoutAsync(
-        NamedPipeServerStream pipe,
-        byte[] buffer,
-        int timeoutMs,
-        CancellationToken shutdownToken)
-    {
-        Task writeTask = pipe.WriteAsync(buffer, 0, 1);
-        using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken))
-        {
-            Task delayTask = Task.Delay(timeoutMs, timeoutCts.Token);
-            Task winner = await Task.WhenAny(writeTask, delayTask).ConfigureAwait(false);
-            if (winner == writeTask)
-            {
-                timeoutCts.Cancel();
-                await writeTask.ConfigureAwait(false);
+                timeout.Cancel();
                 return true;
             }
-
-            CancelPendingIo(pipe);
-            try
-            {
-                await writeTask.ConfigureAwait(false);
-            }
-            catch (IOException)
-            {
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-            catch (OperationCanceledException)
-            {
-            }
+            _ = operation.ContinueWith(t => { _ = t.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
             return false;
         }
     }
 
-    static async Task DrainWithTimeoutAsync(
-        NamedPipeServerStream pipe,
-        int timeoutMs,
-        CancellationToken shutdownToken)
+    static async Task<bool> CompleteIo(PipeStream pipe, Task io, int timeoutMs, CancellationToken shutdown)
     {
-        Task drainTask = Task.Run(() =>
+        if (await Finished(io, timeoutMs, shutdown).ConfigureAwait(false))
         {
-            try
-            {
-                pipe.WaitForPipeDrain();
-            }
-            catch (IOException)
-            {
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-        });
-
-        using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken))
-        {
-            Task delayTask = Task.Delay(timeoutMs, timeoutCts.Token);
-            Task winner = await Task.WhenAny(drainTask, delayTask).ConfigureAwait(false);
-            if (winner == drainTask)
-            {
-                timeoutCts.Cancel();
-                return;
-            }
-
-            CancelPendingIo(pipe);
-            await Task.WhenAny(drainTask, Task.Delay(250)).ConfigureAwait(false);
+            await io.ConfigureAwait(false);
+            return true;
         }
+        CancelPendingIo(pipe);
+        // Give the OS a chance to finish cancellation before disconnecting.
+        if (!io.IsCompleted) { await Task.WhenAny(io, Task.Delay(250)).ConfigureAwait(false); }
+        return false;
+    }
+
+    static Task DrainWithTimeoutAsync(NamedPipeServerStream pipe, int timeoutMs, CancellationToken shutdown)
+    {
+        var drain = Task.Run(() => pipe.WaitForPipeDrain(), shutdown);
+        return CompleteIo(pipe, drain, timeoutMs, shutdown);
     }
 
     static bool WaitWithCancel(Task task, PipeStream pipe, int timeoutMs)
@@ -846,4 +788,10 @@ internal sealed class LocalCommandPipe : IDisposable
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool DisconnectNamedPipe(SafePipeHandle hNamedPipe);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool PeekNamedPipe(SafePipeHandle handle, IntPtr buffer, uint size,
+        IntPtr read, IntPtr available, IntPtr left);
 }

@@ -16,6 +16,42 @@ using static WinFormsCollection;
 [Collection("WinForms")]
 public class OptimizationTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AQueuedToggleRequiresTheClientToStillBeWaiting(bool leave)
+    {
+        OnUiThread(() =>
+        {
+            var os = SyntheticWindows();
+            using var form = new HotspotForm(os, new FakeClock(), false);
+            _ = form.Handle;
+            var name = "OneClickHotspot.test." + Guid.NewGuid().ToString("N");
+            var queued = new TaskCompletionSource<Task<byte>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var pipe = LocalCommandPipe.Start(name, cmd =>
+            {
+                var pending = (Task<byte>)Call(form, "HandlePipeCommandAsync", cmd);
+                queued.SetResult(pending);
+                return pending;
+            });
+            typeof(HotspotForm).GetField("commandPipe", BindingFlags.NonPublic | BindingFlags.Instance)
+                .SetValue(form, pipe);
+            using var caller = new System.IO.Pipes.NamedPipeClientStream(".", name,
+                System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+            caller.Connect(3000);
+            caller.WriteByte(LocalCommandPipe.CmdToggle);
+            // Hold UI dispatch until the command has been queued and the client
+            // has either abandoned the request or remained connected.
+            Assert.True(SpinWait.SpinUntil(() => queued.Task.IsCompleted, 5000));
+            if (leave) { caller.Dispose(); }
+            var result = queued.Task.GetAwaiter().GetResult();
+            Pump(result);
+            Assert.Equal(leave ? LocalCommandPipe.ReplyBusy : LocalCommandPipe.ReplyOk,
+                result.GetAwaiter().GetResult());
+            Assert.Equal(leave ? TetherState.Off : TetherState.On, os.TetherNow.State);
+        });
+    }
+
     [Fact]
     public async Task ShareDiagnoseExportAndStopRoundTrip()
     {
