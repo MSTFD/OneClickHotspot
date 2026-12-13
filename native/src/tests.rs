@@ -1201,7 +1201,7 @@ fn cross_password_bytes_are_accepted_only_below_31_after_masking() {
     }
     // The masked value, not the raw byte, picks the character, and every password is
     // a valid passphrase.
-    let mixed: [u8; 16] = std::array::from_fn(|i| (i as u8) * 32 + (i as u8 % 31));
+    let mixed: [u8; 16] = std::array::from_fn(|i| ((i % 8) as u8) * 32 + (i as u8));
     let password = password_from_random16(&mixed).unwrap();
     assert_eq!(password.len(), 19);
     assert!(validate_credentials("net", &password).is_ok());
