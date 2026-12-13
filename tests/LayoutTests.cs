@@ -2425,4 +2425,214 @@ public class LayoutTests
             }
         });
     }
+
+    [Fact]
+    public void LayoutBatchTreeResumesAllNestedContainersInReverseEvenWhenCallbacksThrow()
+    {
+        OnUiThread(() =>
+        {
+            // Null root is a safe no-op.
+            using (LayoutBatch.Tree(null)) { }
+
+            using var root = new Panel();
+            using var branchA = new Panel();
+            using var branchB = new Panel();
+            using var child = new Panel();
+            using var leaf = new Label();
+            using var leafB = new Label();
+            child.Controls.Add(leaf);
+            branchA.Controls.Add(child);
+            branchB.Controls.Add(leafB);
+            root.Controls.Add(branchA);
+            root.Controls.Add(branchB);
+
+            var resumed = new List<string>();
+            root.Layout += (s, e) => resumed.Add("root");
+            branchA.Layout += (s, e) => resumed.Add("branchA");
+            branchB.Layout += (s, e) => resumed.Add("branchB");
+            child.Layout += (s, e) => resumed.Add("child");
+            leaf.Layout += (s, e) => resumed.Add("leaf");
+
+            // Exception inside using block still resumes all suspended containers deepest-first,
+            // while leaf controls (Controls.Count == 0) are not suspended.
+            Assert.Throws<InvalidOperationException>((Action)(() =>
+            {
+                using (LayoutBatch.Tree(root))
+                {
+                    leaf.PerformLayout();
+                    Assert.Equal(new[] { "leaf" }, resumed);
+                    resumed.Clear();
+
+                    child.PerformLayout();
+                    branchA.PerformLayout();
+                    branchB.PerformLayout();
+                    root.PerformLayout();
+                    Assert.Empty(resumed);
+                    throw new InvalidOperationException("body failed");
+                }
+            }));
+            Assert.Equal(new[] { "branchB", "child", "branchA", "root" }, resumed);
+
+            // Exception inside child's Layout handler still resumes every sibling/ancestor and
+            // propagates the first thrown exception.
+            resumed.Clear();
+            LayoutEventHandler failChild = (s, e) => throw new InvalidOperationException("first child layout error");
+            LayoutEventHandler failBranchA = (s, e) => throw new ArgumentException("later parent layout error");
+            child.Layout += failChild;
+            branchA.Layout += failBranchA;
+            try
+            {
+                var thrown = Assert.Throws<InvalidOperationException>(() =>
+                {
+                    using (LayoutBatch.Tree(root))
+                    {
+                        child.PerformLayout();
+                        branchA.PerformLayout();
+                        branchB.PerformLayout();
+                        root.PerformLayout();
+                        Assert.Empty(resumed);
+                    }
+                });
+                Assert.Equal("first child layout error", thrown.Message);
+                Assert.Equal(new[] { "branchB", "child", "branchA", "root" }, resumed);
+            }
+            finally
+            {
+                child.Layout -= failChild;
+                branchA.Layout -= failBranchA;
+            }
+
+            // Confirm no container remained stuck in suspended layout state.
+            resumed.Clear();
+            branchB.PerformLayout();
+            root.PerformLayout();
+            Assert.Equal(new[] { "branchB", "root" }, resumed);
+        });
+    }
+
+    [Fact]
+    public void HotspotFormStartsUnstackedAndPreservesLayoutAcrossDpiRoundTrips()
+    {
+        OnUiThread(() =>
+        {
+            var os = new FakeWindows();
+            using var form = new HotspotForm(os, new FakeClock(), false);
+            var network = Field<TableLayoutPanel>(form, "network");
+            Assert.Equal(2, network.ColumnCount);
+            Assert.Equal(false, Field<bool?>(form, "stacked"));
+
+            _ = form.Handle;
+            Pump(Run(form, "ReadNetwork"));
+            Pump(Run(form, "ReadConnections"));
+            if (form.CurrentDpi == 96)
+            {
+                Assert.Equal(2, network.ColumnCount);
+            }
+
+            // Shrink starting size enough that 200% scaling stays within smaller test desktops.
+            form.Size = new Size(UiLayout.ScalePixels(500, form.CurrentDpi),
+                UiLayout.ScalePixels(400, form.CurrentDpi));
+            var preserved = new[]
+            {
+                "fields", "join", "options", "signIn", "devices", "actions",
+                "toggle", "diagnose", "save", "qrToggle", "autoOff", "keep",
+                "startup", "notifyJoin", "clients"
+            };
+            var sequence = new[] { 96, 144, 96, 192, 120, 96 };
+            for (int i = 0; i < sequence.Length; i++)
+            {
+                int dpi = sequence[i];
+                MoveToDpi(form, dpi, "roundtrip-" + i);
+                foreach (string name in preserved)
+                {
+                    Assert.True(Listed(Field<Control>(form, name)), name + " hidden at " + dpi);
+                }
+                ButtonsFit(form);
+            }
+            // At default 808x824 width at 96 DPI, network is two columns again.
+            form.ClientSize = new Size(808, 824);
+            Application.DoEvents();
+            Assert.Equal(2, network.ColumnCount);
+        });
+    }
+
+    [Fact]
+    public void ArtworkGlyphMultiSizePaintAndThemeResetReuseAndRebuildSafely()
+    {
+        var fontField = typeof(Artwork).GetField("glyphFont",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        var sizeField = typeof(Artwork).GetField("glyphSize",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(fontField);
+        Assert.NotNull(sizeField);
+
+        try
+        {
+            using (var bmp = new Bitmap(48, 48))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.White);
+                Artwork.Glyph(g, Artwork.Settings, Color.Black, new Rectangle(0, 0, 16, 16));
+                Assert.Equal(14, (int)sizeField.GetValue(null));
+                AssertLive((Font)fontField.GetValue(null));
+
+                Artwork.Glyph(g, Artwork.Devices, Color.Black, new Rectangle(0, 0, 24, 24));
+                Assert.Equal(22, (int)sizeField.GetValue(null));
+                AssertLive((Font)fontField.GetValue(null));
+
+                Artwork.Glyph(g, Artwork.Power, Color.Black, new Rectangle(0, 0, 32, 32));
+                var cached = (Font)fontField.GetValue(null);
+                Assert.Equal(30, (int)sizeField.GetValue(null));
+                AssertLive(cached);
+
+                Theme.Reset();
+                Assert.Null(fontField.GetValue(null));
+                Assert.Equal(0, (int)sizeField.GetValue(null));
+                AssertReleased(cached);
+
+                // Repainting at the same and different sizes after Reset() succeeds cleanly.
+                Artwork.Glyph(g, Artwork.Power, Color.Black, new Rectangle(0, 0, 32, 32));
+                Artwork.Glyph(g, Artwork.Diagnose, Color.Black, new Rectangle(0, 0, 16, 16));
+                Artwork.Glyph(g, Artwork.Refresh, Color.Black, new Rectangle(0, 0, 24, 24));
+                Assert.Equal(22, (int)sizeField.GetValue(null));
+                AssertLive((Font)fontField.GetValue(null));
+            }
+        }
+        finally
+        {
+            Theme.Reset();
+        }
+    }
+
+    [Fact]
+    public void ChoiceBoxPaintsCleanlyAcrossMultipleRepaints()
+    {
+        OnUiThread(() =>
+        {
+            try
+            {
+                SetTheme(false, false);
+                using var host = new Form { BackColor = Theme.Surface, Size = new Size(300, 120) };
+                using var box = new ChoiceBox { Width = 200, Left = 10, Top = 10 };
+                box.Items.AddRange(new object[] { "Auto", "2.4 GHz", "5 GHz" });
+                box.SelectedIndex = 0;
+                host.Controls.Add(box);
+                _ = host.Handle;
+                _ = box.Handle;
+
+                using var bmp = new Bitmap(box.Width, box.Height);
+                for (int i = 0; i < 6; i++)
+                {
+                    box.SelectedIndex = i % box.Items.Count;
+                    box.Enabled = i % 2 == 0;
+                    box.Restyle();
+                    box.DrawToBitmap(bmp, new Rectangle(Point.Empty, box.Size));
+                }
+            }
+            finally
+            {
+                Theme.Read();
+            }
+        });
+    }
 }

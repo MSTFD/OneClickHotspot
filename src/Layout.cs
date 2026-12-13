@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Windows.Foundation.Metadata;
@@ -10,16 +12,59 @@ using Windows.Foundation.Metadata;
 readonly struct LayoutBatch : IDisposable
 {
     readonly Control outer, inner;
+    // Parents before children; resumed in reverse.
+    readonly List<Control> tree;
+
     public LayoutBatch(Control outer, Control inner = null)
     {
         this.outer = outer;
         this.inner = inner;
+        tree = null;
         outer.SuspendLayout();
         inner?.SuspendLayout();
     }
 
+    LayoutBatch(List<Control> tree)
+    {
+        outer = inner = null;
+        this.tree = tree;
+    }
+
+    // The root and every nested container, so each lays out once as they resume.
+    public static LayoutBatch Tree(Control root)
+    {
+        if (root == null) { return default; }
+        var tree = new List<Control>();
+        var pending = new Stack<Control>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            var control = pending.Pop();
+            tree.Add(control);
+            control.SuspendLayout();
+            for (int i = control.Controls.Count - 1; i >= 0; i--)
+            {
+                var child = control.Controls[i];
+                if (child.Controls.Count > 0) { pending.Push(child); }
+            }
+        }
+        return new LayoutBatch(tree);
+    }
+
     public void Dispose()
     {
+        if (tree != null)
+        {
+            // Deepest first, and every one even if a layout callback fails.
+            Exception first = null;
+            for (int i = tree.Count - 1; i >= 0; i--)
+            {
+                try { tree[i].ResumeLayout(true); }
+                catch (Exception ex) { first ??= ex; }
+            }
+            if (first != null) { ExceptionDispatchInfo.Capture(first).Throw(); }
+            return;
+        }
         try { inner?.ResumeLayout(true); }
         finally { outer?.ResumeLayout(true); }
     }
@@ -32,6 +77,9 @@ static class UiLayout
     // Settings' Text size, 1 to 2.25, which WinForms' fonts don't follow by themselves.
     // Read before the fonts, which are made with it.
     internal static float Scale { get; } = TextScale();
+
+    // Before the fonts below, which are made with it.
+    static readonly bool HasVariableFont = DetectVariableFont();
 
     // Windows 11's type ramp: body, body strong and subtitle. Shared, so windows
     // opened again don't each make fonts.
@@ -173,17 +221,26 @@ static class UiLayout
     static double TextScaleFactor() =>
         new Windows.UI.ViewManagement.UISettings().TextScaleFactor;
 
-    // Segoe UI Variable, or Segoe UI on Windows 10, which hasn't got it.
-    public static Font Typeface(float size, bool semibold)
+    // GDI+ substitutes another family for one that isn't installed.
+    static bool DetectVariableFont()
     {
-        var font = new Font("Segoe UI Variable Text" + (semibold ? " Semibold" : ""), size);
-        if (font.Name.StartsWith("Segoe UI Variable", StringComparison.Ordinal))
+        foreach (string name in new[] { "Segoe UI Variable Text", "Segoe UI Variable Text Semibold" })
         {
-            return font;
+            using (var font = new Font(name, 10))
+            {
+                if (!font.Name.StartsWith("Segoe UI Variable", StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
         }
-        font.Dispose();
-        return new Font(semibold ? "Segoe UI Semibold" : "Segoe UI", size);
+        return true;
     }
+
+    // Segoe UI Variable, or Segoe UI on Windows 10, which hasn't got it.
+    public static Font Typeface(float size, bool semibold) => HasVariableFont ?
+        new Font("Segoe UI Variable Text" + (semibold ? " Semibold" : ""), size) :
+        new Font(semibold ? "Segoe UI Semibold" : "Segoe UI", size);
 
     public static TableLayoutPanel Column(bool card = false)
     {
@@ -311,6 +368,8 @@ class DpiForm : Form
     internal int CurrentDpi { get; private set; } = UiLayout.SystemDpi;
     internal UiLayout.FontSet Fonts { get; private set; } = UiLayout.FontSet.Shared;
     internal Action<int> Rescaled;
+    // While fonts change and controls scale; listeners leave sizing to AfterDpiScale.
+    protected bool IsScalingDpi { get; private set; }
     // The minimum size at 96 DPI; Empty for none.
     protected internal Size LogicalMinimumSize { get; set; }
 
@@ -339,6 +398,8 @@ class DpiForm : Form
         base.WndProc(ref m);
     }
 
+    protected virtual LayoutBatch PauseDpiLayout() => LayoutBatch.Tree(this);
+
     internal void ApplyDpi(int newDpi, Rectangle? suggestedBounds)
     {
         if (IsDisposed || newDpi < 48 || newDpi > 480 || newDpi == CurrentDpi) { return; }
@@ -348,11 +409,11 @@ class DpiForm : Form
         var previousMinimum = MinimumSize;
         try
         {
-            using var form = new LayoutBatch(this);
-            using var panels = PauseDpiLayout();
+            using var layout = PauseDpiLayout();
             AutoScaleMode = AutoScaleMode.None;
             // Cleared, so a minimum at the old DPI can't hold the window large while it shrinks.
             MinimumSize = Size.Empty;
+            IsScalingDpi = true;
             BeforeDpiScale(newDpi);
             ChangeFonts(previousFonts, nextFonts);
             Scale(new SizeF(ratio, ratio));
@@ -361,11 +422,13 @@ class DpiForm : Form
             MinimumSize = LogicalMinimumSize == Size.Empty ? Size.Empty :
                 new Size(UiLayout.ScalePixels(LogicalMinimumSize.Width, newDpi),
                     UiLayout.ScalePixels(LogicalMinimumSize.Height, newDpi));
+            IsScalingDpi = false;
             AfterDpiScale(newDpi);
             Rescaled?.Invoke(newDpi);
         }
         finally
         {
+            IsScalingDpi = false;
             if (ReferenceEquals(Fonts, nextFonts)) { previousFonts.Dispose(); }
             else
             {
@@ -399,8 +462,6 @@ class DpiForm : Form
             RemapFonts(child, previous, next);
         }
     }
-
-    protected virtual LayoutBatch PauseDpiLayout() => default;
 
     // Before scaling, with layout suspended and the minimum size cleared.
     protected virtual void BeforeDpiScale(int newDpi) { }

@@ -638,6 +638,116 @@ public class NativeCoreTests
         }
         finally { Directory.Delete(root, true); }
     }
+
+    [Fact]
+    public async Task RepairSurvivesSixHundredMillisecondHoldOnDamagedLibrary()
+    {
+        using var stream = typeof(NativeCore).Assembly.GetManifestResourceStream("native.manifest");
+        using var reader = new StreamReader(stream);
+        Assert.True(NativeCore.TryParseManifest(reader.ReadToEnd(), "x64", out var hash, out var size));
+        string folder = NewPruneScratch();
+        string path = Path.Combine(folder, "hotspot_core.dll");
+        try
+        {
+            File.WriteAllBytes(path, new byte[] { 1, 2, 3 });
+            using var wrote = new ManualResetEventSlim();
+            using var watcher = new FileSystemWatcher(folder, "*.tmp");
+            watcher.Created += (_, e) => wrote.Set();
+            watcher.EnableRaisingEvents = true;
+            Task<long> repair;
+            using (var held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                repair = Task.Factory.StartNew(
+                    () => NativeCore.WithVerifiedCore(folder, "x64", hash, size, file => file.Length),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                Assert.True(wrote.Wait(5000));
+                Thread.Sleep(600);
+            }
+            Assert.Same(repair, await Task.WhenAny(repair, Task.Delay(5000)));
+            Assert.Equal(size, await repair);
+            Assert.Equal(new[] { path }, Directory.GetFiles(folder));
+            Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [Fact]
+    public async Task RepairThrowsIoExceptionAndLeavesDamagedBytesIntactWhenHeldPastBackoff()
+    {
+        using var stream = typeof(NativeCore).Assembly.GetManifestResourceStream("native.manifest");
+        using var reader = new StreamReader(stream);
+        Assert.True(NativeCore.TryParseManifest(reader.ReadToEnd(), "x64", out var hash, out var size));
+        string folder = NewPruneScratch();
+        string path = Path.Combine(folder, "hotspot_core.dll");
+        byte[] damaged = { 1, 2, 3, 4, 5 };
+        try
+        {
+            File.WriteAllBytes(path, damaged);
+            using var wrote = new ManualResetEventSlim();
+            using var watcher = new FileSystemWatcher(folder, "*.tmp");
+            watcher.Created += (_, e) => wrote.Set();
+            watcher.EnableRaisingEvents = true;
+            Task<long> repair;
+            using (var held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                repair = Task.Factory.StartNew(
+                    () => NativeCore.WithVerifiedCore(folder, "x64", hash, size, file => file.Length),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                Assert.True(wrote.Wait(5000));
+                Thread.Sleep(1600);
+                Assert.Same(repair, await Task.WhenAny(repair, Task.Delay(5000)));
+            }
+            await Assert.ThrowsAsync<IOException>(() => repair);
+            Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+            Assert.Equal(damaged, File.ReadAllBytes(path));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [Fact]
+    public async Task RepairRecoversWhenDamagedTargetVanishesMidRepair()
+    {
+        using var stream = typeof(NativeCore).Assembly.GetManifestResourceStream("native.manifest");
+        using var reader = new StreamReader(stream);
+        Assert.True(NativeCore.TryParseManifest(reader.ReadToEnd(), "x64", out var hash, out var size));
+        string folder = NewPruneScratch();
+        string path = Path.Combine(folder, "hotspot_core.dll");
+        try
+        {
+            File.WriteAllBytes(path, new byte[] { 1, 2, 3 });
+            using var wrote = new ManualResetEventSlim();
+            using var watcher = new FileSystemWatcher(folder, "*.tmp");
+            watcher.Created += (_, e) => wrote.Set();
+            watcher.EnableRaisingEvents = true;
+            Task<long> repair;
+            using (var held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                repair = Task.Factory.StartNew(
+                    () => NativeCore.WithVerifiedCore(folder, "x64", hash, size, file => file.Length),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                Assert.True(wrote.Wait(5000));
+                Thread.Sleep(750);
+            }
+            File.Delete(path);
+            Assert.False(File.Exists(path));
+            Assert.False(repair.IsCompleted);
+            Assert.Same(repair, await Task.WhenAny(repair, Task.Delay(5000)));
+            Assert.Equal(size, await repair);
+            Assert.Equal(new[] { path }, Directory.GetFiles(folder));
+            Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [Theory]
+    [InlineData(0, 64)]
+    [InlineData(-1, 64)]
+    [InlineData(int.MinValue, 64)]
+    [InlineData(65, 64)]
+    public void BitmapFromBgraRejectsOutOfRangeSides(int side, int maximumSide)
+    {
+        Assert.Throws<InvalidDataException>(() => NativeCore.BitmapFromBgra(IntPtr.Zero, side, maximumSide));
+    }
 }
 
 // Legacy two-step QR wrappers retained for ABI v4 parity tests without loading unused

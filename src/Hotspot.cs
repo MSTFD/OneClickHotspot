@@ -396,6 +396,8 @@ sealed class HotspotForm : DpiForm
         clients.HandleDestroyed += (s, e) => sizingQueued = false;
         clients.ClientSizeChanged += (s, e) =>
         {
+            // AfterDpiScale sizes them once scaling ends.
+            if (IsScalingDpi) { return; }
             if (!clients.IsHandleCreated) { SizeColumns(); return; }
             if (sizingQueued) { return; }
             sizingQueued = true;
@@ -429,7 +431,10 @@ sealed class HotspotForm : DpiForm
             int height = options.GetPreferredSize(new Size(width, 0)).Height + options.Margin.Vertical;
             if (optionRow.Height != height) { optionRow.Height = height; }
         };
-        network.SizeChanged += (s, e) => ArrangeNetwork();
+        network.SizeChanged += (s, e) =>
+        {
+            if (!IsScalingDpi) { ArrangeNetwork(); }
+        };
         ArrangeNetwork();
 
         var menu = new ContextMenuStrip();
@@ -747,7 +752,7 @@ sealed class HotspotForm : DpiForm
     // and secondary text.
     void Restyle()
     {
-        using var layout = new LayoutBatch(content);
+        using var layout = LayoutBatch.Tree(this);
         Theme.Apply(this);
         Theme.Apply(tray.ContextMenuStrip);
         Theme.Apply(clients.ContextMenuStrip);
@@ -810,8 +815,6 @@ sealed class HotspotForm : DpiForm
         }
         base.OnLayout(e);
     }
-
-    protected override LayoutBatch PauseDpiLayout() => new LayoutBatch(content, network);
 
     protected override void BeforeDpiScale(int newDpi)
     {
@@ -2235,6 +2238,7 @@ sealed class DiagnoseForm : DpiForm
             Margin = new Padding(0, 16, 0, 0),
             WrapContents = true
         };
+        actions.SuspendLayout();
         UiLayout.Button(export, "&Export support bundle...", 190);
         UiLayout.Button(viewLog, "View &log", 90);
         UiLayout.Button(fixAll, "&Fix all", 100);
@@ -2265,6 +2269,7 @@ sealed class DiagnoseForm : DpiForm
             ActiveControl = list;
             await Run(null);
         };
+        actions.ResumeLayout(true);
         content.ResumeLayout(true);
         ResumeLayout(true);
     }
@@ -2328,7 +2333,8 @@ sealed class DiagnoseForm : DpiForm
         UiLayout.FitToScreen(this);
     }
 
-    protected override LayoutBatch PauseDpiLayout() => new LayoutBatch(list);
+    // Content stays live, so the list has its new width before AfterDpiScale reflows it.
+    protected override LayoutBatch PauseDpiLayout() => new LayoutBatch(this, list);
 
     // The bold headings follow the font in OnFontChanged; these sizes come from their
     // 96 DPI values, and the results wrap again at the new width.
@@ -2426,10 +2432,10 @@ sealed class DiagnoseForm : DpiForm
                 Add(check, fixes?.FirstOrDefault(c => c.Name == check.Name));
             }
             list.AutoScrollPosition = Point.Empty;
+            // The new fix buttons, styled before the list lays out.
+            Theme.Apply(list);
         }
         list.Invalidate();
-        // The new fix buttons.
-        Theme.Apply(list);
         int problems = checks.Count(c => c.Verdict == Verdict.Fail);
         int warnings = checks.Count(c => c.Verdict == Verdict.Warn);
         Report(problems > 0 ? Verdict.Fail : warnings > 0 ? Verdict.Warn :
@@ -3215,6 +3221,7 @@ static class Theme
             marks = null;
             markSize = 0;
         }
+        Artwork.Reset();
     }
 
     // As last read. The device list checks it as it draws.
@@ -3453,6 +3460,17 @@ static class Support
             (os.IsAdmin() ? ", administrator" : ", standard user");
     }
 
+    const string Octet = @"(?:25[0-5]|2[0-4]\d|1?\d?\d)";
+    static readonly Regex MacAddress = new Regex(@"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b|" +
+        @"\b(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}\b|" +
+        @"(?<!-)\b[0-9A-Fa-f]{12}\b", RegexOptions.None);
+    static readonly Regex Ipv4Address = new Regex(@"(?<!version )\b(?:" + Octet + @"\.){3}" +
+        Octet + @"\b", RegexOptions.None);
+    // Hex groups with "::" or at least three colons, so times don't match.
+    static readonly Regex Ipv6Address = new Regex(@"(?<![\w:])(?=[0-9A-Fa-f:]*(?:::|:[0-9A-Fa-f]*:" +
+        @"[0-9A-Fa-f]*:))[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%\w+)?(?![\w:])",
+        RegexOptions.None);
+
     // Hides network names, the password, and MAC, IPv4 and IPv6 addresses. Versions,
     // times and the last part of ids look alike but stay.
     internal static string Redact(string text, IEnumerable<string> names, string passphrase)
@@ -3463,8 +3481,9 @@ static class Support
         }
         // Longest first, so a name inside another doesn't leave part of it.
         foreach (string name in names.Where(n => !string.IsNullOrEmpty(n))
-            .OrderByDescending(n => n.Length))
+            .Distinct(StringComparer.Ordinal).OrderByDescending(n => n.Length))
         {
+            if (text.IndexOf(name, StringComparison.Ordinal) < 0) { continue; }
             // Whole words only on word-character edges, so a short name doesn't take letters
             // out of other words while punctuation-edged names still match.
             string start = char.IsLetterOrDigit(name[0]) || name[0] == '_' ? @"(?<!\w)" : "";
@@ -3473,16 +3492,9 @@ static class Support
             text = Regex.Replace(text, start + Regex.Escape(name) + end, "[network name]");
         }
         if (!MayContainAddress(text)) { return text; }
-        text = Regex.Replace(text, @"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b|" +
-            @"\b(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}\b|" +
-            @"(?<!-)\b[0-9A-Fa-f]{12}\b", "[MAC address]");
-        const string octet = @"(?:25[0-5]|2[0-4]\d|1?\d?\d)";
-        text = Regex.Replace(text, @"(?<!version )\b(?:" + octet + @"\.){3}" + octet + @"\b",
-            "[IPv4 address]");
-        // Hex groups with "::" or at least three colons, so times don't match.
-        return Regex.Replace(text, @"(?<![\w:])(?=[0-9A-Fa-f:]*(?:::|:[0-9A-Fa-f]*:" +
-            @"[0-9A-Fa-f]*:))[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:%\w+)?(?![\w:])",
-            "[IPv6 address]");
+        text = MacAddress.Replace(text, "[MAC address]");
+        text = Ipv4Address.Replace(text, "[IPv4 address]");
+        return Ipv6Address.Replace(text, "[IPv6 address]");
     }
 
     // Reject only runs that cannot match any of the patterns above. A MAC
@@ -3560,35 +3572,214 @@ static class Support
             results.Add("Problem: " + check.Name);
             results.Add("Warning: " + check.Name);
         }
-        var clean = new StringBuilder();
         // Append writes UTF-8 with a line terminator. An in-progress event
         // could have an allowlisted prefix and a suffix still to come.
         int complete = Array.LastIndexOf(log, (byte)'\n') + 1;
-        using (var reader = new StreamReader(new MemoryStream(log, 0, complete, false)))
+        // StreamReader would decode a UTF-16 or UTF-32 log from its byte order mark.
+        if (complete >= 2 && (log[0] == 0xFE && log[1] == 0xFF || log[0] == 0xFF && log[1] == 0xFE) ||
+            complete >= 4 && log[0] == 0 && log[1] == 0 && log[2] == 0xFE && log[3] == 0xFF)
         {
-            string line;
-            while ((line = reader.ReadLine()) != null)
+            var decoded = new StringBuilder();
+            using (var reader = new StreamReader(new MemoryStream(log, 0, complete, false)))
             {
-                if (line.Length < 22 || line.Length > 2048 || line[19] != ' ' || line[20] != ' ' ||
-                    !DateTime.TryParseExact(line.Substring(0, 19), "yyyy-MM-dd HH:mm:ss",
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        System.Globalization.DateTimeStyles.None, out _)) { continue; }
-                string text = line.Substring(21);
-                if (text.StartsWith("Started One Click Hotspot version ", StringComparison.Ordinal))
+                string line;
+                while ((line = reader.ReadLine()) != null)
                 {
-                    clean.Append(line, 0, 21).AppendLine("Application started.");
-                }
-                else if (events.Contains(text) ||
-                    text.StartsWith("Diagnose: ", StringComparison.Ordinal) &&
-                    text.EndsWith(".", StringComparison.Ordinal) &&
-                    text.Substring(10, text.Length - 11).Split(new[] { "; " },
-                        StringSplitOptions.None).All(results.Contains))
-                {
-                    clean.AppendLine(line);
+                    string text = ExportedText(line, events, results);
+                    if (text != null) { decoded.Append(line, 0, 21).AppendLine(text); }
                 }
             }
+            return decoded.ToString();
         }
-        return clean.ToString();
+        var eventBytes = new HashSet<ByteSlice>(ByteSliceComparer.Instance);
+        foreach (string text in events) { eventBytes.Add(new ByteSlice(Encoding.UTF8.GetBytes(text))); }
+        var resultBytes = new HashSet<ByteSlice>(ByteSliceComparer.Instance);
+        foreach (string text in results) { resultBytes.Add(new ByteSlice(Encoding.UTF8.GetBytes(text))); }
+        byte[] newline = Encoding.UTF8.GetBytes(Environment.NewLine);
+        using var clean = new MemoryStream();
+        // Split lines as StreamReader.ReadLine does, after its UTF-8 byte order mark.
+        int pos = complete >= 3 && log[0] == 0xEF && log[1] == 0xBB && log[2] == 0xBF ? 3 : 0;
+        while (pos < complete)
+        {
+            int start = pos;
+            bool ascii = true;
+            while (log[pos] != '\n' && log[pos] != '\r')
+            {
+                ascii &= log[pos] < 0x80;
+                pos++;
+            }
+            int length = pos - start;
+            if (log[pos] == '\r' && log[pos + 1] == '\n') { pos++; }
+            pos++;
+            // A UTF-16 code unit takes 1 to 4 bytes of UTF-8, so the
+            // decoded length is at least a quarter of the byte length.
+            if (length < 22 || length > 4 * 2048) { continue; }
+            if (!ascii)
+            {
+                // Rare: decode only this line and match it as text.
+                string text = ExportedText(Encoding.UTF8.GetString(log, start, length), events,
+                    results);
+                if (text == null) { continue; }
+                clean.Write(log, start, 21);
+                byte[] bytes = Encoding.UTF8.GetBytes(text);
+                clean.Write(bytes, 0, bytes.Length);
+            }
+            else
+            {
+                if (length > 2048 || !IsValidTimestamp(log, start)) { continue; }
+                int message = start + 21, messageLength = length - 21;
+                if (StartsWith(log, message, messageLength, StartedPrefix))
+                {
+                    clean.Write(log, start, 21);
+                    clean.Write(ApplicationStarted, 0, ApplicationStarted.Length);
+                }
+                else if (eventBytes.Contains(new ByteSlice(log, message, messageLength)) ||
+                    IsDiagnoseResult(log, message, messageLength, resultBytes))
+                {
+                    clean.Write(log, start, length);
+                }
+                else { continue; }
+            }
+            clean.Write(newline, 0, newline.Length);
+        }
+        return clean.Length == 0 ? "" :
+            Encoding.UTF8.GetString(clean.GetBuffer(), 0, (int)clean.Length);
+    }
+
+    static readonly string[] DiagnoseSeparator = { "; " };
+    static readonly byte[] StartedPrefix = Encoding.UTF8.GetBytes(
+        "Started One Click Hotspot version ");
+    static readonly byte[] DiagnosePrefix = Encoding.UTF8.GetBytes("Diagnose: ");
+    static readonly byte[] ApplicationStarted = Encoding.UTF8.GetBytes("Application started.");
+    const string TimestampShape = "0000-00-00 00:00:00  ";
+
+    // The text exported after a line's timestamp, or null to leave the line out.
+    static string ExportedText(string line, HashSet<string> events, HashSet<string> results)
+    {
+        if (line.Length < 22 || line.Length > 2048 || !IsValidTimestamp(line)) { return null; }
+        string text = line.Substring(21);
+        if (text.StartsWith("Started One Click Hotspot version ", StringComparison.Ordinal))
+        {
+            return "Application started.";
+        }
+        return events.Contains(text) ||
+            text.StartsWith("Diagnose: ", StringComparison.Ordinal) &&
+            text.EndsWith(".", StringComparison.Ordinal) &&
+            text.Substring(10, text.Length - 11).Split(DiagnoseSeparator,
+                StringSplitOptions.None).All(results.Contains) ? text : null;
+    }
+
+    // "Diagnose: " then allowlisted results split by "; " then ".", as ExportedText.
+    static bool IsDiagnoseResult(byte[] log, int offset, int length, HashSet<ByteSlice> results)
+    {
+        if (length <= DiagnosePrefix.Length || log[offset + length - 1] != '.' ||
+            !StartsWith(log, offset, length, DiagnosePrefix)) { return false; }
+        int end = offset + length - 1;
+        for (int pos = offset + DiagnosePrefix.Length; ; )
+        {
+            int next = pos;
+            while (next + 1 < end && (log[next] != ';' || log[next + 1] != ' ')) { next++; }
+            if (next + 1 >= end) { next = end; }
+            if (!results.Contains(new ByteSlice(log, pos, next - pos))) { return false; }
+            if (next == end) { return true; }
+            pos = next + 2;
+        }
+    }
+
+    static bool StartsWith(byte[] buffer, int offset, int length, byte[] prefix)
+    {
+        if (length < prefix.Length) { return false; }
+        for (int i = 0; i < prefix.Length; i++)
+        {
+            if (buffer[offset + i] != prefix[i]) { return false; }
+        }
+        return true;
+    }
+
+    // Exactly what DateTime.TryParseExact accepts for "yyyy-MM-dd HH:mm:ss"
+    // with the invariant culture, then the two spaces Append writes.
+    static bool IsValidTimestamp(byte[] buffer, int offset)
+    {
+        for (int i = 0; i < TimestampShape.Length; i++)
+        {
+            if (!FitsShape(i, (char)buffer[offset + i])) { return false; }
+        }
+        return IsValidTime(Number(buffer, offset, 4), Number(buffer, offset + 5, 2),
+            Number(buffer, offset + 8, 2), Number(buffer, offset + 11, 2),
+            Number(buffer, offset + 14, 2), Number(buffer, offset + 17, 2));
+    }
+
+    static bool IsValidTimestamp(string line)
+    {
+        for (int i = 0; i < TimestampShape.Length; i++)
+        {
+            if (!FitsShape(i, line[i])) { return false; }
+        }
+        return IsValidTime(Number(line, 0, 4), Number(line, 5, 2), Number(line, 8, 2),
+            Number(line, 11, 2), Number(line, 14, 2), Number(line, 17, 2));
+    }
+
+    static bool FitsShape(int index, char c) =>
+        TimestampShape[index] == '0' ? c >= '0' && c <= '9' : c == TimestampShape[index];
+
+    static int Number(byte[] buffer, int offset, int digits)
+    {
+        int value = 0;
+        for (int i = 0; i < digits; i++) { value = value * 10 + buffer[offset + i] - '0'; }
+        return value;
+    }
+
+    static int Number(string text, int offset, int digits)
+    {
+        int value = 0;
+        for (int i = 0; i < digits; i++) { value = value * 10 + text[offset + i] - '0'; }
+        return value;
+    }
+
+    static bool IsValidTime(int year, int month, int day, int hour, int minute, int second) =>
+        year >= 1 && month >= 1 && month <= 12 && day >= 1 &&
+        day <= DateTime.DaysInMonth(year, month) && hour <= 23 && minute <= 59 && second <= 59;
+
+    readonly struct ByteSlice
+    {
+        public readonly byte[] Buffer;
+        public readonly int Offset;
+        public readonly int Length;
+
+        public ByteSlice(byte[] buffer) : this(buffer, 0, buffer.Length) { }
+
+        public ByteSlice(byte[] buffer, int offset, int length)
+        {
+            Buffer = buffer;
+            Offset = offset;
+            Length = length;
+        }
+    }
+
+    sealed class ByteSliceComparer : IEqualityComparer<ByteSlice>
+    {
+        internal static readonly ByteSliceComparer Instance = new ByteSliceComparer();
+
+        public bool Equals(ByteSlice x, ByteSlice y)
+        {
+            if (x.Length != y.Length) { return false; }
+            for (int i = 0; i < x.Length; i++)
+            {
+                if (x.Buffer[x.Offset + i] != y.Buffer[y.Offset + i]) { return false; }
+            }
+            return true;
+        }
+
+        // FNV-1a
+        public int GetHashCode(ByteSlice slice)
+        {
+            uint hash = 2166136261;
+            for (int i = 0; i < slice.Length; i++)
+            {
+                hash = unchecked((hash ^ slice.Buffer[slice.Offset + i]) * 16777619);
+            }
+            return (int)hash;
+        }
     }
 
     // A zip of the app and Windows versions, the checks and the log. Seen are the network
@@ -3651,6 +3842,8 @@ static class Support
             byte[] log = complete ? ReadLog(os.LogFolder(), name) : null;
             if (log != null) { files[name] = ExportEvents(log, report); }
         }
+        var unique = names.Where(n => !string.IsNullOrEmpty(n)).Distinct(StringComparer.Ordinal)
+            .ToList();
         // Write to a sibling temporary file so a failure never leaves a partial ZIP
         // or overwrites an existing good file.
         cancellation.ThrowIfCancellationRequested();
@@ -3662,16 +3855,17 @@ static class Support
             {
                 using (var resource = typeof(Support).Assembly.GetManifestResourceStream("THIRD-PARTY-NOTICES.txt.gz"))
                 using (var unzip = new GZipStream(resource, CompressionMode.Decompress))
-                using (var entry = zip.CreateEntry("THIRD-PARTY-NOTICES.txt", CompressionLevel.Optimal).Open())
+                using (var entry = zip.CreateEntry("THIRD-PARTY-NOTICES.txt", CompressionLevel.Fastest).Open())
                 {
-                    unzip.CopyTo(entry);
+                    unzip.CopyTo(entry, 32768);
                 }
                 foreach (var file in files)
                 {
                     cancellation.ThrowIfCancellationRequested();
-                    using (var writer = new StreamWriter(zip.CreateEntry(file.Key).Open()))
+                    using (var writer = new StreamWriter(
+                        zip.CreateEntry(file.Key, CompressionLevel.Fastest).Open()))
                     {
-                        writer.Write(Redact(file.Value, names, ap?.Passphrase));
+                        writer.Write(Redact(file.Value, unique, ap?.Passphrase));
                     }
                 }
                 beforeCommit?.Invoke(zip);
@@ -6848,10 +7042,9 @@ sealed class WindowsPlatform : IWindows
         var descriptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
         {
-            if (Guid.TryParse(nic.Id, out var id) && !descriptions.ContainsKey(id.ToString("B")))
-            {
-                descriptions.Add(id.ToString("B"), nic.Description);
-            }
+            if (!Guid.TryParse(nic.Id, out var id)) { continue; }
+            string key = id.ToString("B");
+            if (!descriptions.ContainsKey(key)) { descriptions.Add(key, nic.Description); }
         }
         return descriptions;
     }
@@ -7677,11 +7870,16 @@ sealed class WindowsPlatform : IWindows
 
     public int VpnRoutes(string gateway) => NativeCore.VpnRoutes(gateway);
 
-    public bool IsAdmin()
+    // The process token's groups do not change while it runs.
+    static readonly Lazy<bool> isAdmin = new Lazy<bool>(() =>
     {
-        return new WindowsPrincipal(WindowsIdentity.GetCurrent())
-            .IsInRole(WindowsBuiltInRole.Administrator);
-    }
+        using (var identity = WindowsIdentity.GetCurrent())
+        {
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+    });
+
+    public bool IsAdmin() => isAdmin.Value;
 
     const string SettingsKey = @"Software\OneClickHotspot";
 
@@ -7924,7 +8122,8 @@ sealed class WindowsPlatform : IWindows
         Dictionary<string, NativeAdapterKind> kinds;
         try
         {
-            kinds = NativeCore.AdapterKinds();
+            kinds = adapterCache.Get(CurrentEpoch(), Epoch, false, NativeCore.AdapterKinds, null)
+                .Kinds;
         }
         catch (Win32Exception)
         {

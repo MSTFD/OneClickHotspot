@@ -10,13 +10,36 @@ static class Artwork
     public const string Settings = "\uE713", Devices = "\uE772", Power = "\uE7E8",
         Diagnose = "\uE90F", Save = "\uE74E", Refresh = "\uE72C";
 
+    // The icon font at the pixel size last drawn, as Theme.Mark keeps its own.
+    static readonly object glyphLock = new object();
+    static Font glyphFont;
+    static int glyphSize;
+
     public static void Glyph(Graphics g, string glyph, Color color, Rectangle area)
     {
-        using (var font = new Font("Segoe MDL2 Assets", Math.Max(1, area.Width - 2),
-            GraphicsUnit.Pixel))
+        int size = Math.Max(1, area.Width - 2);
+        lock (glyphLock)
         {
-            TextRenderer.DrawText(g, glyph, font, area, color, TextFormatFlags.NoPadding |
+            if (glyphFont == null || glyphSize != size)
+            {
+                glyphFont?.Dispose();
+                glyphFont = null;
+                glyphSize = 0;
+                glyphFont = new Font("Segoe MDL2 Assets", size, GraphicsUnit.Pixel);
+                glyphSize = size;
+            }
+            TextRenderer.DrawText(g, glyph, glyphFont, area, color, TextFormatFlags.NoPadding |
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        }
+    }
+
+    internal static void Reset()
+    {
+        lock (glyphLock)
+        {
+            glyphFont?.Dispose();
+            glyphFont = null;
+            glyphSize = 0;
         }
     }
 
@@ -186,6 +209,8 @@ sealed class EditFrame : Panel
 // type-ahead and accessibility remain those of a WinForms DropDownList.
 sealed class ChoiceBox : ComboBox
 {
+    readonly PointF[] chevron = new PointF[3];
+
     public ChoiceBox()
     {
         DrawMode = DrawMode.OwnerDrawFixed;
@@ -236,8 +261,10 @@ sealed class ChoiceBox : ComboBox
         g.SmoothingMode = SmoothingMode.AntiAlias;
         using (var pen = new Pen(ink, unit / 12f) { LineJoin = LineJoin.Round })
         {
-            g.DrawLines(pen, new[] { new PointF(x - r, y - r / 2),
-                new PointF(x, y + r / 2), new PointF(x + r, y - r / 2) });
+            chevron[0] = new PointF(x - r, y - r / 2);
+            chevron[1] = new PointF(x, y + r / 2);
+            chevron[2] = new PointF(x + r, y - r / 2);
+            g.DrawLines(pen, chevron);
         }
     }
 

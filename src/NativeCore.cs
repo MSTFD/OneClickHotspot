@@ -204,12 +204,26 @@ static class NativeCore
                         else { File.Move(temporary, path); }
                         return;
                     }
-                    catch (IOException) when (File.Exists(path))
+                    catch (FileNotFoundException) when (repair)
+                    {
+                        // The damaged entry vanished after the existence check; move into
+                        // the now free name on the next attempt.
+                        if (delay > 640) { throw; }
+                        System.Threading.Thread.Sleep(delay);
+                        continue;
+                    }
+                    catch (IOException) when (repair || File.Exists(path))
                     {
                         // Another reader or scanner may still hold the damaged entry. Retry
                         // with up to 1.27 s of backoff if the entry is still bad.
                         if (!repair) { return; }
-                        CheckCacheEntry(path);
+                        try { CheckCacheEntry(path); }
+                        catch (FileNotFoundException)
+                        {
+                            if (delay > 640) { throw; }
+                            System.Threading.Thread.Sleep(delay);
+                            continue;
+                        }
                         try
                         {
                             using (var winner = new FileStream(path, FileMode.Open, FileAccess.Read,
@@ -226,7 +240,12 @@ static class NativeCore
             }
             finally
             {
-                if (File.Exists(temporary)) { File.Delete(temporary); }
+                // A scanner may briefly lock the leftover; it must not mask the result.
+                try
+                {
+                    if (File.Exists(temporary)) { File.Delete(temporary); }
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
             }
         }
     }

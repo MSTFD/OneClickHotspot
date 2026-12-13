@@ -1,7 +1,7 @@
 // Typed Windows SDK bindings; the host does not parse native memory layouts.
 use crate::{INVALID, guarded, input, overlaps_gateway};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     mem::{offset_of, size_of},
     net::Ipv4Addr,
     ptr::{null, null_mut},
@@ -24,9 +24,30 @@ fn failure(error: u32) -> i32 {
 fn last_error() -> i32 {
     failure(unsafe { GetLastError() })
 }
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(Some(0)).collect()
+// A null-terminated UTF-16 copy of an ASCII literal, built at compile time.
+const fn ascii_wide<const N: usize>(text: &str) -> [u16; N] {
+    let bytes = text.as_bytes();
+    assert!(bytes.len() + 1 == N && bytes.is_ascii());
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < bytes.len() {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
 }
+macro_rules! wide {
+    ($text:literal) => {{
+        const TEXT: &str = $text;
+        const WIDE: [u16; TEXT.len() + 1] = ascii_wide(TEXT);
+        &WIDE
+    }};
+}
+const NET_CFG_INSTANCE_ID: &[u16] = wide!("NetCfgInstanceId");
+const IF_TYPE_VALUE: &[u16] = wide!("*IfType");
+const PHYSICAL_MEDIA_TYPE: &[u16] = wide!("*PhysicalMediaType");
+const CHARACTERISTICS: &[u16] = wide!("Characteristics");
+const SHARED_ACCESS: &[u16] = wide!("SharedAccess");
 fn string(value: &[u16]) -> String {
     String::from_utf16_lossy(&value[..value.iter().position(|c| *c == 0).unwrap_or(value.len())])
 }
@@ -46,6 +67,7 @@ pub(crate) fn copy_text<const N: usize>(destination: &mut [u16; N], value: &str)
     }
     destination[pos] = 0;
 }
+#[cfg(test)]
 pub(crate) fn guid_text(g: &GUID) -> String {
     fn hex(out: &mut [u8], bytes: &[u8]) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -63,6 +85,46 @@ pub(crate) fn guid_text(g: &GUID) -> String {
     hex(&mut text[19..23], &g.data4[..2]);
     hex(&mut text[24..], &g.data4[2..]);
     String::from_utf8(text.to_vec()).unwrap_or_default()
+}
+
+// A GUID's fields, compared without formatting it as text.
+pub(crate) type GuidKey = (u32, u16, u16, [u8; 8]);
+pub(crate) fn guid_key(guid: &GUID) -> GuidKey {
+    (guid.data1, guid.data2, guid.data3, guid.data4)
+}
+// Hex 8-4-4-4-12 in any case, with or without braces.
+pub(crate) fn parse_guid_key(text: &str) -> Option<GuidKey> {
+    let text = text.trim_matches(['{', '}']).as_bytes();
+    if text.len() != 36 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    let mut count = 0;
+    let mut i = 0;
+    while i < text.len() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if text[i] != b'-' {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        // Every group has an even length, so a pair never spans a dash.
+        let high = char::from(text[i]).to_digit(16)?;
+        let low = char::from(text[i + 1]).to_digit(16)?;
+        bytes[count] = (high * 16 + low) as u8;
+        count += 1;
+        i += 2;
+    }
+    let (data1, rest) = bytes.split_first_chunk::<4>()?;
+    let (data2, rest) = rest.split_first_chunk::<2>()?;
+    let (data3, data4) = rest.split_first_chunk::<2>()?;
+    Some((
+        u32::from_be_bytes(*data1),
+        u16::from_be_bytes(*data2),
+        u16::from_be_bytes(*data3),
+        data4.try_into().ok()?,
+    ))
 }
 
 // Win32 describes trailing arrays as [T; 1] even when a table has zero rows.
@@ -141,50 +203,73 @@ struct Interface {
 const VPN_TUNNEL: u32 = 5;
 const HARDWARE: u32 = 1;
 
+#[cfg(test)]
 pub(crate) fn classify_adapter(row: &MIB_IF_ROW2, driver: &Driver) -> (u32, u32) {
+    classify_adapter_with_buf(row, driver, &mut String::new())
+}
+
+// The text up to the first null, as string() decodes it.
+fn push_wide(out: &mut String, value: &[u16]) {
+    let end = value.iter().position(|c| *c == 0).unwrap_or(value.len());
+    out.extend(
+        char::decode_utf16(value[..end].iter().copied())
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
+    );
+}
+
+// Reuses names for the lowercase driver and interface names between rows.
+pub(crate) fn classify_adapter_with_buf(
+    row: &MIB_IF_ROW2,
+    driver: &Driver,
+    names: &mut String,
+) -> (u32, u32) {
     let hardware = row.InterfaceAndOperStatusFlags._bitfield & 1 != 0;
     if driver.service.eq_ignore_ascii_case("vwifimp")
         || (!hardware && row.Type == IF_TYPE_IEEE80211)
     {
         return (6, 2);
     }
-    let names = [
-        driver.service.as_str(),
+    let tunnel_type = |t| matches!(t, IF_TYPE_TUNNEL | IF_TYPE_PPP | IF_TYPE_PROP_VIRTUAL);
+    if row.TunnelType != 0 || tunnel_type(row.Type) || driver.if_type.is_some_and(tunnel_type) {
+        return (VPN_TUNNEL, 8);
+    }
+    names.clear();
+    for part in [
+        &driver.service,
         &driver.matching_id,
         &driver.name,
         &driver.description,
-        &string(&row.Alias),
-        &string(&row.Description),
-    ]
-    .join(" ")
-    .to_ascii_lowercase();
+    ] {
+        names.push_str(part);
+        names.push(' ');
+    }
+    push_wide(names, &row.Alias);
+    names.push(' ');
+    push_wide(names, &row.Description);
+    names.make_ascii_lowercase();
+    let names = names.as_str();
     let has = |patterns: &[&str]| patterns.iter().any(|p| names.contains(p));
-    let tunnel_type = |t| matches!(t, IF_TYPE_TUNNEL | IF_TYPE_PPP | IF_TYPE_PROP_VIRTUAL);
-    if row.TunnelType != 0
-        || tunnel_type(row.Type)
-        || driver.if_type.is_some_and(tunnel_type)
-        || has(&[
-            "wintun",
-            "wireguard",
-            "tailscale",
-            "tap0901",
-            "tap-windows",
-            "zttap",
-            "zerotier",
-            "openvpn",
-            "anyconnect",
-            "globalprotect",
-            "nordlynx",
-            "mullvad",
-            "protonvpn",
-            "proton vpn",
-            "cloudflarewarp",
-            "cloudflare warp",
-            "forti",
-        ])
-        || names
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word == "tap")
+    if has(&[
+        "wintun",
+        "wireguard",
+        "tailscale",
+        "tap0901",
+        "tap-windows",
+        "zttap",
+        "zerotier",
+        "openvpn",
+        "anyconnect",
+        "globalprotect",
+        "nordlynx",
+        "mullvad",
+        "protonvpn",
+        "proton vpn",
+        "cloudflarewarp",
+        "cloudflare warp",
+        "forti",
+    ]) || names
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "tap")
     {
         return (VPN_TUNNEL, 8);
     }
@@ -254,21 +339,37 @@ pub(crate) fn classify_adapter(row: &MIB_IF_ROW2, driver: &Driver) -> (u32, u32)
 
 fn classified_interfaces() -> Result<Vec<Interface>, i32> {
     let table = interfaces()?;
+    let rows = table.rows()?;
+    let active: HashSet<GuidKey> = rows.iter().map(|r| guid_key(&r.InterfaceGuid)).collect();
     let mut drivers = HashMap::new();
-    network_devices(|_, _, driver| {
-        if !driver.id.is_empty() {
-            drivers.insert(driver.id.clone(), driver);
-        }
+    // Only devices behind a listed interface need their names and values.
+    network_devices(|set, device| {
+        let Some(key) = driver_key(set, device) else {
+            return;
+        };
+        let Some(id) = instance_id(&key).filter(|id| active.contains(id)) else {
+            return;
+        };
+        let mut driver = Driver {
+            id: Some(id),
+            service: driver_string(set, device, &DEVPKEY_Device_Service),
+            matching_id: driver_string(set, device, &DEVPKEY_Device_MatchingDeviceId),
+            enumerator: device_property(set, device, SPDRP_ENUMERATOR_NAME),
+            ..Default::default()
+        };
+        device_names(&mut driver, set, device);
+        read_driver_values(&mut driver, &key);
+        drivers.insert(id, driver);
     })?;
     let unknown = Driver::default();
-    Ok(table
-        .rows()?
+    let mut names = String::new();
+    Ok(rows
         .iter()
         .map(|row| {
             let driver = drivers
-                .get(&guid_text(&row.InterfaceGuid))
+                .get(&guid_key(&row.InterfaceGuid))
                 .unwrap_or(&unknown);
-            let (kind, flags) = classify_adapter(row, driver);
+            let (kind, flags) = classify_adapter_with_buf(row, driver, &mut names);
             Interface {
                 adapter: AdapterKind {
                     guid: row.InterfaceGuid,
@@ -369,10 +470,18 @@ pub unsafe extern "C" fn oh_vpn_routes(gateway: *const u8, len: u32) -> i32 {
         let Ok(gateway) = (unsafe { ipv4_input(gateway, len) }) else {
             return INVALID;
         };
-        let interfaces = match classified_interfaces() {
-            Ok(rows) => rows,
+        let vpn_interfaces: Vec<(u64, u32)> = match classified_interfaces() {
+            Ok(rows) => rows
+                .iter()
+                .filter(|i| i.adapter.kind == VPN_TUNNEL)
+                .map(|i| (i.luid, i.index))
+                .collect(),
             Err(e) => return e,
         };
+        // Without a tunnel no route can be a VPN's.
+        if vpn_interfaces.is_empty() {
+            return 0;
+        }
         let table = match MibTable::read(|p| unsafe { GetIpForwardTable2(AF_INET, p) }) {
             Ok(table) => table,
             Err(e) if e == -(ERROR_NO_DATA as i32) => return 0,
@@ -383,36 +492,44 @@ pub unsafe extern "C" fn oh_vpn_routes(gateway: *const u8, len: u32) -> i32 {
             Err(e) => return e,
         };
         let mut routes = Vec::with_capacity(rows.len());
+        let mut interface_metrics = HashMap::<(u64, u32), u32>::new();
         for row in rows {
             let luid = unsafe { row.InterfaceLuid.Value };
-            let vpn_index = interfaces
+            let vpn_index = vpn_interfaces
                 .iter()
-                .find(|i| {
-                    i.adapter.kind == VPN_TUNNEL
-                        && if luid != 0 && i.luid != 0 {
-                            luid == i.luid
-                        } else {
-                            row.InterfaceIndex == i.index
-                        }
+                .find(|&&(vpn_luid, index)| {
+                    if luid != 0 && vpn_luid != 0 {
+                        luid == vpn_luid
+                    } else {
+                        row.InterfaceIndex == index
+                    }
                 })
-                .map(|i| i.index);
+                .map(|&(_, index)| index);
             let prefix = row.DestinationPrefix.PrefixLength;
+            if prefix != 0 && vpn_index.is_none() {
+                continue;
+            }
             let mut metric = u64::from(row.Metric);
             if prefix == 0 {
                 // The route table stores an offset from the interface metric.
-                let mut interface = MIB_IPINTERFACE_ROW {
-                    Family: AF_INET,
-                    InterfaceLuid: row.InterfaceLuid,
-                    InterfaceIndex: row.InterfaceIndex,
-                    ..Default::default()
+                let id = (luid, row.InterfaceIndex);
+                let interface_metric = match interface_metrics.get(&id) {
+                    Some(&value) => value,
+                    None => {
+                        let mut interface = MIB_IPINTERFACE_ROW {
+                            Family: AF_INET,
+                            InterfaceLuid: row.InterfaceLuid,
+                            InterfaceIndex: row.InterfaceIndex,
+                            ..Default::default()
+                        };
+                        let error = unsafe { GetIpInterfaceEntry(&mut interface) };
+                        if error != 0 {
+                            return failure(error);
+                        }
+                        *interface_metrics.entry(id).or_insert(interface.Metric)
+                    }
                 };
-                let error = unsafe { GetIpInterfaceEntry(&mut interface) };
-                if error != 0 {
-                    return failure(error);
-                }
-                metric += u64::from(interface.Metric);
-            } else if vpn_index.is_none() {
-                continue;
+                metric += u64::from(interface_metric);
             }
             let address = unsafe { row.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr };
             routes.push(Route {
@@ -847,7 +964,7 @@ fn driver_date(set: HDEVINFO, device: &SP_DEVINFO_DATA) -> String {
 // characteristics. Readable while the device is disabled or failed.
 #[derive(Default)]
 pub(crate) struct Driver {
-    pub id: String,
+    pub id: Option<GuidKey>,
     pub if_type: Option<u32>,
     pub medium: Option<u32>,
     pub characteristics: Option<u32>,
@@ -873,75 +990,68 @@ impl Driver {
         }
     }
 }
-fn driver(set: HDEVINFO, device: &SP_DEVINFO_DATA) -> Driver {
-    let properties = Driver {
-        service: driver_string(set, device, &DEVPKEY_Device_Service),
-        matching_id: driver_string(set, device, &DEVPKEY_Device_MatchingDeviceId),
-        enumerator: device_property(set, device, SPDRP_ENUMERATOR_NAME),
-        name: device_property(set, device, SPDRP_FRIENDLYNAME),
-        description: device_property(set, device, SPDRP_DEVICEDESC),
-        ..Default::default()
-    };
+fn device_names(driver: &mut Driver, set: HDEVINFO, device: &SP_DEVINFO_DATA) {
+    driver.name = device_property(set, device, SPDRP_FRIENDLYNAME);
+    driver.description = device_property(set, device, SPDRP_DEVICEDESC);
+}
+fn driver_key(set: HDEVINFO, device: &SP_DEVINFO_DATA) -> Option<Key> {
     let key =
         Key(unsafe { SetupDiOpenDevRegKey(set, device, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ) });
-    if key.0 == INVALID_HANDLE_VALUE {
-        return properties;
-    }
+    (key.0 != INVALID_HANDLE_VALUE).then_some(key)
+}
+fn instance_id(key: &Key) -> Option<GuidKey> {
     let mut data = [0u16; 128];
     let mut bytes = size_of_val(&data) as u32;
-    let id = if unsafe {
+    if unsafe {
         RegGetValueW(
             key.0,
             null(),
-            wide("NetCfgInstanceId").as_ptr(),
+            NET_CFG_INSTANCE_ID.as_ptr(),
             RRF_RT_REG_SZ,
             null_mut(),
             data.as_mut_ptr().cast(),
             &mut bytes,
         )
-    } == 0
+    } != 0
     {
-        string(&data).trim_matches(['{', '}']).to_ascii_lowercase()
-    } else {
-        String::new()
-    };
-    let number = |name: &str| {
-        let mut value = [0u16; 32];
-        let mut bytes = size_of_val(&value) as u32;
-        let mut kind = 0;
-        if unsafe {
-            RegGetValueW(
-                key.0,
-                null(),
-                wide(name).as_ptr(),
-                RRF_RT_REG_DWORD | RRF_RT_REG_SZ,
-                &mut kind,
-                value.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        } != 0
-        {
-            return None;
-        }
-        if kind == REG_DWORD && bytes == 4 {
-            return Some(u32::from(value[0]) | (u32::from(value[1]) << 16));
-        }
-        let text = string(&value);
-        match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => text.parse().ok(),
-        }
-    };
-    Driver {
-        id,
-        if_type: number("*IfType"),
-        medium: number("*PhysicalMediaType"),
-        characteristics: number("Characteristics"),
-        ..properties
+        return None;
+    }
+    parse_guid_key(&string(&data))
+}
+fn driver_number(key: &Key, name: &[u16]) -> Option<u32> {
+    let mut value = [0u16; 32];
+    let mut bytes = size_of_val(&value) as u32;
+    let mut kind = 0;
+    if unsafe {
+        RegGetValueW(
+            key.0,
+            null(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD | RRF_RT_REG_SZ,
+            &mut kind,
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    } != 0
+    {
+        return None;
+    }
+    if kind == REG_DWORD && bytes == 4 {
+        return Some(u32::from(value[0]) | (u32::from(value[1]) << 16));
+    }
+    let text = string(&value);
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
     }
 }
+fn read_driver_values(driver: &mut Driver, key: &Key) {
+    driver.if_type = driver_number(key, IF_TYPE_VALUE);
+    driver.medium = driver_number(key, PHYSICAL_MEDIA_TYPE);
+    driver.characteristics = driver_number(key, CHARACTERISTICS);
+}
 
-fn network_devices(mut visit: impl FnMut(HDEVINFO, &SP_DEVINFO_DATA, Driver)) -> Result<(), i32> {
+fn network_devices(mut visit: impl FnMut(HDEVINFO, &SP_DEVINFO_DATA)) -> Result<(), i32> {
     let devices = DeviceSet(unsafe {
         SetupDiGetClassDevsW(&GUID_DEVCLASS_NET, null(), null_mut(), DIGCF_PRESENT)
     });
@@ -958,7 +1068,7 @@ fn network_devices(mut visit: impl FnMut(HDEVINFO, &SP_DEVINFO_DATA, Driver)) ->
                 Err(failure(error))
             };
         }
-        visit(devices.0, &device, driver(devices.0, &device));
+        visit(devices.0, &device);
     }
     Err(-122)
 }
@@ -992,7 +1102,7 @@ fn wifi_name(name: &str) -> bool {
             .any(|p| name.contains(p))
 }
 
-fn connected_wifi() -> Vec<String> {
+fn connected_wifi() -> Vec<GuidKey> {
     let Some(handle) = WlanHandle::open() else {
         return Vec::new();
     };
@@ -1011,7 +1121,7 @@ fn connected_wifi() -> Vec<String> {
     };
     rows.iter()
         .filter(|r| r.isState == wlan_interface_state_connected)
-        .map(|r| guid_text(&r.InterfaceGuid))
+        .map(|r| guid_key(&r.InterfaceGuid))
         .collect()
 }
 
@@ -1035,21 +1145,56 @@ unsafe fn wifi_adapter(output: *mut Adapter, virtual_only: bool) -> i32 {
                             && (r.Type == IF_TYPE_IEEE80211
                                 || matches!(r.PhysicalMediumType, 1 | 9))
                     })
-                    .map(|r| guid_text(&r.InterfaceGuid)),
+                    .map(|r| guid_key(&r.InterfaceGuid)),
             );
         }
     }
     let mut selected = Adapter::default();
     let mut best = None;
-    let result = network_devices(|set, device, driver| {
-        let active = connected.contains(&driver.id);
-        let listed = active || wireless.contains(&driver.id);
+    let result = network_devices(|set, device| {
+        // Rule out devices by their cheapest properties first.
+        let service = driver_string(set, device, &DEVPKEY_Device_Service);
+        let mut named = false;
+        let mut driver;
+        let mut active = false;
+        let mut listed = false;
         if virtual_only {
-            if !driver.service.eq_ignore_ascii_case("vwifimp") {
+            if !service.eq_ignore_ascii_case("vwifimp") {
                 return;
             }
-        } else if !is_wifi(&driver, listed) {
-            return;
+            driver = Driver {
+                service,
+                ..Default::default()
+            };
+        } else {
+            // is_wifi rejects these whatever the driver key says.
+            let enumerator = device_property(set, device, SPDRP_ENUMERATOR_NAME);
+            if service.eq_ignore_ascii_case("vwifimp")
+                || service.eq_ignore_ascii_case("bthpan")
+                || enumerator.eq_ignore_ascii_case("root")
+                || enumerator.eq_ignore_ascii_case("swd")
+            {
+                return;
+            }
+            driver = Driver {
+                service,
+                enumerator,
+                ..Default::default()
+            };
+            if let Some(key) = driver_key(set, device) {
+                driver.id = instance_id(&key);
+                read_driver_values(&mut driver, &key);
+            }
+            active = driver.id.is_some_and(|id| connected.contains(&id));
+            listed = active || driver.id.is_some_and(|id| wireless.contains(&id));
+            // is_wifi reads the name only when the driver states neither type nor medium.
+            if driver.if_type.is_none() && driver.medium.is_none() && !listed {
+                device_names(&mut driver, set, device);
+                named = true;
+            }
+            if !is_wifi(&driver, listed) {
+                return;
+            }
         }
         let mut status = 0;
         let mut problem = 0;
@@ -1081,6 +1226,9 @@ unsafe fn wifi_adapter(output: *mut Adapter, virtual_only: bool) -> i32 {
         } == 0
         {
             return;
+        }
+        if !named {
+            device_names(&mut driver, set, device);
         }
         copy_text(&mut candidate.name, driver.display_name());
         copy_text(
@@ -1156,7 +1304,7 @@ fn serves_dhcp(row: &MIB_UDPROW_OWNER_PID, pid: u32, gateway: u32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn oh_ics_dhcp(gateway: u32) -> i32 {
     guarded(|| {
-        let (_service, status) = match service_status(&wide("SharedAccess"), 0) {
+        let (_service, status) = match service_status(SHARED_ACCESS, 0) {
             Ok(info) => info,
             Err(e) => return e,
         };
@@ -1494,4 +1642,267 @@ pub unsafe extern "C" fn oh_wlan_frequency(id: *const GUID) -> i32 {
             ),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guid_key_round_trips_and_rejects_malformed_text() {
+        let guids = [
+            GUID {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0; 8],
+            },
+            GUID {
+                data1: u32::MAX,
+                data2: u16::MAX,
+                data3: u16::MAX,
+                data4: [0xff; 8],
+            },
+            GUID {
+                data1: 0x0123_4567,
+                data2: 0x89ab,
+                data3: 0xcdef,
+                data4: [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe],
+            },
+            GUID {
+                data1: 1,
+                data2: 2,
+                data3: 3,
+                data4: [4, 5, 6, 7, 8, 9, 10, 11],
+            },
+        ];
+        for guid in guids {
+            let text = guid_text(&guid);
+            let key = guid_key(&guid);
+            assert_eq!(parse_guid_key(&text), Some(key));
+            assert_eq!(parse_guid_key(&text.to_ascii_uppercase()), Some(key));
+            assert_eq!(parse_guid_key(&format!("{{{text}}}")), Some(key));
+            assert_eq!(
+                parse_guid_key(&format!("{{{}}}", text.to_ascii_uppercase())),
+                Some(key)
+            );
+        }
+        let mixed = "{01234567-89Ab-CdEf-1032-547698bAdCfE}";
+        assert_eq!(
+            parse_guid_key(mixed),
+            Some((
+                0x0123_4567,
+                0x89ab,
+                0xcdef,
+                [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]
+            ))
+        );
+
+        for invalid in [
+            "",
+            "{}",
+            "01234567-89ab-cdef-1032-547698badcf",
+            "01234567-89ab-cdef-1032-547698badcfe0",
+            "0123456789ab-cdef-1032-547698badcfe",
+            "01234567_89ab-cdef-1032-547698badcfe",
+            "0123456-789ab-cdef-1032-547698badcfe",
+            "01234567-89ab-cdef-1032-547698badcfg",
+            "01234567-89ab-cdef-1032-547698badc\u{00e9}",
+            "01234567-89ab-cdef-1032-547698ba dcfe",
+        ] {
+            assert_eq!(parse_guid_key(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn classify_adapter_with_buf_does_not_leak_across_reused_buffer_and_covers_fast_paths() {
+        let mut buf = String::new();
+        let mut physical_eth = MIB_IF_ROW2 {
+            Type: IF_TYPE_ETHERNET_CSMACD,
+            ..Default::default()
+        };
+        physical_eth.InterfaceAndOperStatusFlags._bitfield = 1;
+        let eth_driver = Driver {
+            service: "e1dexpress".into(),
+            description: "Intel(R) Ethernet Connection".into(),
+            characteristics: Some(NCF_PHYSICAL),
+            ..Default::default()
+        };
+
+        let mut vpn_row = MIB_IF_ROW2 {
+            Type: IF_TYPE_ETHERNET_CSMACD,
+            ..Default::default()
+        };
+        vpn_row.InterfaceAndOperStatusFlags._bitfield = 1;
+        copy_text(&mut vpn_row.Alias, "Tailscale Tunnel");
+        copy_text(&mut vpn_row.Description, "Wintun Userspace Tunnel");
+        let vpn_driver = Driver {
+            service: "wireguard".into(),
+            matching_id: "root\\tap0901".into(),
+            name: "WireGuard Tunnel".into(),
+            description: "OpenVPN TAP-Windows6".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_adapter_with_buf(&vpn_row, &vpn_driver, &mut buf),
+            (VPN_TUNNEL, 8)
+        );
+        // Clean physical Ethernet and Wi-Fi rows reusing the same buffer must remain physical.
+        assert_eq!(
+            classify_adapter_with_buf(&physical_eth, &eth_driver, &mut buf),
+            (1, HARDWARE)
+        );
+        let mut physical_wifi = MIB_IF_ROW2 {
+            Type: IF_TYPE_IEEE80211,
+            ..Default::default()
+        };
+        physical_wifi.InterfaceAndOperStatusFlags._bitfield = 1;
+        let wifi_driver = Driver {
+            service: "Netwtw14".into(),
+            if_type: Some(IF_TYPE_IEEE80211),
+            characteristics: Some(NCF_PHYSICAL),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_adapter_with_buf(&vpn_row, &vpn_driver, &mut buf),
+            (VPN_TUNNEL, 8)
+        );
+        assert_eq!(
+            classify_adapter_with_buf(&physical_wifi, &wifi_driver, &mut buf),
+            (1, HARDWARE)
+        );
+
+        // Integer tunnel fast-paths return (5, 8) without inspecting names.
+        for t in [IF_TYPE_TUNNEL, IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL] {
+            let mut r = physical_eth;
+            r.Type = t;
+            assert_eq!(classify_adapter_with_buf(&r, &eth_driver, &mut buf), (5, 8));
+            let mut d = Driver {
+                if_type: Some(t),
+                ..Default::default()
+            };
+            assert_eq!(
+                classify_adapter_with_buf(&physical_eth, &d, &mut buf),
+                (5, 8)
+            );
+            d.if_type = None;
+        }
+        let mut tunnel_row = physical_eth;
+        tunnel_row.TunnelType = 1;
+        assert_eq!(
+            classify_adapter_with_buf(&tunnel_row, &eth_driver, &mut buf),
+            (5, 8)
+        );
+
+        // vwifimp and non-hardware 802.11 take precedence even over tunnel types.
+        let vwifimp = Driver {
+            service: "vwifimp".into(),
+            if_type: Some(IF_TYPE_TUNNEL),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_adapter_with_buf(&tunnel_row, &vwifimp, &mut buf),
+            (6, 2)
+        );
+        let mut soft_wifi = MIB_IF_ROW2 {
+            Type: IF_TYPE_IEEE80211,
+            TunnelType: 1,
+            ..Default::default()
+        };
+        soft_wifi.InterfaceAndOperStatusFlags._bitfield = 0;
+        assert_eq!(
+            classify_adapter_with_buf(&soft_wifi, &Driver::default(), &mut buf),
+            (6, 2)
+        );
+
+        // bthpan -> (2, 1), vms_mp external -> (3, 1), vms_mp local -> (4, 4).
+        let bthpan = Driver {
+            service: "bthpan".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_adapter_with_buf(&physical_eth, &bthpan, &mut buf),
+            (2, HARDWARE)
+        );
+        let vms = Driver {
+            service: "vms_mp".into(),
+            ..Default::default()
+        };
+        let mut ext_row = physical_eth;
+        copy_text(&mut ext_row.Alias, "vEthernet (External)");
+        assert_eq!(
+            classify_adapter_with_buf(&ext_row, &vms, &mut buf),
+            (3, HARDWARE)
+        );
+        let mut local_row = physical_eth;
+        copy_text(&mut local_row.Alias, "vEthernet (Default Switch)");
+        assert_eq!(
+            classify_adapter_with_buf(&local_row, &vms, &mut buf),
+            (4, 4)
+        );
+    }
+
+    #[test]
+    fn vpn_route_flags_evaluates_empty_defaults_split_halves_and_gateway_overlap() {
+        let gateway = Ipv4Addr::new(192, 168, 137, 1);
+        let mk = |ip: &str, prefix, metric, vpn_index| Route {
+            network: ip.parse().unwrap(),
+            prefix,
+            metric,
+            vpn_index,
+        };
+        assert_eq!(vpn_route_flags(gateway, std::iter::empty()), 0);
+        assert_eq!(
+            vpn_route_flags(
+                gateway,
+                [mk("0.0.0.0", 0, 10, None), mk("0.0.0.0", 0, 50, Some(3))]
+            ),
+            0
+        );
+        assert_eq!(
+            vpn_route_flags(
+                gateway,
+                [mk("0.0.0.0", 0, 50, None), mk("0.0.0.0", 0, 10, Some(3))]
+            ),
+            1
+        );
+        // Split /1 routes on the same VPN interface override a lower-metric non-VPN default.
+        assert_eq!(
+            vpn_route_flags(
+                gateway,
+                [
+                    mk("0.0.0.0", 0, 1, None),
+                    mk("0.0.0.0", 1, 20, Some(7)),
+                    mk("128.0.0.0", 1, 20, Some(7)),
+                ]
+            ),
+            1
+        );
+        // Split /1 routes on different VPN interfaces do not count as a full tunnel.
+        assert_eq!(
+            vpn_route_flags(
+                gateway,
+                [
+                    mk("0.0.0.0", 1, 20, Some(7)),
+                    mk("128.0.0.0", 1, 20, Some(8)),
+                ]
+            ),
+            0
+        );
+        // Overlapping hotspot gateway subnet sets bit 1 (value 2), combined with default -> 3.
+        assert_eq!(
+            vpn_route_flags(gateway, [mk("192.168.136.0", 23, 15, Some(7))]),
+            2
+        );
+        assert_eq!(
+            vpn_route_flags(
+                gateway,
+                [
+                    mk("192.168.137.0", 24, 15, Some(7)),
+                    mk("0.0.0.0", 0, 5, Some(7)),
+                ]
+            ),
+            3
+        );
+    }
 }

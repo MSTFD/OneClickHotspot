@@ -1444,4 +1444,294 @@ public class OptimizationTests
         Assert.Same(sources.Descriptions, next.Descriptions);
         Assert.Equal((2, 1), (reads.KindReads, reads.DescriptionReads));
     }
+
+    // --- 11. Adversarial regression tests for log export, redaction, bundle, and cache reuse ---
+
+    [Fact]
+    public void ExportEventsHandlesBomsLineEndingsCalendarValidationUnicodeAndBoundaries()
+    {
+        const string nonAsciiName = "Wi\u2011Fi \u00E9";
+        var checks = new[]
+        {
+            new Check { Name = "X", Verdict = Verdict.Fail, Text = "Problem." },
+            new Check { Name = nonAsciiName, Verdict = Verdict.Warn, Text = "Warn." }
+        };
+
+        string validLines = string.Concat(
+            "2024-02-29 23:59:59  Status: On\r\n",
+            "2026-01-01 00:00:00  Status: Off\n",
+            "2026-01-01 00:00:01  Started One Click Hotspot version 1.3.7-\u00E9\r",
+            "2026-01-01 00:00:02  Fix for " + nonAsciiName + ": done.\n",
+            "2026-01-01 00:00:03  Fix for " + nonAsciiName + ": see the window for details.\r\n",
+            "2026-01-01 00:00:04  Diagnose: Problem: " + nonAsciiName + "; Warning: " + nonAsciiName + ".\n",
+            "2026-01-01 00:00:05  Diagnose: Problem: X.\n");
+
+        string invalidLines = string.Concat(
+            "2023-02-29 12:00:00  Status: On\n",
+            "2026-04-31 12:00:00  Status: On\n",
+            "2026-13-01 12:00:00  Status: On\n",
+            "2026-01-01 24:00:00  Status: On\n",
+            "0000-01-01 00:00:00  Status: On\n",
+            "\u0662\u0660\u0662\u0666-01-01 00:00:00  Status: On\n",
+            "2026-01-01 0\u0660:00:00  Status: On\n",
+            "2026-01-01 00:00:00  Diagnose: .\n",
+            "2026-01-01 00:00:00  Diagnose: Problem: X; .\n",
+            "2026-01-01 00:00:00  Diagnose: Problem: X;.\n",
+            "2026-01-01 00:00:00  Status: On"); // incomplete trailing line without \n
+
+        string expected = string.Join(Environment.NewLine,
+            "2024-02-29 23:59:59  Status: On",
+            "2026-01-01 00:00:00  Status: Off",
+            "2026-01-01 00:00:01  Application started.",
+            "2026-01-01 00:00:02  Fix for " + nonAsciiName + ": done.",
+            "2026-01-01 00:00:03  Fix for " + nonAsciiName + ": see the window for details.",
+            "2026-01-01 00:00:04  Diagnose: Problem: " + nonAsciiName + "; Warning: " + nonAsciiName + ".",
+            "2026-01-01 00:00:05  Diagnose: Problem: X.") + Environment.NewLine;
+
+        string payload = validLines + invalidLines;
+        var encodings = new Encoding[]
+        {
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: true),
+            new UnicodeEncoding(bigEndian: false, byteOrderMark: true),
+            new UnicodeEncoding(bigEndian: true, byteOrderMark: true),
+            new UTF32Encoding(bigEndian: true, byteOrderMark: true)
+        };
+        foreach (var encoding in encodings)
+        {
+            byte[] preamble = encoding.GetPreamble();
+            byte[] body = encoding.GetBytes(payload);
+            byte[] bytes = new byte[preamble.Length + body.Length];
+            Buffer.BlockCopy(preamble, 0, bytes, 0, preamble.Length);
+            Buffer.BlockCopy(body, 0, bytes, preamble.Length, body.Length);
+            Assert.Equal(expected, Support.ExportEvents(bytes, checks));
+        }
+
+        // Multi-byte UTF-8 line length checks are in UTF-16 code units (<= 2048 accepted, 2049 rejected).
+        // "2026-01-01 00:00:00  " (21) + "Fix for " (8) + name + ": done." (7) = 36 + name.Length.
+        string exactName = new string('\u00E9', 2012);
+        string overName = new string('\u00E9', 2013);
+        string surrogateName = new string('\u00E9', 2010) + "\U0001F4F6"; // +2 UTF-16 code units = 2012
+        var boundaryChecks = new[]
+        {
+            new Check { Name = exactName, Verdict = Verdict.Pass, Text = "OK." },
+            new Check { Name = overName, Verdict = Verdict.Pass, Text = "OK." },
+            new Check { Name = surrogateName, Verdict = Verdict.Pass, Text = "OK." }
+        };
+        string boundaryLog =
+            "2026-01-01 00:00:00  Fix for " + exactName + ": done.\n" +
+            "2026-01-01 00:00:01  Fix for " + overName + ": done.\n" +
+            "2026-01-01 00:00:02  Fix for " + surrogateName + ": done.\n";
+        string boundaryExport = Support.ExportEvents(Encoding.UTF8.GetBytes(boundaryLog), boundaryChecks);
+        Assert.Contains("Fix for " + exactName + ": done.", boundaryExport);
+        Assert.DoesNotContain(overName, boundaryExport);
+        Assert.Contains("Fix for " + surrogateName + ": done.", boundaryExport);
+    }
+
+    [Fact]
+    public void ExportEventsAllocatesUnderBoundForHalfMegabyteLog()
+    {
+        var checks = new[] { new Check { Name = "Wi-Fi", Verdict = Verdict.Fail, Text = "Fail." } };
+        var sample = string.Concat(
+            "2026-01-01 12:00:00  Started One Click Hotspot version 1.3.7\r\n",
+            "2026-01-01 12:00:01  Status: On\r\n",
+            "2026-01-01 12:00:02  Diagnose: Problem: Wi-Fi.\r\n",
+            "2026-01-01 12:00:03  Unrecognized raw line with secret SSID and passphrase\r\n");
+        var builder = new StringBuilder(520 * 1024);
+        while (builder.Length < 512 * 1024)
+        {
+            builder.Append(sample);
+        }
+        byte[] log = Encoding.UTF8.GetBytes(builder.ToString());
+        Assert.True(log.Length >= 512 * 1024);
+
+        // Warm up static helpers and hash sets before measuring allocations.
+        string warm = Support.ExportEvents(Encoding.UTF8.GetBytes(sample), checks);
+        Assert.NotEmpty(warm);
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        string exported = Support.ExportEvents(log, checks);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Contains("Application started.", exported);
+        Assert.Contains("Status: On", exported);
+        Assert.Contains("Diagnose: Problem: Wi-Fi.", exported);
+        Assert.DoesNotContain("Unrecognized raw line", exported);
+        Assert.InRange(allocated, 1L, 2_500_000L);
+    }
+
+    [Fact]
+    public void RedactDeduplicatesNamesHandlesOverlapsAndResistsRegexCacheEviction()
+    {
+        // Duplicate "network" must not double-redact into "[[network name] name]".
+        Assert.Equal("Joined [network name] today.",
+            Support.Redact("Joined network today.", new[] { "network", "network", "AbsentNet" }, null));
+
+        // Substring overlap: longest matches first without leaving suffixes or breaking whole words.
+        Assert.Equal("[network name] [network name] MyCorpGuest CorpCorp",
+            Support.Redact("CorpGuest Corp MyCorpGuest CorpCorp", new[] { "Corp", "CorpGuest" }, null));
+
+        // Punctuation-edged names and absent names.
+        Assert.Equal("at [network name]x and [network name].",
+            Support.Redact("at (Lab)!x and !Edge!.", new[] { "(Lab)!", "!Edge!", "MissingName" }, null));
+
+        // Unicode digits in IPv4 are masked just like ASCII octets (1-2 digit Unicode octets
+        // and trailing Unicode digits after ASCII 1/2).
+        Assert.Equal("addr [IPv4 address] and [IPv4 address]",
+            Support.Redact("addr \u0661\u0660.\u0662\u0660.\u0663\u0660.\u0664\u0660 and 1\u0669\u0662.1\u0666\u0668.\u0661.\u0661",
+                Array.Empty<string>(), null));
+
+        // More than 25 distinct matched network names must not evict static MAC/IPv4/IPv6 regexes.
+        var manyNames = Enumerable.Range(1, 30).Select(i => "GuestNet" + i).ToArray();
+        string text = string.Join(" ", manyNames) +
+            " mac=aa:bb:cc:dd:ee:ff ip4=192.168.137.42 ip6=fe80::1234:5678%5 time=12:34:56 version 1.3.7.0";
+        string redacted = Support.Redact(text, manyNames, null);
+        foreach (string name in manyNames)
+        {
+            Assert.DoesNotContain(name, redacted);
+        }
+        Assert.Contains("[MAC address]", redacted);
+        Assert.Contains("[IPv4 address]", redacted);
+        Assert.Contains("[IPv6 address]", redacted);
+        Assert.Contains("12:34:56", redacted);
+        Assert.Contains("version 1.3.7.0", redacted);
+        Assert.DoesNotContain("aa:bb:cc:dd:ee:ff", redacted);
+        Assert.DoesNotContain("192.168.137.42", redacted);
+        Assert.DoesNotContain("fe80::1234:5678%5", redacted);
+    }
+
+    [Fact]
+    public void WriteBundleMatchesThirdPartyNoticesByteForByteAndRedactsAllTextEntries()
+    {
+        string dir = TempDir();
+        try
+        {
+            var os = SyntheticWindows(dir);
+            os.SourceList.Add(new SourceInfo
+            {
+                Id = "{wifi-src}",
+                Name = "SourceCafe",
+                Description = "Wi-Fi",
+                IanaType = 71,
+                Hardware = true,
+                Internet = true
+            });
+            File.WriteAllText(Path.Combine(dir, Support.OldLogName),
+                "2026-01-01 08:00:00  Status: On\r\n" +
+                "2026-01-01 08:00:01  Old raw " + os.Ap.Passphrase + " SourceCafe\r\n");
+            File.WriteAllText(Path.Combine(dir, Support.LogName),
+                "2026-01-01 09:00:00  Diagnose: Problem: " + os.Ap.Ssid + ".\r\n" +
+                "2026-01-01 09:00:01  Status: Off\r\n");
+
+            var checks = new[]
+            {
+                new Check
+                {
+                    Name = os.Ap.Ssid,
+                    Verdict = Verdict.Fail,
+                    Text = "Seen " + os.Ap.Ssid + " pass " + os.Ap.Passphrase +
+                        " via SourceCafe at 192.168.137.55 aa:bb:cc:dd:ee:ff fe80::1%2."
+                }
+            };
+            string zipPath = Path.Combine(dir, "bundle.zip");
+            Support.WriteBundle(zipPath, os, checks, new[] { "SeenGuest", "SeenGuest" });
+
+            byte[] expectedNotices = File.ReadAllBytes(
+                Path.Combine(ReleaseMetadataTests.RepositoryRoot(), "docs", "THIRD-PARTY-NOTICES.txt"));
+            using (var zip = ZipFile.OpenRead(zipPath))
+            {
+                var notices = zip.GetEntry("THIRD-PARTY-NOTICES.txt");
+                Assert.NotNull(notices);
+                using (var raw = new MemoryStream())
+                using (var stream = notices.Open())
+                {
+                    stream.CopyTo(raw);
+                    Assert.Equal(expectedNotices, raw.ToArray());
+                }
+
+                foreach (string name in new[] { "about.txt", "diagnostics.txt", Support.OldLogName, Support.LogName })
+                {
+                    var entry = zip.GetEntry(name);
+                    Assert.NotNull(entry);
+                    using (var reader = new StreamReader(entry.Open()))
+                    {
+                        string content = reader.ReadToEnd();
+                        Assert.DoesNotContain(os.Ap.Ssid, content);
+                        Assert.DoesNotContain(os.Ap.Passphrase, content);
+                        Assert.DoesNotContain("SourceCafe", content);
+                        Assert.DoesNotContain("192.168.137.55", content);
+                        Assert.DoesNotContain("aa:bb:cc:dd:ee:ff", content);
+                        Assert.DoesNotContain("fe80::1%2", content);
+                    }
+                }
+            }
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void AdapterMetadataCacheReusesWarmKindsForInterfacesAndRefreshesAfterClearOrEpoch()
+    {
+        var reads = new AdapterReads();
+        // Interfaces path: kindsOnly = true (readDescriptions == null).
+        var first = reads.Read(kindsOnly: true);
+        Assert.Null(first.Descriptions);
+        Assert.Equal((1, 0), (reads.KindReads, reads.DescriptionReads));
+
+        // Second Interfaces call on the same epoch reuses cached Kinds without calling readKinds again.
+        var second = reads.Read(kindsOnly: true);
+        Assert.Same(first.Kinds, second.Kinds);
+        Assert.Null(second.Descriptions);
+        Assert.Equal((1, 0), (reads.KindReads, reads.DescriptionReads));
+
+        // Sources path populates Descriptions while still reusing the warm Kinds entry.
+        var sources = reads.Read(kindsOnly: false);
+        Assert.Same(first.Kinds, sources.Kinds);
+        Assert.Equal((1, 1), (reads.KindReads, reads.DescriptionReads));
+
+        // Clear() invalidates cached Kinds and forces a refresh on next Interfaces call.
+        reads.Clear();
+        var afterClear = reads.Read(kindsOnly: true);
+        Assert.NotSame(first.Kinds, afterClear.Kinds);
+        Assert.Equal((2, 1), (reads.KindReads, reads.DescriptionReads));
+
+        // Epoch increment also invalidates cached Kinds and forces a refresh.
+        reads.Epoch++;
+        var afterEpoch = reads.Read(kindsOnly: true);
+        Assert.NotSame(afterClear.Kinds, afterEpoch.Kinds);
+        Assert.Equal((3, 1), (reads.KindReads, reads.DescriptionReads));
+
+        // Verify WindowsPlatform wires AdapterMetadataCache for Interfaces without mutating live OS.
+        var os = new WindowsPlatform();
+        var cache = Field<AdapterMetadataCache>(os, "adapterCache");
+        var epochMethod = typeof(WindowsPlatform).GetMethod("Epoch",
+            BindingFlags.NonPublic | BindingFlags.Instance);
+        var forgetMethod = typeof(WindowsPlatform).GetMethod("Forget",
+            BindingFlags.NonPublic | BindingFlags.Instance);
+        var kindsField = typeof(AdapterMetadataCache).GetField("kinds",
+            BindingFlags.NonPublic | BindingFlags.Instance);
+        var descriptionsField = typeof(AdapterMetadataCache).GetField("descriptions",
+            BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert.NotNull(epochMethod);
+        Assert.NotNull(forgetMethod);
+        Assert.NotNull(kindsField);
+        Assert.NotNull(descriptionsField);
+
+        var initialList = os.Interfaces("192.168.137.1");
+        Assert.NotNull(initialList);
+        long epochBefore = (long)epochMethod.Invoke(os, null);
+        object cachedKinds = kindsField.GetValue(cache);
+        Assert.Null(descriptionsField.GetValue(cache));
+
+        var secondList = os.Interfaces("192.168.137.1");
+        Assert.NotNull(secondList);
+        long epochAfter = (long)epochMethod.Invoke(os, null);
+        if (epochAfter == epochBefore && cachedKinds != null)
+        {
+            Assert.Same(cachedKinds, kindsField.GetValue(cache));
+        }
+
+        forgetMethod.Invoke(os, null);
+        Assert.Equal(epochAfter + 1, (long)epochMethod.Invoke(os, null));
+        Assert.Null(kindsField.GetValue(cache));
+    }
 }

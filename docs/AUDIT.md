@@ -1,5 +1,33 @@
 # Freeware implementation notes
 
+## Version 1.3.8 review
+
+- **Support export, redaction and bundle compression (`Support`):** replaces per-line
+  `StreamReader.ReadLine()`, `DateTime.TryParseExact()`, and `String.Split()` filtering in
+  `ExportEvents` with a UTF-8 `ByteSlice` scanner and allocation-free timestamp/diagnose parsing
+  (keeping BOM and non-ASCII parity; `-59.5%` calling-thread allocations on a 512 KiB log).
+  Deduplicates network names across `Redact` and `WriteBundle`, skips non-present names, hoists
+  constant MAC/IPv4/IPv6 `Regex` instances, and switches `WriteBundle` ZIP entries to
+  `CompressionLevel.Fastest` with a 32 KiB notices buffer (`-53.7%` full export and `-31.7%` empty
+  export allocations) while keeping full redaction and `MOVEFILE_WRITE_THROUGH` intact.
+- **Native Windows scan fast paths (`native/src/windows.rs`, `WindowsPlatform`):** replaces runtime
+  `wide(...)` allocations for fixed registry/service names with compile-time UTF-16 slices,
+  compares adapters via binary `GuidKey`/`parse_guid_key`, filters `SetupDi` properties by active
+  interface GUIDs, short-circuits integer tunnel types and prunes non-matching Wi-Fi devices early,
+  reuses a single lowercase scratch buffer in `classify_adapter_with_buf`, and short-circuits empty
+  VPN route scans plus caches `GetIpInterfaceEntry` metrics in `oh_vpn_routes` (preserving ABI 4).
+  Reuses `AdapterMetadataCache` in `WindowsPlatform.Interfaces`, formats GUID keys once in
+  `Descriptions()`, and caches `WindowsPlatform.IsAdmin()` in a `Lazy<bool>`.
+- **DPI layout batching and paint churn (`DpiForm`, `HotspotForm`, `DiagnoseForm`, `Artwork`):**
+  adds nested `LayoutBatch.Tree` and `DpiForm.IsScalingDpi` batching on `HotspotForm` (`-40.0%` DPI
+  scaling allocations and ~`20%` faster DPI transitions), keeps targeted `PauseDpiLayout` on
+  `DiagnoseForm` (`393,736 B`) while batching `Theme.Apply(list)` inside `DiagnoseForm.Run`
+  (`-15.9%` dialog open allocations), caches `DetectVariableFont()`, caches the pixel-sized
+  `Artwork.Glyph` font (cleared in `Theme.Reset()`), and reuses `ChoiceBox`'s chevron array.
+- **Native cache repair hardening (`NativeCore.ExtractCore`):** guards `.tmp` cleanup in `finally`
+  against transient scanner locks and retries via `FileNotFoundException` if a damaged
+  `hotspot_core.dll` vanishes mid-repair, while still failing fast on reparse points.
+
 ## Version 1.3.7 review
 
 - **Layout batching and DPI resilience (`HotspotForm`, `DiagnoseForm`, `DpiForm`):** batches nested
