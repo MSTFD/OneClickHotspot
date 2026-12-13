@@ -1998,7 +1998,10 @@ sealed class HotspotForm : DpiForm
             try
             {
                 // A read only: no single-instance mutex, native library or window.
-                var info = new WindowsPlatform().Tether();
+                var read = Task.Run(new WindowsPlatform().Tether);
+                if (!read.Wait(30000))
+                    throw new System.TimeoutException("Windows didn't answer within 30 s.");
+                var info = read.Result;
                 var status = info.State == TetherState.On ? HotspotStatus.On :
                     info.State == TetherState.Off ? HotspotStatus.Off :
                     info.State == TetherState.Transition ? HotspotStatus.Starting :
@@ -5031,13 +5034,16 @@ sealed class HotspotController
     // reconnecting. Null when none came, or the user turned the hotspot off meanwhile.
     async Task<SourceInfo> Source()
     {
+        const int interval = 2000;
         long end = clock.Ms + (Interactive ? InternetWaitMs : 0);
-        while (true)
+        // Also limit attempts if the monotonic timer stalls during a resume.
+        for (int retries = InternetWaitMs / interval; ; retries--)
         {
             if (AutoOffExpiredBeforeStart()) { return null; }
             var (sources, source) = await ReadSources();
             if (AutoOffExpiredBeforeStart()) { return null; }
-            if (source != null || !Wanted || clock.Ms >= end)
+            long remaining = end - clock.Ms;
+            if (source != null || !Wanted || remaining <= 0 || retries == 0)
             {
                 WaitSeconds = 0;
                 if (source == null && Wanted)
@@ -5051,9 +5057,9 @@ sealed class HotspotController
                 }
                 return Wanted ? source : null;
             }
-            WaitSeconds = (int)((end - clock.Ms + 999) / 1000);
+            WaitSeconds = (int)((remaining + 999) / 1000);
             Update();
-            await clock.Delay(2000);
+            await clock.Delay(interval);
         }
     }
 
@@ -5512,7 +5518,7 @@ static class Diagnostics
         {
             // The check that needs it reports it.
         }
-        return await os.ReadAsync(() =>
+        var completed = await os.ReadAsync(() =>
         {
             var tether = os.Tether();
             var clients = new Lazy<IReadOnlyList<ClientInfo>>(() =>
@@ -5590,16 +5596,16 @@ static class Diagnostics
                     check.Share = shared.Value;
                 }
             }
-            if (ap.IsValueCreated)
-            {
-                names?.Add(ap.Value.Ssid);
-            }
-            if (sources.IsValueCreated)
-            {
-                names?.AddRange(sources.Value.Where(Support.Named).Select(s => s.Name));
-            }
             return checks;
         }, 120000);
+        // A timed-out worker may still be inside a driver. Only the caller
+        // publishes names, together with the checks from the completed run.
+        if (ap.IsValueCreated) { names?.Add(ap.Value.Ssid); }
+        if (sources.IsValueCreated)
+        {
+            names?.AddRange(sources.Value.Where(Support.Named).Select(s => s.Name));
+        }
+        return completed;
     }
 
     // 1. Missing, turned off in Device Manager (code 22), or failed (any other code).
@@ -6744,9 +6750,26 @@ sealed class WindowsPlatform : IWindows
         return platform;
     }
 
-    // A read that hangs, as while a driver resets, is given up on; its thread is left.
+    // Polling, the settings fields, and diagnostics can overlap. A synchronous
+    // Windows call keeps its slot until it returns, even if its caller gave up.
+    readonly System.Threading.SemaphoreSlim reads = new System.Threading.SemaphoreSlim(8, 8);
+
     public Task<T> ReadAsync<T>(Func<T> read, int milliseconds = 30000) =>
-        Wait.Within(token => Task.Run(read), milliseconds, "Reading from Windows");
+        Wait.Within(token =>
+        {
+            if (!reads.Wait(0))
+                throw new System.TimeoutException("Windows is still processing earlier requests. Try again shortly.");
+            // Schedule without a cancellation token so the finally always runs.
+            return Task.Run(() =>
+            {
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    return read();
+                }
+                finally { reads.Release(); }
+            });
+        }, milliseconds, "Reading from Windows");
     const string ApConfig =
         "Windows.Networking.NetworkOperators.NetworkOperatorTetheringAccessPointConfiguration";
     readonly Dictionary<string, NetworkOperatorTetheringManager> managers =

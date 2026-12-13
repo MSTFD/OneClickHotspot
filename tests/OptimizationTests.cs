@@ -16,6 +16,61 @@ using static WinFormsCollection;
 [Collection("WinForms")]
 public class OptimizationTests
 {
+    [Fact]
+    public async Task AbandonedDiagnosisCannotAppendNamesAfterTimeout()
+    {
+        var os = SyntheticWindows();
+        var controller = new HotspotController(os, new FakeClock());
+        var names = new List<string> { "previous" };
+        os.AbandonReads = true;
+        await Assert.ThrowsAsync<System.TimeoutException>(() =>
+            Diagnostics.Run(os, controller, false, names));
+        await os.Abandoned;
+        Assert.Equal(new[] { "previous" }, names);
+    }
+
+    [Fact]
+    public async Task WindowsReadLimitSurvivesTimeoutAndReleasesWhenWorkerReturns()
+    {
+        var os = new WindowsPlatform();
+        using var gate = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returned = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int extra = 0;
+        var slow = os.ReadAsync(() =>
+        {
+            entered.SetResult(true);
+            try { return gate.Wait(20000); }
+            finally { returned.SetResult(true); }
+        }, 1000);
+        var pending = new List<Task<bool>>();
+        try
+        {
+            await Assert.ThrowsAsync<System.TimeoutException>(() => slow);
+            Assert.True(entered.Task.IsCompleted);
+            // One stuck driver must leave room for independent work.
+            Assert.Equal(42, await os.ReadAsync(() => 42));
+            for (int i = 0; i < 7; i++)
+                pending.Add(os.ReadAsync(() => gate.Wait(20000)));
+            for (int i = 0; i < 16; i++)
+            {
+                var refused = os.ReadAsync(() => Interlocked.Increment(ref extra));
+                Assert.True(refused.IsFaulted);
+                await Assert.ThrowsAsync<System.TimeoutException>(() => refused);
+            }
+            Assert.Equal(0, extra);
+        }
+        finally
+        {
+            gate.Set();
+            await Task.WhenAll(pending);
+        }
+        await returned.Task;
+        for (int i = 0; i < 10; i++)
+            await Assert.ThrowsAsync<IOException>(() => os.ReadAsync<int>(() => throw new IOException()));
+        Assert.Equal(42, await os.ReadAsync(() => 42));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
