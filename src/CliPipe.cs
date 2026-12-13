@@ -395,6 +395,19 @@ internal sealed class LocalCommandPipe : IDisposable
         }
     }
 
+    // IsConnected alone remains true until the next I/O. A zero-length peek
+    // on our overlapped handle checks for a caller that closed while the UI
+    // was busy, without consuming another command or waiting for more bytes.
+    internal bool CallerWaiting()
+    {
+        try
+        {
+            return Volatile.Read(ref disposed) == 0 && stream.IsConnected &&
+                PeekNamedPipe(stream.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        }
+        catch (InvalidOperationException) { return false; }
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0)
@@ -775,4 +788,10 @@ internal sealed class LocalCommandPipe : IDisposable
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     static extern bool DisconnectNamedPipe(SafePipeHandle hNamedPipe);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool PeekNamedPipe(SafePipeHandle handle, IntPtr buffer, uint size,
+        IntPtr read, IntPtr available, IntPtr left);
 }

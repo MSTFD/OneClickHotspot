@@ -555,7 +555,8 @@ sealed class HotspotForm : DpiForm
                 try
                 {
                     done.TrySetResult(IsDisposed || exiting || saving || hotspot.Busy ||
-                        age.ElapsedMilliseconds >= LocalCommandPipe.CommandTimeoutMs ?
+                        age.ElapsedMilliseconds >= LocalCommandPipe.CommandTimeoutMs ||
+                        commandPipe?.CallerWaiting() != true ?
                         LocalCommandPipe.ReplyBusy : await hotspot.RunHeadlessCommand(cmd));
                 }
                 catch (Exception)
