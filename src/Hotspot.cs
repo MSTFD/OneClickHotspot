@@ -106,7 +106,7 @@ sealed class HotspotForm : DpiForm
     string shownMessage = "";
     // The state screen readers were last told.
     string announced;
-    string[] clientRows = Array.Empty<string>();
+    bool sizingQueued;
     bool? stacked;
     // The state the banner shows.
     Verdict shown = Verdict.Skipped;
@@ -392,17 +392,18 @@ sealed class HotspotForm : DpiForm
         deviceMenu.Opening += (s, e) => e.Cancel = clients.SelectedItems.Count == 0;
         deviceMenu.HandleCreated += (s, e) => Theme.Apply(deviceMenu);
         clients.ContextMenuStrip = deviceMenu;
-        // Size columns after the list's vertical scrollbar has settled.
+        // The scrollbar may change several times during a resize. Measure the final width.
+        clients.HandleDestroyed += (s, e) => sizingQueued = false;
         clients.ClientSizeChanged += (s, e) =>
         {
-            if (clients.IsHandleCreated)
+            if (!clients.IsHandleCreated) { SizeColumns(); return; }
+            if (sizingQueued) { return; }
+            sizingQueued = true;
+            clients.BeginInvoke(new Action(() =>
             {
-                clients.BeginInvoke(new Action(SizeColumns));
-            }
-            else
-            {
-                SizeColumns();
-            }
+                try { SizeColumns(); }
+                finally { sizingQueued = false; }
+            }));
         };
         devices.Controls.Add(clients);
         UiLayout.Text(removeNote, "To remove every device, generate a new password and save.");
@@ -938,9 +939,13 @@ sealed class HotspotForm : DpiForm
             // Too narrow for both: they share what's left in proportion.
             address = (width - name) * address / (address + mac);
         }
-        clients.Columns[0].Width = name;
-        clients.Columns[1].Width = address;
-        clients.Columns[2].Width = width - name - address;
+        void SetWidth(int column, int value)
+        {
+            if (clients.Columns[column].Width != value) { clients.Columns[column].Width = value; }
+        }
+        SetWidth(0, name);
+        SetWidth(1, address);
+        SetWidth(2, width - name - address);
     }
 
     void SetPasswordVisible(bool show)
@@ -1723,39 +1728,48 @@ sealed class HotspotForm : DpiForm
         count.Text = "Connected devices: " + hotspot.DeviceCount +
             (hotspot.MaxClients > 0 ? " of " + hotspot.MaxClients : "");
         string Shown(string value) => value.Length == 0 ? "Unknown" : value;
-        string NameCell(ClientInfo c) => Shown(c.Name) +
-            (recentClientMacs.Contains(ClientSanitizer.CanonicalMac(c.Mac) ?? "") ? " (new)" : "");
-        // Most polls change nothing: compare before making any rows.
+        string NameCell(ClientInfo c) => recentClientMacs.Count > 0 &&
+            recentClientMacs.Contains(ClientSanitizer.CanonicalMac(c.Mac) ?? "")
+            ? Shown(c.Name) + " (new)" : Shown(c.Name);
         var sorted = list.Count == 0 ? list : list.OrderBy(c => c.Mac).ToList();
-        bool same = sorted.Count * 3 == clientRows.Length;
-        for (int i = 0; same && i < sorted.Count; i++)
+        // The list already holds the displayed values. Retain its rows when only
+        // names or addresses change, and don't measure addresses on a rename.
+        if (sorted.Count == clients.Items.Count)
         {
-            same = clientRows[3 * i] == NameCell(sorted[i]) &&
-                clientRows[3 * i + 1] == Shown(sorted[i].Address) &&
-                clientRows[3 * i + 2] == sorted[i].Mac;
+            int i = 0;
+            bool resize = false;
+            for (; i < sorted.Count; i++)
+            {
+                var cells = clients.Items[i].SubItems;
+                var client = sorted[i];
+                if (cells[2].Text != client.Mac) { break; }
+                string name = NameCell(client), address = Shown(client.Address);
+                if (cells[0].Text != name) { cells[0].Text = name; }
+                if (cells[1].Text != address) { cells[1].Text = address; resize = true; }
+            }
+            if (i == sorted.Count)
+            {
+                if (resize) { SizeColumns(); }
+                return;
+            }
         }
-        if (same)
-        {
-            return;
-        }
-        var rows = sorted.Select(c => new[] { NameCell(c), Shown(c.Address), c.Mac })
-            .ToArray();
-        clientRows = rows.Length == 0 ? Array.Empty<string>() :
-            rows.SelectMany(row => row).ToArray();
         // The same devices stay selected, by MAC address, when the list is rebuilt.
         var selected = new HashSet<string>(clients.SelectedItems.Cast<ListViewItem>()
             .Select(item => item.SubItems[2].Text));
         string focused = clients.FocusedItem?.SubItems[2].Text;
         clients.BeginUpdate();
-        clients.Items.Clear();
-        foreach (var row in rows)
+        try
         {
-            var item = clients.Items.Add(new ListViewItem(row));
-            item.Selected = selected.Contains(row[2]);
-            item.Focused = row[2] == focused;
+            clients.Items.Clear();
+            foreach (var c in sorted)
+            {
+                var item = clients.Items.Add(new ListViewItem(new[] { NameCell(c), Shown(c.Address), c.Mac }));
+                item.Selected = selected.Contains(c.Mac);
+                item.Focused = c.Mac == focused;
+            }
         }
-        clients.EndUpdate();
-        clients.AccessibleDescription = rows.Length == 0 ? DeviceList.Note : "";
+        finally { clients.EndUpdate(); }
+        clients.AccessibleDescription = sorted.Count == 0 ? DeviceList.Note : "";
         SizeColumns();
     }
 
