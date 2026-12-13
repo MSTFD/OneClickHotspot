@@ -15,6 +15,7 @@ using System.Xml;
 using System.Xml.Linq;
 using Microsoft.Win32;
 using Xunit;
+using static WinFormsCollection;
 
 // Private members of the app, reached by name.
 static class Members
@@ -626,15 +627,6 @@ public class EdgeCaseFormTests : IDisposable
         {
             ExceptionDispatchInfo.Capture(error).Throw();
         }
-    }
-
-    static void Pump(Task task)
-    {
-        while (!task.IsCompleted)
-        {
-            Application.DoEvents();
-        }
-        task.GetAwaiter().GetResult();
     }
 
     static void PumpUntil(Func<bool> done)
@@ -1630,15 +1622,6 @@ public class PowerFormTests
         {
             ExceptionDispatchInfo.Capture(error).Throw();
         }
-    }
-
-    static void Pump(Task task)
-    {
-        while (!task.IsCompleted)
-        {
-            Application.DoEvents();
-        }
-        task.GetAwaiter().GetResult();
     }
 
     static void Broadcast(HotspotForm form, int change, IntPtr data = default(IntPtr))

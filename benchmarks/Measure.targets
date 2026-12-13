@@ -1,0 +1,6 @@
+<Project>
+  <!-- Import into the existing friend assembly only for a benchmark invocation. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'OneClickHotspot.Tests'">
+    <Compile Include="$(MSBuildThisFileDirectory)Workloads.cs" />
+  </ItemGroup>
+</Project>

@@ -3576,8 +3576,9 @@ public class SupportTests : IDisposable
         string line = new string('x', 1000);
         foreach (string last in new[] { "next", "last" })
         {
-            while (!File.Exists(log) || new FileInfo(log).Length < Support.LogLimit)
+            for (int i = 0; !File.Exists(log) || new FileInfo(log).Length < Support.LogLimit; i++)
             {
+                Assert.True(i <= Support.LogLimit / line.Length, "Log stopped growing.");
                 Support.Append(dir, line);
             }
             Support.Append(dir, last);

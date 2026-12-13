@@ -1,5 +1,33 @@
 # Test plan
 
+## Performance checks
+
+Use the same Windows machine, power mode, display settings, SDK and Rust toolchain
+for both revisions. Start from a clean Release build. From Windows PowerShell, run
+
+    .\benchmarks\Measure.ps1 -Samples 11
+    .\benchmarks\Measure.ps1 -Windows -Samples 31
+
+The first command uses scripted Windows data, hidden forms, temporary files and the
+real QR encoder. The second reads this PC's current Windows state, including radio
+access and the normal diagnostic DNS probes. It never requests a repair or changes
+sharing. Keep the network and hotspot stable. Use -Cases 'session,dpi' or
+-Windows -Cases 'windows-sources,windows-diagnose' to isolate workloads.
+
+The first two invocations of each workload warm up the process. Timings show the
+median and nearest-rank p95 of per-operation batch averages in milliseconds.
+Allocation figures cover only the calling thread. The session opens a hidden
+window, refreshes it, starts a simulated hotspot, polls, runs diagnostics and
+stops sharing. The two DPI cases alternate between 96 and 144. The full export
+uses two nearly full 512 KiB logs. The fresh-cache case removes its own test DLL
+before each extraction and verification. The process case starts a new EXE for
+each status read. Neither case clears the OS file cache.
+
+For comparisons run the same harness against both source directories using
+-Source, alternating their order. Use revisions with compatible test helpers.
+Keep the raw output locally. Compare the same cases and batch sizes, check
+correctness separately and report regressions alongside improvements.
+
 ## Automated
 
 The test build runs the README setup offline with 18 sandboxed installer tests

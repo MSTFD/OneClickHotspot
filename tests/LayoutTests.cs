@@ -15,10 +15,24 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Xml.Linq;
 using Xunit;
+using static WinFormsCollection;
 
 // WinForms visual styles and the app theme are shared across UI threads.
 [CollectionDefinition("WinForms", DisableParallelization = true)]
-public class WinFormsCollection { }
+public class WinFormsCollection
+{
+    internal static void Pump(Task task)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (!task.IsCompleted)
+        {
+            if (watch.ElapsedMilliseconds > 25000) { throw new TimeoutException("UI task stalled."); }
+            Application.DoEvents();
+            if (!task.IsCompleted) { Thread.Sleep(1); }
+        }
+        task.GetAwaiter().GetResult();
+    }
+}
 
 // Exercise real WinForms measurement and rendering, without opening windows or
 // changing the PC's display settings. Scaling here simulates startup DPI sizing.
@@ -169,15 +183,6 @@ public class LayoutTests
         .GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance).Invoke(instance, null);
 
     // Lets continuations posted to this thread run, as the message loop would.
-    static void Pump(Task task)
-    {
-        while (!task.IsCompleted)
-        {
-            Application.DoEvents();
-        }
-        task.GetAwaiter().GetResult();
-    }
-
     static void SetTheme(bool dark, bool highContrast)
     {
         typeof(Theme).GetProperty("Dark").SetValue(null, dark);
