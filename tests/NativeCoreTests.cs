@@ -39,7 +39,7 @@ public class NativeCoreTests
         foreach (string text in new[] { null, "", "x64=:3", "x64=..\\file:30",
             "x64=" + new string('f', 63) + ":123", prefix + "0:123",
             "x64=" + new string('G', 64) + ":123", prefix, prefix + ":",
-            prefix + ":0", prefix + ":-1", prefix + ":+1", prefix + ":2147483648",
+            prefix + ":0", prefix + ":-1", prefix + ":+1", prefix + ":2147483647", prefix + ":2147483648",
             prefix + ":1x", prefix + ":1\0", prefix + ":2:3", prefix + ":1\n" + prefix + ":2" })
         {
             Assert.False(NativeCore.TryParseManifest(text, "x64", out var digest, out var length));
@@ -73,6 +73,55 @@ public class NativeCoreTests
                 Assert.Contains(arch + "=" + hash + ":" + length.ToString(CultureInfo.InvariantCulture), manifest);
             }
         }
+    }
+
+    [Fact]
+    public void AShortManifestCannotInflateAnEntireLibrary()
+    {
+        string folder = NewPruneScratch();
+        try
+        {
+            string hash = new string('0', 64);
+            void BadLength() => NativeCore.WithVerifiedCore(folder, "x64", hash, 32, file => file.Length);
+            Assert.Throws<InvalidDataException>(BadLength);
+            long start = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Throws<InvalidDataException>(BadLength);
+            Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - start, 1L, 192 * 1024L);
+            Assert.Empty(Directory.GetFiles(folder));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [Fact]
+    public async Task ConcurrentRepairCanOutlastAReaderOfTheDamagedFile()
+    {
+        using var stream = typeof(NativeCore).Assembly.GetManifestResourceStream("native.manifest");
+        using var reader = new StreamReader(stream);
+        Assert.True(NativeCore.TryParseManifest(reader.ReadToEnd(), "x64", out var hash, out var size));
+        string folder = NewPruneScratch();
+        string path = Path.Combine(folder, "hotspot_core.dll");
+        try
+        {
+            File.WriteAllBytes(path, new byte[] { 1, 2, 3 });
+            using var watcher = new FileSystemWatcher(folder, "*.tmp");
+            var wrote = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            watcher.Created += (_, e) => wrote.TrySetResult(true);
+            watcher.EnableRaisingEvents = true;
+            Task<long> Repair() => Task.Run(() =>
+                NativeCore.WithVerifiedCore(folder, "x64", hash, size, file => file.Length));
+            Task<long>[] repairs;
+            using (var held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                repairs = new[] { Repair(), Repair() };
+                Assert.Same(wrote.Task, await Task.WhenAny(wrote.Task, Task.Delay(5000)));
+                await Task.Delay(45);
+            }
+            var completed = Task.WhenAll(repairs);
+            Assert.Same(completed, await Task.WhenAny(completed, Task.Delay(5000)));
+            Assert.All(await completed, length => Assert.Equal(size, length));
+            Assert.Single(Directory.GetFiles(folder));
+        }
+        finally { Directory.Delete(folder, true); }
     }
 
     [Fact]
