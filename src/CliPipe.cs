@@ -247,8 +247,8 @@ internal sealed class LocalCommandPipe : IDisposable
     const uint DefaultTimeoutMs = 5000u;
     const uint SddlRevision1 = 1u;
     const string OwnerOnlySddl = "D:P(A;;GA;;;OW)";
-    const int ReadTimeoutMs = 1500;
-    const int ConnectTimeoutMaxMs = 2500;
+    const int ReadTimeoutMs = 1000;
+    const int ConnectTimeoutMaxMs = 3000;
     const int WriteTimeoutMs = 2000;
     const int DrainTimeoutMs = 500;
 

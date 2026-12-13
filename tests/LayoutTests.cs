@@ -864,8 +864,15 @@ public class LayoutTests
                 {
                     var previous = qr.Image;
                     MoveToDpi(form, dpi, "main-move-" + first + "-" + index++);
-                    Assert.Equal(new Size(UiLayout.ScalePixels(460, dpi),
-                        UiLayout.ScalePixels(380, dpi)), form.MinimumSize);
+                    var requestedMin = new Size(UiLayout.ScalePixels(460, dpi),
+                        UiLayout.ScalePixels(380, dpi));
+                    Size expectedMin;
+                    using (var probe = new Form())
+                    {
+                        probe.MinimumSize = requestedMin;
+                        expectedMin = probe.MinimumSize;
+                    }
+                    Assert.Equal(expectedMin, form.MinimumSize);
                     Assert.Equal(new Size(0, form.ClientSize.Height), content.MinimumSize);
                     int side = UiLayout.ScalePixels(204, dpi);
                     Assert.Equal(new Size(side, side), qr.ClientSize);
