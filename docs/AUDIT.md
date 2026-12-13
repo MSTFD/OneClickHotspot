@@ -1,5 +1,32 @@
 # Freeware implementation notes
 
+## Version 1.3.7 review
+
+- **Layout batching and DPI resilience (`HotspotForm`, `DiagnoseForm`, `DpiForm`):** batches nested
+  WinForms layout during construction, rendering, theming and monitor changes, restores fonts if a
+  DPI transition is interrupted, updates device `ListView` rows in place, and coalesces resize
+  column sizing. Scripted desktop session time dropped ~46% (`957 ms` → `517 ms`), main DPI scaling
+  ~73% (`576 ms` → `158 ms`), diagnostics DPI ~79% (`174 ms` → `36 ms`), and 8-device rename ~94%
+  (`1.47 ms` → `0.09 ms`).
+- **Windows queries and bounded reads (`WindowsPlatform`, `Diagnostics`, `HotspotController`):**
+  reads each WinRT profile adapter once per scan, limits diagnostic capability probes to the active
+  band/security and 2.4 GHz check, caps stalled background Windows reads (`8` slots) while reserving
+  one dedicated bounded read for expired auto-off, and backs off persistent idle `Unknown` polling
+  to 15 s (253 vs 1,200 reads/hour, keeping fast polling when `last == On`, watching clients, or
+  running timers). Real Windows diagnostics dropped ~27–31% (`206–210 ms` → `143–153 ms`),
+  `Sources` ~27% (`67.5 ms` → `48.9 ms`), and `InternetSourceId` ~34% (`6.6 ms` → `4.4 ms`).
+- **Support exports, buffers and native cache (`Support`, `NativeCore`, `WindowsPlatform`):**
+  prefilters address redaction without changing outputs (12,500-case parity), reads a bounded shared
+  log snapshot dropping incomplete trailing lines, and checks cancellation between queries (full
+  export `261 ms` → `35–41 ms`, `-84–87%`). Sizes `hosts.ics` buffers to the open file (`528 KB` →
+  `4.9 KB`, `-99%`). Streams verified Rust core extraction with per-digest mutex serialization and a
+  bounded 1.27 s repair retry window (`409 KB` → `52 KB`, `-87%`). Uses a scrubbed unmanaged buffer
+  for `RenderWifiQr` (`166.8 KB` LOH → `184 B`, `-99.9%` managed allocation), initializes the Rust
+  output buffer with `ptr::write_bytes`, and moves test-only two-step QR wrappers into tests.
+- **Command pipe under worker pressure (`LocalCommandPipe`):** arms the initial overlapped accept
+  immediately, shares bounded I/O timeout helpers, and discards queued commands if the caller
+  disconnects before execution.
+
 ## Version 1.3.6 review
 
 - **Fail-closed logging (`WindowsPlatform.LogFolder`, `Support.Append`, `Support.ReadLog`,
