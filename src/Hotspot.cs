@@ -4048,7 +4048,8 @@ sealed class HotspotController
             // Back off only after a persistent unknown has settled to idle.
             // A network change, sharing, client monitoring or a timer stays fast.
             bool idleUnknown = state == TetherState.Unknown && unknownSince >= 0 &&
-                Status == HotspotStatus.Off && !WatchClients && AutoOffMinutes == 0;
+                Status == HotspotStatus.Off && last != TetherState.On && !WatchClients &&
+                AutoOffMinutes == 0;
             return !busy && !started && !armed && !autoOffExpired && drops.Count == 0 && now >= graceUntil &&
                 now >= lateUntil && now >= settleUntil && changes == seenChanges &&
                 (state == TetherState.On && (!Wanted || sharing == null ||
@@ -5268,7 +5269,7 @@ sealed class HotspotController
             state == TetherState.On ? HotspotStatus.On :
             failed ? HotspotStatus.Error :
             // Shown as off once Windows has said nothing for a while and it's not wanted.
-            state == TetherState.Unknown && (autoOffExpired || autoOffActive || Wanted || last == TetherState.On ||
+            state == TetherState.Unknown && (autoOffExpired || autoOffActive || Wanted ||
                 unknownSince >= 0 && clock.Ms - unknownSince <= StuckMs) ? HotspotStatus.Checking :
             HotspotStatus.Off;
         // The log gets each change the user is shown, once.

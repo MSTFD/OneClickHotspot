@@ -2039,7 +2039,14 @@ public class ControllerTests
         os.TetherNow.State = TetherState.Unknown;
         await Run(90);
         Assert.False(hotspot.Steady);
-        Assert.Equal(HotspotStatus.Checking, hotspot.Status);
+        Assert.Equal(HotspotStatus.Off, hotspot.Status);
+        // Once Windows confirms Off, a later prolonged Unknown can settle to slow polls.
+        os.TetherNow.State = TetherState.Off;
+        await hotspot.Poll();
+        os.TetherNow.State = TetherState.Unknown;
+        await Run(51);
+        Assert.True(hotspot.Steady);
+        Assert.Equal(HotspotStatus.Off, hotspot.Status);
     }
 
     // Out of sight, the devices aren't listed; Windows' count still shows in the tray.
