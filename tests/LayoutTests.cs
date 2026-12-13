@@ -842,6 +842,33 @@ public class LayoutTests
         Assert.All(Typefaces(UiLayout.FontSet.Shared), AssertLive);
     }
 
+    [Fact]
+    public void InterruptedDpiChangeRestoresFontsBeforeDisposal()
+    {
+        OnUiThread(() =>
+        {
+            using var form = new HotspotForm(new FakeWindows(), new FakeClock(), false);
+            _ = form.Handle;
+            int dpi = form.CurrentDpi;
+            int target = dpi == 192 || UiLayout.SystemDpi == 192 ? 144 : 192;
+            var original = form.Fonts;
+            var minimum = form.MinimumSize;
+            void FailOnce(object sender, EventArgs args)
+            {
+                form.FontChanged -= FailOnce;
+                throw new InvalidOperationException("Interrupted during font reassignment");
+            }
+            form.FontChanged += FailOnce;
+            Assert.Throws<InvalidOperationException>(() => form.ApplyDpi(target, null));
+            Assert.Same(original, form.Fonts);
+            Assert.All(All(form), control => AssertLive(control.Font));
+            Assert.Same(original.Body, form.Font);
+            Assert.Equal(minimum, form.MinimumSize);
+            form.ApplyDpi(target, null);
+            Assert.All(All(form), control => AssertLive(control.Font));
+        });
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

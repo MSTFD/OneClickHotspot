@@ -345,6 +345,7 @@ class DpiForm : Form
         float ratio = (float)newDpi / CurrentDpi;
         var nextFonts = UiLayout.FontSet.ForDpi(newDpi);
         var previousFonts = Fonts;
+        var previousMinimum = MinimumSize;
         try
         {
             using var form = new LayoutBatch(this);
@@ -353,11 +354,7 @@ class DpiForm : Form
             // Cleared, so a minimum at the old DPI can't hold the window large while it shrinks.
             MinimumSize = Size.Empty;
             BeforeDpiScale(newDpi);
-            ApplyFonts(previousFonts, nextFonts);
-            RemapFonts(this, previousFonts, nextFonts);
-            Font = nextFonts.Body;
-            // Fonts set to the same one as their parent's; those inherited now follow it.
-            RemapFonts(this, previousFonts, nextFonts);
+            ChangeFonts(previousFonts, nextFonts);
             Scale(new SizeF(ratio, ratio));
             CurrentDpi = newDpi;
             Fonts = nextFonts;
@@ -370,7 +367,14 @@ class DpiForm : Form
         finally
         {
             if (ReferenceEquals(Fonts, nextFonts)) { previousFonts.Dispose(); }
-            else { nextFonts.Dispose(); }
+            else
+            {
+                // A FontChanged or SizeChanged listener interrupted the swap.
+                // A control may already reference a font from the new set.
+                ChangeFonts(nextFonts, previousFonts);
+                MinimumSize = previousMinimum;
+                nextFonts.Dispose();
+            }
         }
         if (suggestedBounds.HasValue && IsHandleCreated)
         {
@@ -401,8 +405,13 @@ class DpiForm : Form
     // Before scaling, with layout suspended and the minimum size cleared.
     protected virtual void BeforeDpiScale(int newDpi) { }
 
-    // For fonts outside the shared set, before the window's font changes.
-    protected virtual void ApplyFonts(UiLayout.FontSet previous, UiLayout.FontSet next) { }
+    void ChangeFonts(UiLayout.FontSet previous, UiLayout.FontSet next)
+    {
+        RemapFonts(this, previous, next);
+        Font = next.Body;
+        // Explicit fonts equal to their parent's become distinguishable after the parent changes.
+        RemapFonts(this, previous, next);
+    }
 
     // After scaling, before layout resumes: sizes that must be exact at the new DPI.
     protected virtual void AfterDpiScale(int newDpi) { }
