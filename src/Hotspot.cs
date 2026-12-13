@@ -3901,6 +3901,13 @@ sealed class HotspotController
         autoOffRemainingMs = 0;
     }
 
+    void MarkAutoOffDue()
+    {
+        Wanted = automatic = armed = false;
+        ClearAutoOff();
+        autoOffExpired = true;
+    }
+
     // Moves the countdown on; true once it has run out. Warns once, 5 minutes before.
     bool AdvanceAutoOff(long now, long utc)
     {
@@ -3936,6 +3943,7 @@ sealed class HotspotController
         else if (!Wanted)
         {
             autoOffExpired = true;
+            Update();
         }
     }
 
@@ -4037,7 +4045,7 @@ sealed class HotspotController
         {
             long now = clock.Ms;
             long changes = System.Threading.Interlocked.Read(ref networkChanges);
-            return !busy && !started && !armed && drops.Count == 0 && now >= graceUntil &&
+            return !busy && !started && !armed && !autoOffExpired && drops.Count == 0 && now >= graceUntil &&
                 now >= lateUntil && now >= settleUntil && changes == seenChanges &&
                 (state == TetherState.On && (!Wanted || sharing == null ||
                     changes == followedChanges) || state == TetherState.Off && !Wanted) &&
@@ -4102,11 +4110,7 @@ sealed class HotspotController
         // Time up while asleep: no recovery, and the next poll stops a radio that's still on.
         if (AdvanceAutoOff(clock.Ms, clock.UtcMs))
         {
-            Wanted = false;
-            automatic = armed = false;
-            autoOffActive = false;
-            autoOffRemainingMs = 0;
-            autoOffExpired = true;
+            MarkAutoOffDue();
             Update();
         }
         os.Log("The PC woke from sleep or hibernation.");
@@ -4162,6 +4166,7 @@ sealed class HotspotController
         clocked = true;
         lastPollMs = now;
         lastPollUtc = utc;
+        if (AdvanceAutoOff(now, utc)) { MarkAutoOffDue(); }
         long version = revision;
         bool checkHealth = now - checkedMs >= HealthMs;
         bool idle = now - activeMs >= IdleOffMs;
@@ -4186,7 +4191,11 @@ sealed class HotspotController
             IdledOff: false, ReadClients: false, ClientsFailed: false);
         try
         {
-            snapshot = await os.ReadAsync(() =>
+            // An expired timer only needs the radio state. Don't wait for
+            // names, clients or network health before stopping sharing.
+            if (autoOffExpired)
+                snapshot.Info = await os.ReadAsync(os.Tether, forAutoOff: true);
+            else snapshot = await os.ReadAsync(() =>
             {
                 var current = os.Tether();
                 bool readClients = current.State == TetherState.On &&
@@ -4266,11 +4275,6 @@ sealed class HotspotController
         {
             if (!Wanted && state == TetherState.Off) { ClearAutoOff(); }
             else if (state == TetherState.On && AutoOffMinutes > 0 && !autoOffActive) { ArmAutoOff(); }
-            if (AdvanceAutoOff(now, utc))
-            {
-                await ExpireAutoOff();
-                return;
-            }
         }
         bool stuck = transitionSince >= 0 && now - transitionSince > StuckMs;
         // Windows stopped saying whether the hotspot is on: it's turned on again once.
@@ -5260,8 +5264,8 @@ sealed class HotspotController
             state == TetherState.On ? HotspotStatus.On :
             failed ? HotspotStatus.Error :
             // Shown as off once Windows has said nothing for a while and it's not wanted.
-            state == TetherState.Unknown && (Wanted || unknownSince >= 0 &&
-                clock.Ms - unknownSince <= StuckMs) ? HotspotStatus.Checking :
+            state == TetherState.Unknown && (autoOffExpired || autoOffActive || Wanted ||
+                unknownSince >= 0 && clock.Ms - unknownSince <= StuckMs) ? HotspotStatus.Checking :
             HotspotStatus.Off;
         // The log gets each change the user is shown, once.
         if (Status != loggedStatus)
@@ -6538,7 +6542,7 @@ sealed class PolicyInfo
 interface IWindows
 {
     // Potentially blocking reads run away from the window thread; fakes stay deterministic.
-    Task<T> ReadAsync<T>(Func<T> read, int milliseconds = 30000);
+    Task<T> ReadAsync<T>(Func<T> read, int milliseconds = 30000, bool forAutoOff = false);
     // The connected networks. The diagnostic read also asks each one's sharing capability
     // and Wi-Fi band, which take longer; polls and the window don't need them.
     IReadOnlyList<SourceInfo> Sources(bool diagnostic = false);
@@ -6790,11 +6794,13 @@ sealed class WindowsPlatform : IWindows
     // Polling, the settings fields, and diagnostics can overlap. A synchronous
     // Windows call keeps its slot until it returns, even if its caller gave up.
     readonly System.Threading.SemaphoreSlim reads = new System.Threading.SemaphoreSlim(8, 8);
+    readonly System.Threading.SemaphoreSlim autoOffRead = new System.Threading.SemaphoreSlim(1, 1);
 
-    public Task<T> ReadAsync<T>(Func<T> read, int milliseconds = 30000) =>
+    public Task<T> ReadAsync<T>(Func<T> read, int milliseconds = 30000, bool forAutoOff = false) =>
         Wait.Within(token =>
         {
-            if (!reads.Wait(0))
+            var slots = forAutoOff ? autoOffRead : reads;
+            if (!slots.Wait(0))
                 throw new System.TimeoutException("Windows is still processing earlier requests. Try again shortly.");
             // Schedule without a cancellation token so the finally always runs.
             return Task.Run(() =>
@@ -6804,7 +6810,7 @@ sealed class WindowsPlatform : IWindows
                     token.ThrowIfCancellationRequested();
                     return read();
                 }
-                finally { reads.Release(); }
+                finally { slots.Release(); }
             });
         }, milliseconds, "Reading from Windows");
     const string ApConfig =

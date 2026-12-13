@@ -85,6 +85,7 @@ sealed class FakeWindows : IWindows
     public TaskCompletionSource<bool> ReadGate;
     // Thrown by reads on a worker, as when Windows doesn't answer in time.
     public Exception ReadError;
+    public WindowsPlatform ReadScheduler;
     public bool ClientsFail;
     // Reads run on a worker the caller stops waiting for at once, as when Windows doesn't
     // answer in time; Abandoned is that worker.
@@ -93,8 +94,9 @@ sealed class FakeWindows : IWindows
     // When set, ReadAccessPoint signals Entered, then waits for Gate.
     public System.Threading.ManualResetEventSlim ApEntered, ApGate;
 
-    public async Task<T> ReadAsync<T>(Func<T> read, int milliseconds = 30000)
+    public async Task<T> ReadAsync<T>(Func<T> read, int milliseconds = 30000, bool forAutoOff = false)
     {
+        if (ReadScheduler != null) { return await ReadScheduler.ReadAsync(read, milliseconds, forAutoOff); }
         if (ReadError != null)
         {
             throw ReadError;
@@ -753,6 +755,56 @@ public class ControllerTests
         Assert.Equal(new[] { "start {eth}" }, os.Calls);
         Assert.False(hotspot.Wanted);
         Assert.Equal(TetherState.Off, os.TetherNow.State);
+    }
+
+    [Fact]
+    public async Task ExpiredAutoOffHasAReadSlotEvenWhenBackgroundWorkHasStalled()
+    {
+        hotspot.SetAutoOffMinutes(30);
+        await hotspot.TurnOn();
+        hotspot.Suspending();
+        clock.UtcAhead += HalfHour + 1;
+        hotspot.Resumed();
+        var scheduler = os.ReadScheduler = new WindowsPlatform();
+        using var release = new System.Threading.ManualResetEventSlim();
+        var work = Enumerable.Range(0, 8).Select(_ =>
+            scheduler.ReadAsync(() => release.Wait(20000))).ToArray();
+        try
+        {
+            await Assert.ThrowsAsync<TimeoutException>(() => scheduler.ReadAsync(() => 1));
+            await hotspot.Poll();
+            Assert.Equal(TetherState.Off, os.TetherNow.State);
+            Assert.Equal(new[] { "start {eth}", "stop" }, os.Calls);
+            Assert.Single(os.LogLines, line => line == AutoOffEvent);
+        }
+        finally
+        {
+            release.Set();
+            await Task.WhenAll(work);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnknownAfterAutoOffCanNeverBePresentedAsConfirmedOff(bool resume)
+    {
+        hotspot.SetAutoOffMinutes(30);
+        await hotspot.TurnOn();
+        if (resume) { hotspot.Suspending(); }
+        clock.Ms += HalfHour + 1;
+        if (resume) { hotspot.Resumed(); }
+        os.ReadError = new TimeoutException();
+        await Run(90);
+        Assert.Equal(TetherState.On, os.TetherNow.State);
+        Assert.Equal(HotspotStatus.Checking, hotspot.Status);
+        Assert.False(hotspot.Steady);
+        Assert.DoesNotContain(AutoOffEvent, os.LogLines);
+        os.ReadError = null;
+        await hotspot.Poll();
+        Assert.Equal(HotspotStatus.Off, hotspot.Status);
+        Assert.Equal(TetherState.Off, os.TetherNow.State);
+        Assert.Single(os.LogLines, line => line == AutoOffEvent);
     }
 
     [Fact]
