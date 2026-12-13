@@ -180,8 +180,8 @@ public sealed class Workloads
             Time("redact", 1, () => Support.Redact(text, names, os.Ap.Passphrase));
             if (Selected("events"))
             {
-                var filter = typeof(Support).GetMethod("ExportEvents", BindingFlags.Static | BindingFlags.NonPublic);
-                Time("events", 1, () => filter.Invoke(null, new object[] { text, checks }));
+                var bytes = Encoding.UTF8.GetBytes(text);
+                Time("events", 1, () => Support.ExportEvents(bytes, checks));
             }
         }
         finally { Directory.Delete(dir, true); }

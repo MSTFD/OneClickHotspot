@@ -3426,7 +3426,8 @@ static class Support
         {
             Directory.CreateDirectory(folder);
             string path = Path.Combine(folder, LogName);
-            if (IsLink(folder) || File.Exists(path) && IsLink(path)) { return; }
+            if (LocalPath.HasReparsePoint(folder) ||
+                File.Exists(path) && LocalPath.HasReparsePoint(path)) { return; }
             if (File.Exists(path) && new FileInfo(path).Length >= LogLimit)
             {
                 string old = Path.Combine(folder, OldLogName);
@@ -3471,6 +3472,7 @@ static class Support
                 name[name.Length - 1] == '_' ? @"(?!\w)" : "";
             text = Regex.Replace(text, start + Regex.Escape(name) + end, "[network name]");
         }
+        if (!MayContainAddress(text)) { return text; }
         text = Regex.Replace(text, @"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b|" +
             @"\b(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}\b|" +
             @"(?<!-)\b[0-9A-Fa-f]{12}\b", "[MAC address]");
@@ -3483,26 +3485,55 @@ static class Support
             "[IPv6 address]");
     }
 
+    // Reject only runs that cannot match any of the patterns above. A MAC
+    // needs twelve hex digits, IPv4 three dots and IPv6 three colons or "::".
+    // Include Unicode digits for \d. Ordinary timestamps satisfy none of these.
+    static bool MayContainAddress(string text)
+    {
+        int digits = 0, dots = 0, colons = 0;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (char.IsDigit(c) || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f')
+            {
+                if (++digits == 12) { return true; }
+            }
+            else if (c == ':')
+            {
+                if (++colons == 3 || i > 0 && text[i - 1] == ':') { return true; }
+            }
+            else if (c == '.')
+            {
+                if (++dots == 3) { return true; }
+            }
+            else if (c != '-') { digits = dots = colons = 0; }
+        }
+        return false;
+    }
+
     // Windows names Wi-Fi and cellular connections after their networks.
     internal static bool Named(SourceInfo s) =>
         s.IanaType == 71 || s.IanaType == 243 || s.IanaType == 244;
 
-    static bool IsLink(string path) =>
-        (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-
     // Only read ordinary local log files. The app rotates at LogLimit plus
     // the final line. Keep an oversized, locked or redirected log out of a ZIP.
-    static string ReadLog(string folder, string name)
+    static byte[] ReadLog(string folder, string name)
     {
         if (string.IsNullOrEmpty(folder) || !LocalPath.IsLocalRoot(folder)) { return null; }
         try
         {
             string path = Path.Combine(folder, name);
-            if (!File.Exists(path) || IsLink(folder) || IsLink(path)) { return null; }
-            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            if (!File.Exists(path) || LocalPath.HasReparsePoint(folder) ||
+                LocalPath.HasReparsePoint(path)) { return null; }
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete))
             {
-                if (file.Length > LogLimit + 8192) { return null; }
-                using (var reader = new StreamReader(file)) { return reader.ReadToEnd(); }
+                // Allow rotation and appends without following a growing log.
+                long length = file.Length;
+                if (length > LogLimit + 8192) { return null; }
+                using var reader = new BinaryReader(file);
+                byte[] snapshot = reader.ReadBytes((int)length);
+                return snapshot.Length == length ? snapshot : null;
             }
         }
         catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
@@ -3513,7 +3544,7 @@ static class Support
 
     // Old logs may contain connection names and credentials that are no longer
     // available for redaction. Only export events with a known, fixed vocabulary.
-    static string ExportEvents(string log, IEnumerable<Check> checks)
+    internal static string ExportEvents(byte[] log, IEnumerable<Check> checks)
     {
         var events = new HashSet<string>(StringComparer.Ordinal)
         {
@@ -3530,7 +3561,10 @@ static class Support
             results.Add("Warning: " + check.Name);
         }
         var clean = new StringBuilder();
-        using (var reader = new StringReader(log))
+        // Append writes UTF-8 with a line terminator. An in-progress event
+        // could have an allowlisted prefix and a suffix still to come.
+        int complete = Array.LastIndexOf(log, (byte)'\n') + 1;
+        using (var reader = new StreamReader(new MemoryStream(log, 0, complete, false)))
         {
             string line;
             while ((line = reader.ReadLine()) != null)
@@ -3566,11 +3600,12 @@ static class Support
         IEnumerable<string> seen, Action<ZipArchive> beforeCommit,
         System.Threading.CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         string fullPath = Path.GetFullPath(path);
         string folder = Path.GetDirectoryName(fullPath);
         if (string.IsNullOrEmpty(folder)) { throw new IOException("Invalid destination path."); }
         if (Directory.Exists(fullPath)) { throw new UnauthorizedAccessException("The destination path is a folder."); }
-        if (File.Exists(fullPath) && IsLink(fullPath))
+        if (File.Exists(fullPath) && LocalPath.HasReparsePoint(fullPath))
         {
             throw new IOException("The destination file is redirected.");
         }
@@ -3586,6 +3621,7 @@ static class Support
             ap = null;
         }
         // The log and checks name the connection shared.
+        cancellation.ThrowIfCancellationRequested();
         bool complete = !string.IsNullOrEmpty(ap?.Ssid) && !string.IsNullOrEmpty(ap.Passphrase);
         var names = new List<string>(seen) { ap?.Ssid };
         try
@@ -3611,7 +3647,8 @@ static class Support
         };
         foreach (string name in new[] { OldLogName, LogName })
         {
-            string log = complete ? ReadLog(os.LogFolder(), name) : null;
+            cancellation.ThrowIfCancellationRequested();
+            byte[] log = complete ? ReadLog(os.LogFolder(), name) : null;
             if (log != null) { files[name] = ExportEvents(log, report); }
         }
         // Write to a sibling temporary file so a failure never leaves a partial ZIP
@@ -3655,7 +3692,7 @@ static class Support
 
     static void ReplaceFile(string source, string destination)
     {
-        if (File.Exists(destination) && IsLink(destination))
+        if (File.Exists(destination) && LocalPath.HasReparsePoint(destination))
         {
             throw new IOException("The destination file is redirected.");
         }

@@ -1605,7 +1605,7 @@ public class BackendTests
         var log = string.Join("\r\n", stamp + "Old-network old-password", entry,
             entry + " MyHotspot", "invalid timestamp  Auto-off: turned the hotspot off.");
         Assert.Equal(entry + Environment.NewLine,
-            (string)Members.CallStatic(typeof(Support), "ExportEvents", log, Array.Empty<Check>()));
+            Support.ExportEvents(System.Text.Encoding.UTF8.GetBytes(log), Array.Empty<Check>()));
     }
 
     [Fact]
