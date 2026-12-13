@@ -157,7 +157,7 @@ sealed class FakeWindows : IWindows
 
     public int TetherReads;
 
-    public TetherInfo Tether(string sourceId)
+    public TetherInfo Tether()
     {
         TetherReads++;
         return TetherNow;
@@ -180,7 +180,7 @@ sealed class FakeWindows : IWindows
     // When set, Stop and Elevate wait for it.
     public TaskCompletionSource<bool> StopGate, ElevateGate;
 
-    public async Task<TetherResult> Stop(string sourceId)
+    public async Task<TetherResult> Stop()
     {
         Calls.Add("stop");
         if (StopGate != null)
@@ -195,9 +195,11 @@ sealed class FakeWindows : IWindows
     }
 
     public int AccessPointReads;
+    public AccessPointRead LastAccessPointRead;
 
-    public AccessPoint ReadAccessPoint(string sourceId)
+    public AccessPoint ReadAccessPoint(AccessPointRead read = AccessPointRead.Settings)
     {
+        LastAccessPointRead = read;
         System.Threading.Interlocked.Increment(ref AccessPointReads);
         if (ApGate != null)
         {
@@ -214,7 +216,7 @@ sealed class FakeWindows : IWindows
     // False: Windows takes the settings, but doesn't keep them.
     public bool KeepsAp = true;
 
-    public Task WriteAccessPoint(string sourceId, AccessPoint ap)
+    public Task WriteAccessPoint(AccessPoint ap)
     {
         Calls.Add("write-ap " + ap.Ssid + " " + ap.Band + " " + ap.Security);
         if (!KeepsAp)
@@ -228,7 +230,7 @@ sealed class FakeWindows : IWindows
         return Task.FromResult(0);
     }
 
-    public IReadOnlyList<ClientInfo> Clients(string sourceId)
+    public IReadOnlyList<ClientInfo> Clients()
     {
         return ClientsFail ? throw new InvalidOperationException("The device left.") :
             ClientList;
@@ -3717,12 +3719,12 @@ public class HardwareTests
                 string.Join(",", s.Addresses));
         }
         output.WriteLine("internet source " + os.InternetSourceId());
-        var t = os.Tether(null);
+        var t = os.Tether();
         output.WriteLine("tether " + t.State + " " + t.Clients + "/" + t.MaxClients);
-        var ap = os.ReadAccessPoint(null);
+        var ap = os.ReadAccessPoint();
         output.WriteLine("ap band=" + ap.Band + " bands=" + string.Join(",", ap.Bands) +
             " security=" + ap.Security + " securities=" + string.Join(",", ap.Securities));
-        output.WriteLine("clients " + os.Clients(null).Count);
+        output.WriteLine("clients " + os.Clients().Count);
         output.WriteLine("power saving " + os.PowerSaving());
         var radio = await os.WifiRadio();
         output.WriteLine("radio allowed=" + radio.Allowed + " present=" + radio.Present +

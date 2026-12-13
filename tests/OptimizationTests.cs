@@ -53,6 +53,39 @@ public class OptimizationTests
     }
 
     [Fact]
+    public void DiagnosticBandReadsPreserveEveryFactIncludingAnUnknownCurrentBand()
+    {
+        int[] choices = { 0, 2, 5, 6 };
+        foreach (int current in choices.Concat(new[] { 99 }))
+        for (int mask = 0; mask < 16; mask++)
+        {
+            var supported = choices.Where((band, index) => (mask & (1 << index)) != 0).ToArray();
+            var reads = new HashSet<int>();
+            var result = WindowsPlatform.DiagnosticBands(choices, current, 2, band =>
+            {
+                Assert.True(reads.Add(band));
+                return supported.Contains(band);
+            });
+            Assert.Equal(supported.Length > 0, result.Length > 0);
+            Assert.Equal(supported.Contains(current), result.Contains(current.ToString()));
+            Assert.Equal(supported.Contains(2), result.Contains("2"));
+            if (supported.Contains(current) || supported.Contains(2))
+            {
+                Assert.All(reads, band => Assert.True(band == current || band == 2));
+            }
+        }
+    }
+
+    [Fact]
+    public void DiagnosticBandReadsSkipFailingUnrelatedProbesButReportRequiredFailures()
+    {
+        bool Check(int band) => band == 6 ? throw new IOException() : true;
+        var choices = new[] { 0, 2, 5, 6 };
+        Assert.Equal(new[] { "2", "5" }, WindowsPlatform.DiagnosticBands(choices, 5, 2, Check));
+        Assert.Throws<IOException>(() => WindowsPlatform.DiagnosticBands(choices, 6, 2, Check));
+    }
+
+    [Fact]
     public async Task ShareDiagnoseExportAndStopRoundTrip()
     {
         string dir = TempDir();
@@ -74,10 +107,12 @@ public class OptimizationTests
             var names = new List<string>();
             var checks = await Diagnostics.Run(os, controller, false, names);
             Assert.NotEmpty(checks);
+            Assert.Equal(AccessPointRead.Diagnosis, os.LastAccessPointRead);
             File.WriteAllText(Path.Combine(dir, Support.LogName),
                 "2026-01-01 09:00:00  Status: On\r\n2026-01-01 09:00:01  " + os.Ap.Passphrase + "\r\n");
             var path = Path.Combine(dir, "support.zip");
             Support.WriteBundle(path, os, checks, names);
+            Assert.Equal(AccessPointRead.Credentials, os.LastAccessPointRead);
             using (var zip = new ZipArchive(File.OpenRead(path)))
             {
                 foreach (string file in new[] { Support.LogName, "diagnostics.txt" })
