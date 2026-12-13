@@ -537,6 +537,22 @@ public class SecurityCliTests
     }
 
     [Fact]
+    public async Task StalledPipeWorkReleasesItsWaitOnTimeoutOrShutdown()
+    {
+        var pending = new TaskCompletionSource<byte>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.False(await LocalCommandPipe.Finished(pending.Task, 20, CancellationToken.None));
+        using (var shutdown = new CancellationTokenSource())
+        {
+            var waiting = LocalCommandPipe.Finished(pending.Task, 30000, shutdown.Token);
+            shutdown.Cancel();
+            Assert.Same(waiting, await Task.WhenAny(waiting, Task.Delay(3000)));
+            Assert.False(await waiting);
+        }
+        pending.SetException(new IOException("Late failure after disconnection"));
+        Assert.True(await LocalCommandPipe.Finished(Task.CompletedTask, 1, CancellationToken.None));
+    }
+
+    [Fact]
     public void StalledHandlerTimesOutAsBusy()
     {
         string name = PipeName();
@@ -602,31 +618,15 @@ public class SecurityCliTests
         Assert.InRange(watch.ElapsedMilliseconds, 0, 5000);
     }
 
-    // DEFECT: a client that connects and leaves before the first ConnectNamedPipe leaves
-    // the instance in ERROR_NO_DATA; the loop never disconnects it and spins forever.
-    // Pool blockers hold the server loop back so the window is hit every time.
+    // The first accept is armed synchronously. Race the early disconnect against
+    // the read without exhausting other tests' shared thread pool.
     [Fact]
     public void EarlyClientThatLeavesDoesNotWedgeTheServer()
     {
         string name = PipeName();
-        ThreadPool.GetMinThreads(out int workers, out _);
-        var gate = new ManualResetEventSlim();
-        for (int i = 0; i < workers + 32; i++)
+        using (Serve(name, LocalCommandPipe.ReplyOk))
         {
-            ThreadPool.QueueUserWorkItem(_ => gate.Wait(5000));
-        }
-        LocalCommandPipe server;
-        try
-        {
-            server = Serve(name, LocalCommandPipe.ReplyOk);
-            RawClient(name).Dispose();
-        }
-        finally
-        {
-            gate.Set();
-        }
-        using (server)
-        {
+            for (int i = 0; i < 8; i++) { RawClient(name).Dispose(); }
             Assert.Equal(LocalCommandPipe.ReplyOk,
                 LocalCommandPipe.Send(name, LocalCommandPipe.CmdOn, 5000));
         }
@@ -685,7 +685,8 @@ public class SecurityCliTests
         closer.Start();
         Assert.Equal(LocalCommandPipe.ReplyFailed,
             LocalCommandPipe.Send(name, LocalCommandPipe.CmdOn, 5000));
-        closer.Join();
+        Assert.True(closer.Join(5000));
+        Assert.True(SpinWait.SpinUntil(() => server.Completion.IsCompleted, 3000));
         pending.SetResult(LocalCommandPipe.ReplyOk);
     }
 

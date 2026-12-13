@@ -545,6 +545,7 @@ sealed class HotspotForm : DpiForm
     Task<byte> HandlePipeCommandAsync(byte cmd)
     {
         if (!IsHandleCreated || IsDisposed) { return Task.FromResult(LocalCommandPipe.ReplyBusy); }
+        var age = Stopwatch.StartNew();
         var done = new TaskCompletionSource<byte>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         try
@@ -553,7 +554,8 @@ sealed class HotspotForm : DpiForm
             {
                 try
                 {
-                    done.TrySetResult(IsDisposed || exiting || saving || hotspot.Busy ?
+                    done.TrySetResult(IsDisposed || exiting || saving || hotspot.Busy ||
+                        age.ElapsedMilliseconds >= LocalCommandPipe.CommandTimeoutMs ?
                         LocalCommandPipe.ReplyBusy : await hotspot.RunHeadlessCommand(cmd));
                 }
                 catch (Exception)
@@ -2058,7 +2060,7 @@ sealed class HotspotForm : DpiForm
         string reason = null;
         if (!first)
         {
-            reply = LocalCommandPipe.Send(LocalCommandPipe.DefaultPipeName(), cmd, 30000);
+            reply = LocalCommandPipe.Send(LocalCommandPipe.DefaultPipeName(), cmd, LocalCommandPipe.CommandTimeoutMs);
         }
         else
         {
