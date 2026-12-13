@@ -7250,8 +7250,7 @@ sealed class WindowsPlatform : IWindows
         {
             var file = new FileInfo(Path.Combine(Environment.SystemDirectory,
                 @"drivers\etc\hosts.ics"));
-            if (!file.Exists || (file.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                file.Length > 256 * 1024)
+            if (!file.Exists || (file.Attributes & FileAttributes.ReparsePoint) != 0)
             {
                 return "";
             }
@@ -7268,11 +7267,15 @@ sealed class WindowsPlatform : IWindows
 
     internal static string ReadHostsText(Stream stream)
     {
-        using (var reader = new StreamReader(stream))
+        // Use the open file's byte length, including any BOM. Allow a sentinel
+        // character for growth and discard an inconsistent snapshot.
+        long length = stream.Length;
+        if (length <= 0 || length > 256 * 1024) { return ""; }
+        using (var reader = new StreamReader(stream, Encoding.UTF8, true, 1024, leaveOpen: true))
         {
-            var buffer = new char[256 * 1024 + 1];
+            var buffer = new char[(int)length + 1];
             int read = reader.ReadBlock(buffer, 0, buffer.Length);
-            return read > 256 * 1024 ? "" : new string(buffer, 0, read);
+            return read > length || stream.Length != length ? "" : new string(buffer, 0, read);
         }
     }
 
