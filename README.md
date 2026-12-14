@@ -4,6 +4,8 @@
 
 A free, portable Windows mobile-hotspot app. All features are free, with no account,
 licence key, paid tier, ads or telemetry. No installer or certificate setup is needed.
+Linux and macOS ports are in the source tree but not released yet; see
+[Native Linux and macOS ports](#native-linux-and-macos-ports).
 
 ## Install with an AI assistant
 
@@ -272,7 +274,10 @@ administrator prompt. Diagnose checks again and shows each result. If the intern
 sharing driver stays stuck, you can choose to restart the PC. See
 [Troubleshooting](docs/TROUBLESHOOTING.md) for the checks and manual steps.
 
-Requires Windows 10 (version 1607+; best on 1903+ and 2004–22H2 / LTSC) or Windows 11 with .NET Framework 4.8 and a compatible Wi-Fi adapter. Pre-1903/pre-2004 Windows 10 builds isolate unsupported band and power-saving WinRT types out of line so settings editing still runs, and dark title bars fall back to attribute `19` on Windows 10 1809–1909. The
+Requires Windows 10 version 1607 or later, or Windows 11, with .NET Framework 4.8 and
+a compatible Wi-Fi adapter. Windows 10 hasn't been tested on a real PC yet. Before
+version 1903 the band setting is unavailable, and before 2004 so is **Keep hotspot on
+with no devices**; on those versions the window title bar also stays light. The
 EXE carries x86, x64 and ARM64 builds of its native core; the ARM64 build is compiled
 but untested on real ARM64 hardware. Each release includes the unsigned EXE,
 `LICENSE`, `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS.txt`. Windows may display
@@ -281,18 +286,28 @@ Updates are manual: exit the app and replace the EXE at the same path.
 
 ## Native Linux and macOS ports
 
-One Click Hotspot v1.3.8 also includes native ports built on the same shared Rust `hotspot-core` crate (`native/`):
+The source tree also has native ports built on the same Rust core (`native/`). They
+aren't part of any release yet and haven't run on real Linux or Mac hardware; CI
+builds and tests them on every push. Build them from source with the steps in each
+README.
 
-- **Linux (`linux/`):** Native Rust CLI/daemon (`oneclick-hotspot`) integrated with NetworkManager (`nmcli`), sysfs `rfkill`, `iw`, `ip`, `dnsmasq`, firewall rules, and Polkit (`pkexec`), paired with a native C11 **GTK4 + libadwaita** GUI (`oneclick-hotspot-gui`). Zero third-party Rust crates beyond `hotspot-core` + `std`. See [linux/README.md](linux/README.md).
-- **macOS (`macos/`):** Native macOS 13+ Swift 5.9+ **AppKit** menu-bar app (`OneClickHotspotApp`), `SharingConfiguration`, and a narrow stdin-only privileged helper (`oneclick-hotspot-helper`) built against `libhotspot_core.a` with zero external Swift dependencies. Sharing requires a non-Wi-Fi uplink (Ethernet, USB/Thunderbolt NIC, or iPhone USB tether) because macOS's built-in Wi-Fi radio cannot act as client and access point simultaneously; on macOS 14+, reading the current SSID requires Location Services. See [macos/README.md](macos/README.md).
+- **Linux (`linux/`):** a command-line tool and background service
+  (`oneclick-hotspot`) that drives NetworkManager, with a GTK4 + libadwaita window
+  (`oneclick-hotspot-gui`). Repairs ask for an administrator password through
+  Polkit. See [linux/README.md](linux/README.md).
+- **macOS (`macos/`, macOS 13 or later):** a menu-bar app with a small privileged
+  helper for Internet Sharing. The Mac must get its internet over Ethernet, a USB or
+  Thunderbolt adapter or an iPhone USB tether, because its Wi-Fi can't join a
+  network and host one at the same time. On macOS 14 and later, showing the current
+  Wi-Fi name needs Location Services. See [macos/README.md](macos/README.md).
 
 ## Local data and removal
 
 The app keeps its connection choice, metered-data consent for each network, auto-off
 time and new-device alert choice under `HKCU\Software\OneClickHotspot`, and local logs
 under `%LOCALAPPDATA%\OneClickHotspot`. A copy running as administrator logs under
-Program Files; if either folder isn't on a local drive, nothing is logged. On first use, the EXE extracts its matching Rust
-library to a hash-verified `native` cache inside that folder. Elevated runs use
+Program Files; if either folder isn't on a local drive, nothing is logged. On first
+use, the EXE extracts its matching Rust library to a hash-verified `native` cache inside that folder. Elevated runs use
 `OneClickHotspot\native` under the process's Program Files folder. You can delete
 that cache with administrator rights after exiting. No separate DLL, Rust
 installation or Visual C++ runtime installer is needed to run the app. Support
@@ -331,7 +346,8 @@ included in exported support bundles. No signing tools or installer SDK are need
 
 GitHub Actions (`.github/workflows/release.yml`) runs the same tests and build for each
 push to `main`. A `v*` tag publishes the EXE, notices, licence and checksums as a
-GitHub release.
+GitHub release. `.github/workflows/platforms.yml` builds and tests the Linux and
+macOS ports on each push.
 
 ## Code signing policy
 
@@ -345,8 +361,8 @@ If the DLL archive needs its own configuration, set
 `SIGNPATH_NATIVE_ARTIFACT_CONFIGURATION_SLUG` to its slug. The signed archive
 must preserve the `x64`, `x86` and `arm64` directories.
 
-- Only release EXEs built by this repository's GitHub Actions workflow from its own
-  source are signed. Each signing request is approved manually.
+- Only release files (the EXE and its embedded native DLLs) built by this
+  repository's GitHub Actions workflow from its own source are signed. Each signing request is approved manually.
 - Committers and reviewers: [slowcooker648](https://github.com/slowcooker648).
   Approvers: [slowcooker648](https://github.com/slowcooker648).
 - Privacy: this program will not transfer any information to other networked systems
