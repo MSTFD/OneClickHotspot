@@ -11,7 +11,7 @@ pub const OLD_LOG_NAME: &str = "oneclick-hotspot.1.log";
 pub const LOG_LIMIT: u64 = 512 * 1024;
 
 pub const THIRD_PARTY_NOTICES: &str = "\
-One Click Hotspot 1.3.8 (Linux) - third-party notices
+One Click Hotspot 1.3.9 (Linux) - third-party notices
 
 qrcodegen 1.8.0
 QR Code generator library (Rust)

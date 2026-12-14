@@ -1,5 +1,12 @@
 # Freeware implementation notes
 
+## Version 1.3.9
+
+Republishes the 1.3.8 code with the later Linux, macOS and README changes. The
+repository history was rewritten to remove a personal email address from commit
+metadata, so the 1.3.7 and 1.3.8 releases, which pointed at the old commits, were
+withdrawn.
+
 ## Version 1.3.8 review
 
 - **Support export, redaction and bundle compression (`Support`):** replaces per-line

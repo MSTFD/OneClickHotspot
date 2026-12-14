@@ -237,7 +237,7 @@ history or cloud sync, and clears it after 60 seconds or on exit if unchanged.
 Treat the password and QR code like a secret. If Windows can't verify a settings
 change after stopping the hotspot, review the settings and turn it back on manually.
 
-Version 1.3.8 uses an embedded Rust core (ABI 4) for adapter/service/device
+Version 1.3.9 uses an embedded Rust core (ABI 4) for adapter/service/device
 operations, neighbor lookup, VPN route detection, Wi-Fi frequency checks, tri-state
 DNS probes, network validation, source selection and QR pixels. On cache hits, the
 native manifest lets startup verify the cached DLL without decompressing the
@@ -351,7 +351,7 @@ macOS ports on each push.
 
 ## Code signing policy
 
-Version 1.3.8 is unsigned. The workflow supports optional two-stage signing (embedded
+Version 1.3.9 is unsigned. The workflow supports optional two-stage signing (embedded
 native DLLs and the final EXE) through
 [SignPath.io](https://about.signpath.io) and [SignPath Foundation](https://signpath.org)
 when the project has been approved and configured.

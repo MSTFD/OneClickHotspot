@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "hotspot-core"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "qrcodegen",
  "windows-sys",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "oneclick-hotspot"
-version = "1.3.8"
+version = "1.3.9"
 dependencies = [
  "hotspot-core",
 ]

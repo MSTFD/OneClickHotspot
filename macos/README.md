@@ -1,4 +1,4 @@
-# One Click Hotspot for macOS (v1.3.8)
+# One Click Hotspot for macOS (v1.3.9)
 
 Native macOS 13+ (Ventura, Sonoma, Sequoia) port of **One Click Hotspot**, built with Swift 5.9+, AppKit, CoreWLAN, SystemConfiguration, Network, and the shared Rust `hotspot-core` static library (zero external Swift dependencies).
 
@@ -45,7 +45,7 @@ OneClickHotspotApp --off       # Stop hotspot
 OneClickHotspotApp --toggle    # Toggle hotspot
 OneClickHotspotApp --menubar   # Start in menu bar only (alias: --tray)
 OneClickHotspotApp --diagnose  # Run macOS diagnostics and print results
-OneClickHotspotApp --version   # Print version (1.3.8)
+OneClickHotspotApp --version   # Print version (1.3.9)
 OneClickHotspotApp --help      # Print usage
 ```
 

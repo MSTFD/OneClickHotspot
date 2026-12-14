@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 public enum SharingConstants {
-    public static let appVersion = "1.3.8"
+    public static let appVersion = "1.3.9"
     public static let bundleIdentifier = "io.github.slowcooker648.OneClickHotspot"
     public static let helperDaemonLabel = "io.github.slowcooker648.oneclickhotspot.helper"
     public static let helperDaemonPlistName = "io.github.slowcooker648.oneclickhotspot.helper.plist"

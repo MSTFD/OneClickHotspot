@@ -1,4 +1,4 @@
-# One Click Hotspot for Linux (v1.3.8)
+# One Click Hotspot for Linux (v1.3.9)
 
 Native Linux port of One Click Hotspot powered by NetworkManager, the shared `hotspot-core` Rust crate (zero external crates beyond `hotspot-core` + `std`), and a native C11 GTK4 + libadwaita desktop window.
 
